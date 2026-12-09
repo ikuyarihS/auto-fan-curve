@@ -1,0 +1,84 @@
+name: release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+# Runs on one tag wait for each other (never cancelled), so a second run sees the release the
+# first one made and stops at the existing-release check instead of adding another.
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '11.0.x'
+
+      # The version comes from the tag only: v<major>.<minor>.<patch>, passed to the build as -p:Version.
+      - name: Version from the tag
+        shell: bash
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          if ! [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Tag $TAG is not v<major>.<minor>.<patch>, for example v1.0.0."
+            exit 1
+          fi
+          echo "VER=${TAG#v}" >> "$GITHUB_ENV"
+
+      # The app, the script and its helpers in one folder: the exe sits next to fan-curve.ps1 (the updater swaps that folder).
+      - name: Build
+        shell: bash
+        run: |
+          dotnet publish app/FanCurveApp.csproj -c Release -r win-x64 --self-contained false -p:Version="$VER" -o dist/pkg
+          cp fan-curve.ps1 install-task.ps1 fan-curve.example.json LICENSE dist/pkg/
+          cp app/README.md dist/pkg/README.md
+
+      # LibreHardwareMonitor (CPU, GPU and board sensors, board fan controls) ships in lhm\ next to the script.
+      - name: LibreHardwareMonitor
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mkdir -p dist/lhm-zip dist/pkg/lhm
+          gh release download v0.9.6 --repo LibreHardwareMonitor/LibreHardwareMonitor --pattern 'LibreHardwareMonitor.zip' --dir dist/lhm-zip || { echo "::error::Could not download LibreHardwareMonitor v0.9.6 (LibreHardwareMonitor.zip, .NET Framework build)."; exit 1; }
+          unzip -q -o dist/lhm-zip/*.zip -d dist/lhm-zip/x
+          find dist/lhm-zip/x -name '*.dll' -exec cp {} dist/pkg/lhm/ \;
+          test -f dist/pkg/lhm/LibreHardwareMonitorLib.dll || { echo "::error::LibreHardwareMonitorLib.dll is not in the LibreHardwareMonitor zip."; exit 1; }
+
+      - name: Package
+        shell: pwsh
+        run: Compress-Archive -Path dist/pkg/* -DestinationPath "dist/auto-fan-curve-$env:VER.zip"
+
+      # Exactly one published release per tag, holding the zip; never adds a second release.
+      - name: Publish the release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          ZIP="dist/auto-fan-curve-${VER}.zip"
+          test -f "$ZIP" || { echo "::error::$ZIP is missing."; exit 1; }
+          N="$(gh release list --limit 1000 --json tagName --jq "[.[] | select(.tagName == \"$TAG\")] | length")" || { echo "::error::Could not list the releases of $GH_REPO. No release was made."; exit 1; }
+          if [ "$N" != "0" ]; then
+            echo "::error::$N release(s) for $TAG already exist. Not adding another; remove it or cut a new tag."
+            exit 1
+          fi
+          gh release create "$TAG" "$ZIP" --verify-tag --title "$VER" --notes "Auto Fan Curve $VER" || { echo "::error::gh release create failed for $TAG."; exit 1; }
+          GOT="$(gh release view "$TAG" --json isDraft,isPrerelease,assets --jq '[(.isDraft|tostring), (.isPrerelease|tostring), ([.assets[].name] | sort | join(","))] | join(" ")')" || { echo "::error::Release $TAG was created, but the check could not view it."; exit 1; }
+          WANT="false false auto-fan-curve-${VER}.zip"
+          if [ "$GOT" != "$WANT" ]; then
+            echo "::error::Release $TAG is not as wanted: got '$GOT', wanted '$WANT'."
+            exit 1
+          fi
+          echo "Released $TAG: $GOT"

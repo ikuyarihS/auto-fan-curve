@@ -1,0 +1,19 @@
+# your own config, its backup, logs and the room-temp cache: never published (git rm --cached fan-curve.json before the public push)
+fan-curve.json
+fan-curve.json.bak
+fan-curve.log
+fan-curve.log.1
+cpu-watch.log
+cpu-watch.log.1
+*.log
+# dated backups (fan-curve.json.bak-<date>, fan-curve.ps1.bak-<date>): old configs with machine paths, never published
+*.bak-*
+*.bak
+ambient.json
+ambient.json.tmp
+# build and publish output, the updater's download folder
+app/bin/
+app/obj/
+app/publish/
+dist/
+_update/

@@ -1,0 +1,43 @@
+{
+    "backend":  "auto",
+    "onExit":  "auto",
+    "intervalSec":  3,
+    "avgSamples":  4,
+    "hysteresisC":  3,
+    "minRpm":  2600,
+    "maxRpm":  5000,
+    "fallbackRpm":  4000,
+    "verifyEveryLoops":  5,
+    "curve":  [
+                  [
+                      50,
+                      2600
+                  ],
+                  [
+                      60,
+                      3000
+                  ],
+                  [
+                      68,
+                      3500
+                  ],
+                  [
+                      74,
+                      4000
+                  ],
+                  [
+                      80,
+                      4600
+                  ],
+                  [
+                      86,
+                      5000
+                  ]
+              ],
+    "cpuSource":  "lhm",
+    "hwinfoEnabled":  false,
+    "boostEnabled":  true,
+    "rampDownEnabled":  true,
+    "ambientEnabled":  true,
+    "locationMode":  "manual"
+}
