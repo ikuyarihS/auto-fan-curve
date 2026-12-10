@@ -10,10 +10,11 @@ using System.Threading.Tasks;
 namespace FanCurveApp
 {
     // Updates from GitHub Releases, the RecBox flow: the app checks releases/latest at start and on Check for updates,
-    // shows the newer version, downloads the release zip (auto-fan-curve-<version>.zip), swaps the install folder and starts
-    // again. Only a release install (FanCurveApp.exe next to fan-curve.ps1, the zip layout) swaps itself; a build from source
-    // (app\publish) only learns that a newer release exists and gets a link to its page.
-    //   FanCurveApp.exe --update   prints "update current=<v> latest=<v|none> newer=true|false asset=<zip|none> install=release|source"
+    // shows the newer version, downloads the release zip (auto-fan-curve-<version>.zip), swaps the files the running copy uses
+    // and starts again: the exe's folder, plus fan-curve.ps1 and its helpers where they live (next to the exe in the zip
+    // layout, or up to five folders above it, e.g. the repo root when the app runs from app\publish). The app never opens a
+    // browser: a release with no auto-fan-curve zip only gets a status-line message.
+    //   FanCurveApp.exe --update   prints "update current=<v> latest=<v|none> newer=true|false asset=<zip|none> install=release|split|app"
     //   env FANCURVE_UPDATE_FEED=<json file>   tests: read that releases/latest JSON instead of the network
     public static class UpdateService
     {
@@ -94,11 +95,26 @@ namespace FanCurveApp
             }
         }
 
-        // a release install: the exe sits next to fan-curve.ps1; only that folder swaps itself
-        public static string InstallDir()
+        // the folder of the running exe: Update now always swaps it (release zip layout or app\publish)
+        public static string InstallDir() => AppContext.BaseDirectory.TrimEnd('\\', '/');
+
+        // the folder that holds the fan-curve.ps1 this copy runs with: next to the exe or up to five folders above it (the
+        // same walk Program.FindScript and TaskControl use, so app\publish finds the repo root); null when none is found
+        public static string ScriptDir() => ScriptDirFrom(InstallDir());
+
+        public static string ScriptDirFrom(string exeDir)
         {
-            var dir = AppContext.BaseDirectory.TrimEnd('\\', '/');
-            return File.Exists(Path.Combine(dir, "fan-curve.ps1")) ? dir : null;
+            var up = new DirectoryInfo(exeDir);
+            for (int i = 0; up != null && i < 6; i++, up = up.Parent)
+                if (File.Exists(Path.Combine(up.FullName, "fan-curve.ps1"))) return up.FullName.TrimEnd('\\', '/');
+            return null;
+        }
+
+        // release = fan-curve.ps1 next to the exe (the zip layout); split = above it (app\publish under the repo); app = none found
+        public static string Layout()
+        {
+            var s = ScriptDir();
+            return s == null ? "app" : string.Equals(s, InstallDir(), StringComparison.OrdinalIgnoreCase) ? "release" : "split";
         }
 
         static HttpClient NewHttp(TimeSpan? timeout = null)
@@ -108,13 +124,15 @@ namespace FanCurveApp
             return c;
         }
 
-        // downloads the zip into <install>\_update, unpacks it and starts the hidden swap script: it waits for this process to
-        // end, copies the new files over the install folder (your fan-curve.json is not in the zip, so it is never replaced)
-        // and starts the app again; null when the swap started, else the reason it did not
+        // downloads the zip into <exe folder>\_update, unpacks it and starts the hidden swap script: it waits for this process to
+        // end, copies the app files over the exe's folder and fan-curve.ps1, install-task.ps1, fan-curve.example.json and lhm\
+        // over the folder that holds fan-curve.ps1 (your fan-curve.json is not in the zip, so it is never replaced; in the
+        // split layout the files there are backed up to <stage>\_root-backup first) and starts the app again; null when the
+        // swap started, else the reason it did not
         public static async Task<string> DownloadAndSwapAsync(Release r, IProgress<string> progress)
         {
             var dir = InstallDir();
-            if (dir == null) return "this copy was built from source; get the new version from " + r.Page;
+            var scripts = ScriptDir() ?? dir;
             if (string.IsNullOrEmpty(r.AssetUrl)) return "the release has no auto-fan-curve zip";
             var work = Path.Combine(dir, "_update");
             var stage = Path.Combine(work, r.Tag + "-" + DateTime.Now.ToString("yyyyMMddHHmmss"));
@@ -132,21 +150,95 @@ namespace FanCurveApp
             File.WriteAllText(ps1, SwapScript);
             var exe = Path.Combine(dir, "FanCurveApp.exe");
             var psi = new ProcessStartInfo("powershell.exe",
-                $"-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File \"{ps1}\" -WaitPid {Environment.ProcessId} -From \"{stage}\" -To \"{dir}\" -Exe \"{exe}\"")
+                $"-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File \"{ps1}\" -WaitPid {Environment.ProcessId} -From \"{stage}\" -To \"{dir}\" -Scripts \"{scripts}\" -Exe \"{exe}\"")
             { UseShellExecute = false, CreateNoWindow = true };
             Process.Start(psi);
-            progress?.Report("Installing " + r.Tag + ", the app starts again in a moment.");
+            var where = string.Equals(scripts, dir, StringComparison.OrdinalIgnoreCase) ? "" : " (app in " + dir + ", fan-curve.ps1 in " + scripts + ")";
+            progress?.Report("Installing " + r.Tag + where + ", the app starts again in a moment.");
             return null;
         }
 
-        // the swap: wait for the app to exit, copy the release over the install folder (robocopy, 2 retries; a file the running
-        // fan task holds keeps its old copy until the task restarts), log to _update\swap.log, start the app again
-        const string SwapScript = @"param([int]$WaitPid, [string]$From, [string]$To, [string]$Exe)
+        // the swap: wait for the app to exit, copy the release (robocopy, 2 retries), log to _update\swap.log ("swap done"
+        // last), start the app again. A file the running fan task holds open (lhm\LibreHardwareMonitorLib.dll, loaded by its
+        // powershell) cannot be replaced and robocopy exits 8+: when every file of that step is then byte-equal (SHA-256) to
+        // the release copy the step counts as copied; a held file that differs fails the swap (below).
+        // /IS /IT /IM: every file of the release is copied, also one robocopy rates "same" (equal size and time stamp),
+        // "tweaked" (attributes differ) or "modified" (Windows 11: equal size and time stamp, other content, e.g. a changed
+        // fan-curve.ps1 of the same length extracted with the zip's time), so no old file survives a swap.
+        // Fail-closed: when the app (-WaitPid) still runs after the 60 s wait, nothing is copied and swap.log ends with
+        // "swap FAILED: ... still running"; a robocopy exit of 8 or more (16+ always; 8-15 unless every file of the step is
+        // byte-equal in the target) stops the swap at once, swap.log ends with "swap FAILED <code>" (never "swap done") and
+        // the app is not started again (no restart into a mixed install).
+        // -Scripts = the folder of fan-curve.ps1 when it is not the exe's folder (app\publish under the repo): the app files go
+        // to -To, fan-curve.ps1, install-task.ps1, fan-curve.example.json and lhm\ go to -Scripts (no stray copy next to the exe);
+        // before that copy the files there it overwrites (those three, tracked in the repo, and lhm\, which is gitignored:
+        // it comes from the release zip or a local build, so git cannot restore it) are backed up to
+        // <stage>\_root-backup in _update (the stage is excluded from the app copy, so the backup never lands next to the exe)
+        const string SwapScript = @"param([int]$WaitPid, [string]$From, [string]$To, [string]$Scripts, [string]$Exe)
 $log = Join-Path (Split-Path -Parent $MyInvocation.MyCommand.Path) 'swap.log'
-try { Wait-Process -Id $WaitPid -Timeout 60 -ErrorAction SilentlyContinue } catch {}
-& robocopy $From $To /E /R:2 /W:1 /NP /NJH /NJS | Out-File -LiteralPath $log -Encoding utf8
-Add-Content -LiteralPath $log -Value ""robocopy exit $LASTEXITCODE""
-Start-Process -FilePath $Exe
+Set-Content -LiteralPath $log -Value ""swap from $From"" -Encoding utf8
+if ($WaitPid -gt 0) {
+    try { Wait-Process -Id $WaitPid -Timeout 60 -ErrorAction SilentlyContinue } catch {}
+    if (Get-Process -Id $WaitPid -ErrorAction SilentlyContinue) {
+        Add-Content -LiteralPath $log -Value ""swap FAILED: the app (pid $WaitPid) is still running after 60 s, nothing copied""
+        exit 1
+    }
+}
+$opt = @('/IS', '/IT', '/IM', '/R:2', '/W:1', '/NP', '/NJH', '/NJS')
+$own = @('fan-curve.ps1', 'install-task.ps1', 'fan-curve.example.json')
+function Get-Sha([string]$p) {
+    try { $s = [IO.File]::Open($p, 'Open', 'Read', 'ReadWrite, Delete') } catch { return $null }
+    try { return [BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash($s)) } finally { $s.Dispose() }
+}
+function Test-Copied([string]$src, [string]$dst, [string[]]$names, [string[]]$xf, [string[]]$xd) {
+    if (-not (Test-Path -LiteralPath $src)) { return $false }
+    if ($names) { $files = @($names | ForEach-Object { Join-Path $src $_ } | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | ForEach-Object { Get-Item -LiteralPath $_ }) }
+    else { $files = @(Get-ChildItem -LiteralPath $src -Recurse -File -Force | Where-Object { $xf -notcontains $_.Name } | Where-Object { $p = $_.FullName; -not @($xd | Where-Object { $_ -and $p.StartsWith($_.TrimEnd('\') + '\', [StringComparison]::OrdinalIgnoreCase) }).Count }) }
+    if ($files.Count -eq 0) { return $false }
+    $root = $src.TrimEnd('\')
+    foreach ($f in $files) {
+        $d = Join-Path $dst $f.FullName.Substring($root.Length).TrimStart('\')
+        if (-not (Test-Path -LiteralPath $d -PathType Leaf)) { return $false }
+        $a = Get-Sha $f.FullName
+        if (-not $a -or $a -ne (Get-Sha $d)) { return $false }
+    }
+    return $true
+}
+function Copy-Step([string]$label, [string]$src, [string]$dst, [string[]]$names, [string[]]$xf, [string[]]$xd) {
+    $a = @($src, $dst) + @($names | Where-Object { $_ })
+    if (-not $names) { $a += '/E' }
+    if ($xf) { $a += @('/XF') + $xf }
+    if ($xd) { $a += @('/XD') + $xd }
+    & robocopy @a @opt | Out-File -LiteralPath $log -Append -Encoding utf8
+    $code = $LASTEXITCODE
+    Add-Content -LiteralPath $log -Value ""robocopy $label exit $code""
+    if ($code -ge 8) {
+        if ($code -lt 16 -and (Test-Copied $src $dst $names $xf $xd)) {
+            Add-Content -LiteralPath $log -Value ""robocopy $($label): every file it could not replace (held open, e.g. lhm\ loaded by the fan task) is byte-equal to the release, counted as copied""
+            return
+        }
+        Add-Content -LiteralPath $log -Value ""swap FAILED $code""; exit $code
+    }
+}
+if ($Scripts -and ($Scripts.TrimEnd('\') -ne $To.TrimEnd('\'))) {
+    $bak = Join-Path $From '_root-backup'
+    try {
+        New-Item -ItemType Directory -Force -Path $bak -ErrorAction Stop | Out-Null
+        foreach ($f in $own) { $p = Join-Path $Scripts $f; if (Test-Path -LiteralPath $p) { Copy-Item -LiteralPath $p -Destination $bak -Force -ErrorAction Stop } }
+        if (Test-Path -LiteralPath (Join-Path $Scripts 'lhm')) { Copy-Item -LiteralPath (Join-Path $Scripts 'lhm') -Destination $bak -Recurse -Force -ErrorAction Stop }
+        Add-Content -LiteralPath $log -Value ""backup $Scripts -> $bak""
+    } catch {
+        Add-Content -LiteralPath $log -Value ""swap FAILED: backup of $Scripts to $bak failed, nothing copied: $($_.Exception.Message)""
+        exit 1
+    }
+    Copy-Step ""app -> $To"" $From $To $null $own @((Join-Path $From 'lhm'), $bak)
+    Copy-Step ""script -> $Scripts"" $From $Scripts $own $null $null
+    if (Test-Path -LiteralPath (Join-Path $From 'lhm')) { Copy-Step ""lhm -> $Scripts\lhm"" (Join-Path $From 'lhm') (Join-Path $Scripts 'lhm') $null $null $null }
+} else {
+    Copy-Step 'app' $From $To $null $null $null
+}
+Add-Content -LiteralPath $log -Value 'swap done'
+if ($Exe -and (Test-Path -LiteralPath $Exe)) { Start-Process -FilePath $Exe }
 ";
 
         // _update is the app's own temp area: every stage folder and zip but the kept ones is deleted (swap.ps1 and swap.log
@@ -183,7 +275,7 @@ Start-Process -FilePath $Exe
             {
                 var r = CheckAsync().GetAwaiter().GetResult();
                 Console.WriteLine($"update current={Current} latest={(r.Version == null ? "none" : r.Version.ToString())} newer={(IsNewer(r) ? "true" : "false")}" +
-                    $" asset={(r.AssetName.Length > 0 ? r.AssetName : "none")} install={(InstallDir() != null ? "release" : "source")}");
+                    $" asset={(r.AssetName.Length > 0 ? r.AssetName : "none")} install={Layout()}");
                 return 0;
             }
             catch (Exception e) { Console.WriteLine("update check failed: " + e.Message); return 1; }

@@ -39,5 +39,7 @@
     "boostEnabled":  true,
     "rampDownEnabled":  true,
     "ambientEnabled":  true,
+    "outdoorNudge":  0.6,
+    "outdoorNudgeMaxC":  6,
     "locationMode":  "manual"
 }

@@ -11,12 +11,13 @@ using System.Threading.Tasks;
 
 namespace FanCurveApp
 {
-    // A place the script fetches the outdoor temp for (Open-Meteo; it nudges the room estimate): config location { name, latitude, longitude }
+    // A place the script fetches the outdoor temp for (Open-Meteo; it moves the room estimate): config location { name, latitude, longitude }
     public sealed class Place
     {
         public string Name = ""; public double Latitude, Longitude; public string Detail = "";
         public Place Copy() => new Place { Name = Name, Latitude = Latitude, Longitude = Longitude, Detail = Detail };
-        // no built-in place: a place with no name is "not set" (never written, so the script keeps the room-temp floor off)
+        // no built-in place: a place with no name is "not set" (never written, so the script fetches no outdoor temp and the
+        // room-temp floor uses roomTempC alone)
         public bool IsSet => !string.IsNullOrEmpty(Name);
         public bool Same(Place o) => o != null && Name == o.Name && Math.Abs(Latitude - o.Latitude) < 1e-9 && Math.Abs(Longitude - o.Longitude) < 1e-9;
         public override string ToString() => Name + (Detail.Length > 0 ? ", " + Detail : "") + " (" + ReactiveStore.F(Latitude) + ", " + ReactiveStore.F(Longitude) + ")";
@@ -112,7 +113,7 @@ namespace FanCurveApp
         {
             ("boostEnabled", "Rise boost", "When the hottest temp jumps by the rise or more since the last poll, adds the boost on top of the curve for the hold time, so a sudden load gets air before the average catches up."),
             ("rampDownEnabled", "Slow ramp-down", "On the way down the fan drops at most the step every so many seconds; going up stays immediate. Avoids the fan pumping up and down."),
-            ("ambientEnabled", "Room-temp floor", "Raises the minimum fan by the rpm per degree the room temp (est.) is above the base. The estimate is your room temp below, nudged by the outdoor temp for the location (Open-Meteo). Off = nothing is fetched."),
+            ("ambientEnabled", "Room-temp floor", "Raises the minimum fan by the rpm per degree the room temp (est.) is above the base. The estimate is your room temp below, moved most of the way toward the outdoor temp for the location (Open-Meteo) once one is set: unheated homes track the weather. No location = your room temp alone. Off = nothing is fetched."),
         };
         public static readonly ReactiveField[] Fields =
         {
@@ -122,10 +123,10 @@ namespace FanCurveApp
             new ReactiveField("boostHoldSec", "boostEnabled", "Hold", "s", 0, 120, 1, 15, "How long a boost lasts after the last jump."),
             new ReactiveField("rampDownStep", "rampDownEnabled", "Step", "rpm", 100, 1000, 100, 100, "Largest fan drop per step on the way down."),
             new ReactiveField("rampDownEverySec", "rampDownEnabled", "Every", "s", 1, 120, 1, 15, "Seconds between two drops."),
-            new ReactiveField("roomTempC", "ambientEnabled", "Room temp", "°C", 10, 40, 1, 26, "Your room temp indoors: it drives the floor; the outdoor temp only nudges it (at most 1.5 °C)."),
+            new ReactiveField("roomTempC", "ambientEnabled", "Room temp", "°C", 10, 40, 1, 26, "Your room temp indoors, the base of the estimate, not a fixed value: once a location is set the outdoor temp moves the estimate by 0.6 of the gap, up to 6 °C either way (outdoor 18.5 °C gives 21.5 °C, 35 °C gives 31.4 °C). Only outdoorNudge 0 in fan-curve.json (or no location) pins the estimate to this value."),
             new ReactiveField("ambientBaseC", "ambientEnabled", "Base", "°C", 15, 40, 1, 25, "Room temp where the floor starts to rise."),
             new ReactiveField("ambientRpmPerC", "ambientEnabled", "Per °C", "rpm", 0, 500, 10, 100, "Minimum fan added per degree above the base (capped at max fan)."),
-            new ReactiveField("ambientEverySec", "ambientEnabled", "Fetch", "s", 60, 3600, 60, 900, "How often the script fetches the outdoor temp (it nudges the Room (est.) value)."),
+            new ReactiveField("ambientEverySec", "ambientEnabled", "Fetch", "s", 60, 3600, 60, 900, "How often the script fetches the outdoor temp (it moves the Room (est.) value)."),
         };
 
         // the built-in preset (owner 2026-12, heavy work use): curve, fan limits, averaging and every reactive switch on

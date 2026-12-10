@@ -1,8 +1,9 @@
 # Auto Fan Curve
 
 Fan rpm from max(CPU, GPU) temperature for Windows PCs and laptops: a PowerShell script (`fan-curve.ps1`, run as a
-logon task) drives the fan, and a WPF desktop app (`app/`) shows the live state and edits the curve. Not UWP: a UWP app
-is sandboxed and cannot start or stop the elevated RazerFanCurve task or touch the fan.
+logon task) drives the fan, and a WPF desktop app (`app/`) shows the live state and edits the curve. It is a classic
+desktop app, not a UWP (Microsoft Store style) app: a UWP app runs in a sandbox and cannot start or stop the
+RazerFanCurve task, which runs elevated (with admin rights, so it may write the fan), or touch the fan.
 
 ## Install
 
@@ -35,8 +36,8 @@ liquid, coolant, cooler or water) and never a GPU fan. `"lhmControls": ["CPU Fan
 control names.
 
 Temps, self sufficient: the CPU source is LibreHardwareMonitor (`lhm\` next to the script in the release), which needs the
-PawnIO driver; Settings shows the driver state under the CPU source line and installs or updates it on a click (see App
-and Owner steps). GPU temp comes from LibreHardwareMonitor (NVIDIA, AMD, Intel), with nvidia-smi as the fallback. When no
+PawnIO driver; Settings shows the driver state under the CPU source line and installs or updates it on a click (see the
+[App](#app) and [Owner steps](#owner-steps) sections below). GPU temp comes from LibreHardwareMonitor (NVIDIA, AMD, Intel), with nvidia-smi as the fallback. When no
 CPU temp can be read the app says "the fan follows the GPU temp only", never silently.
 
 ## Safety
@@ -60,16 +61,59 @@ writes). Open a pull request with the hardware it was tested on.
 
 The app checks GitHub Releases (`releases/latest` of ikuyarihS/auto-fan-curve) at start and on
 Check for updates, shows the new version when one is out, and Update now downloads `auto-fan-curve-<version>.zip`, swaps
-the install folder (your `fan-curve.json` is not in the zip, so it is kept) and starts the app again. Only a release
-install (FanCurveApp.exe next to fan-curve.ps1) swaps itself; a build from source gets a link to the release page.
+the install folder (your `fan-curve.json` is not in the zip, so it is kept) and starts the app again. It updates where
+the running copy lives: the exe's folder, plus fan-curve.ps1, install-task.ps1, fan-curve.example.json and `lhm\` in the
+folder that holds fan-curve.ps1 (next to the exe in the release zip, or up to five folders above it, e.g. the repo root
+when the app runs from `app\publish`). It never opens a browser: a release with no auto-fan-curve zip only gets a
+status-line message. The swap copies every file of the zip (robocopy /IS /IT /IM, also same-size same-time files). In the
+split layout it first backs up the root fan-curve.ps1, install-task.ps1, fan-curve.example.json and `lhm\` it overwrites
+to `_update\<stage>\_root-backup`, where `<stage>` is the folder the release zip is unpacked to, named
+`<release tag>-<yyyyMMddHHmmss>` (the download time, e.g. `_update\v1.0.2-20261210081500`). When the app still runs
+60 s after Update now, nothing is copied; a robocopy exit of
+8 or more stops the swap, and `_update\swap.log` ends with `swap FAILED ...` (not `swap done`) and the app is not
+restarted. One case is not a failure: a file the running fan task holds open (`lhm\` loaded by its powershell) that is
+already byte-equal (SHA-256) to the release copy counts as copied; a held file that differs still fails the swap. `--update` prints `install=release|split|app` (script next
+to the exe, above it, none found).
+The swap replaces fan-curve.ps1 on disk, but a running RazerFanCurve task keeps running the old fan-curve.ps1 (its
+powershell read the script once at start) until the task is restarted. So at its first start after a swap
+(`_update\swap.log` ends with `swap done`, or with `robocopy exit N`, N below 8, when the swap script of the app you
+updated from, 1.0.1 or older, wrote it) the app restarts a running task itself, with the same stop-and-start the Fan
+task section's power button and a Save use (one powershell call reads the task state and runs the stop and the start
+only while it reads Running, so a task turned off in Task Scheduler meanwhile stays off; a Save restart does the same),
+and appends the outcome to `swap.log` (`fan task restarted by the app after the swap ...`, or `... FAILED: <reason>`;
+a line is written before the restart, so a later start never restarts it again). When it cannot (the task is off or not
+installed, the restart fails, the older swap script logged `robocopy exit` 8 or more, or the app runs with another
+`--config`), the About update line says so, e.g. "Updated:
+turn the fan task off and on once (the power button) so it runs the new fan-curve.ps1"; a task that is off runs the new
+script when turned on.
+When the swap itself stopped (`swap.log` ends with `swap FAILED ...`), the next start shows the reason once on the About
+update line and never restarts the task: "The last update did not finish: <reason>. If Check for updates still offers
+the update, click Install again. If it reads up to date (the app was replaced, another file was not): turn the fan task
+off (the power button; it holds lhm\ open), close the app (also from the tray icon), unpack the release zip from GitHub
+Releases over <install folder> (it holds no fan-curve.json, so your settings stay; when fan-curve.ps1 sits in the folder
+above, copy fan-curve.ps1 and lhm\ there too), then start the app and turn the task on." A robocopy step can replace
+FanCurveApp.exe before a later one fails (lhm\ held by the fan task), so the app may already read up to date with no
+Install button: that is why the manual step is named. The start then appends `the app showed the failed swap once:
+<reason>` to `swap.log`, so the line shows only once.
+
+Caption test (owner-runnable): `FanCurveApp.exe --why-caption-test [--script <fan-curve.ps1>]` (or
+`dotnet run --project app -- --why-caption-test`) runs the "Why the fan is not on the curve" fixtures in
+`app/WhyCaptionTest.cs` (the screenshot state fan 4000 / curve 3000 / held 3200 for 40 s: ramp-down only, 150 s; hold
+only: 42 s; ramp only: 75 s; both; the room floor equal to the held step: the floor is named, never the hold; on the
+curve: no caption) through the app's caption and fan-curve.ps1's own Get-WhyPlain (run hidden by powershell). It prints
+PASS/FAIL per fixture and exits 0 = all pass, 1 = a fail, 2 = fan-curve.ps1 not found or not run.
 The version lives in `app/FanCurveApp.csproj` (`<Version>`). A release is made by pushing a tag
 `v<major>.<minor>.<patch>`: `.github/workflows/release.yml` builds the app with that version, adds the script,
 LibreHardwareMonitor, the example config, this README and HOW-TO-TUNE.md, and attaches the zip. Headless check:
 `FanCurveApp.exe --update`.
-Check for updates (Settings) always answers next to the button: "Checking..." at once, then "Up to date (x.y.z)",
-"Update available: x.y.z" with an Install button, or "Could not check: <reason>". In v1.0.0 the start check disabled
-the button and showed nothing until it ended, with a 5 minute timeout, so a slow GitHub answer left a dead button; now no
-check disables it, a click during a running check joins it, and the check gives up after 15 s with its reason.
+Check for updates (Settings > About) always answers next to the button with the current version first: "Version x.y.z -
+checking..." at once, then "Version x.y.z - up to date", "Version x.y.z - update available: a.b.c" with an Install button,
+or "Version x.y.z - could not check: <reason>". In v1.0.0 the start check disabled the button and showed nothing until it
+ended, with a 5 minute timeout, so a slow GitHub answer left a dead button; now no check disables it, a click during a
+running check joins it, and the check gives up after 15 s with its reason (a watchdog ends it 20 s later whatever the
+request does). In v1.0.1 the start check ran before the app's message loop, so its answer never reached the label and
+About showed "Checking..." until a click; now the start check is posted to the message loop and its answer reaches the
+label whether About is open or not (`FanCurveApp.exe --update-ui --app-start` tests that path headless).
 
 ## App
 
@@ -81,6 +125,12 @@ check disables it, a click during a running check joins it, and the check gives 
   dashboard (the window widens when the screen has room) or over it on a narrow window; the dashboard stays visible.
   Back (or Esc) closes it.
 - On/off: starts or stops the RazerFanCurve scheduled task and shows its real state (Task Scheduler, polled every 3 s).
+  The state line (Settings > Fan task; the power button's tooltip says the same, the tray tip the short word) per Task
+  Scheduler state: Running = "On: the RazerFanCurve task is running" (On); Ready = "Off: the RazerFanCurve task is
+  stopped" (Off); Queued = "Starting: the task is queued"; Disabled = "The RazerFanCurve task is disabled in Task
+  Scheduler" (Off); NotFound = "Not installed: no scheduled task named RazerFanCurve; run install-task.ps1 in an admin
+  shell once" (Not installed); Error = "Could not read the fan task state: <reason>"; Unknown = "The fan task state is
+  not known: <reason>"; any other state = "Task state <name>".
   Turning it off puts the fan back in auto (`fan-curve.ps1 -RestoreAuto`, run hidden once the task stopped); a Save restart
   does the same only when the task does not come back. The lhm backend needs admin to write its fan controls, so from a
   non-admin app its restore can fail; the app then says so.
@@ -88,13 +138,17 @@ check disables it, a click during a running check joins it, and the check gives 
   that drive the fan: CPU, GPU, Avg (the value the curve reads: the hotter of CPU and GPU, averaged) and Fan are the
   primary cards, each card with its icon; Room (est.) (the indoor estimate that sets the room-temp floor, logged by the
   script as `ambient=indoor X C`) is the fifth card in the same row, the same size and dial as the others; its detail
-  caption (your room temp, the outdoor nudge, and the Open-Meteo outdoor temp, location and updated time from
+  caption (your room temp, how far the outdoor temp moves it, and the Open-Meteo outdoor temp, location and updated time from
   ambient.json; no outdoor reading = your room temp alone) is in Settings under the task state line.
   Each value is colour coded with a word under it (never colour alone): CPU, GPU and Avg on one scale from the saved
   curve, Cool (blue) below curve point 1's temp, Warm (orange) from it up to the temp where the curve reaches max fan,
   Hot (red) at or above that. Fan has its own rpm bands in the same three colours: Low (blue) at or below point 1's
-  rpm (the curve's floor, where an idle fan sits; the word gives it as a share of max rpm, e.g. "Low, 52% of max or
-  under" for 2600 of 5000), Mid (orange) above it and under max rpm, Max fan (red) at max rpm. Room (est.) is neutral
+  rpm (the curve's floor, where an idle fan sits), Mid (orange) above it and under max rpm, Max fan (red) at max rpm.
+  The % in the word is the fan's own rpm as a share of max rpm (rpm / maxRpm, not (rpm - minRpm) / (maxRpm - minRpm)),
+  and the idle point's share (point 1's rpm / maxRpm) is named as the band edge: 4000 of 5000 with point 1 at 2600 reads
+  "Mid, 80% of max (idle 52%)", 2600 of 5000 reads "Low, 52% of max (idle 52%)". A cue too long for a narrow card
+  is trimmed; hover it for the whole line.
+  Room (est.) is neutral
   unless above 30 °C (orange). The colours hold 4.5:1 on the card on the dark and light theme.
   The Room (est.) card and its caption hide while the Room-temp floor (`ambientEnabled`) is off, since the script then
   applies no room floor; they come back once it is switched on. In target mode (`"mode": "target"`, set only in
@@ -227,13 +281,13 @@ Key schema (fan-curve.json; a missing key takes the default):
 | `targetGainRpmPerC`, `targetMaxStepRpm`, `targetDownStepRpm` | number | 100, 400, 100 | target mode: rpm step up per C over target (capped), step down |
 | `curve` | [[temp C, rpm], ...] | 6 points 50..86 C | temps rising, rpm never dropping, inside minRpm..maxRpm |
 | `minRpm`, `maxRpm`, `fallbackRpm` | number | 2600, 5000, 4000 | fan limits (clamped to the backend: razer 2000..5000, lhm 500..10000); fallbackRpm after 3 failed polls in a row (sensor loss or a fan error), never in monitor only; it is held to the backend range only, not to minRpm..maxRpm |
-| `intervalSec`, `avgSamples`, `hysteresisC`, `verifyEveryLoops` | number | 3, 4, 3, 5 | in that order: intervalSec 3 = seconds between two polls; avgSamples 4 = readings averaged into the value the curve reads; hysteresisC 3 = the hysteresis band in °C (see hysteresisHoldSec); verifyEveryLoops 5 = razer backend only: every 5th poll the script reads the fan back and writes the rpm again when it is not in manual mode at the set rpm (another tool took over; the log line carries `(re-assert)`). On lhm the check compares only the value the script itself set, so it cannot see an outside write (GCC): watch the rpm instead |
+| `intervalSec`, `avgSamples`, `hysteresisC`, `verifyEveryLoops` | number | 3, 4, 3, 5 | in that order: intervalSec 3 = seconds between two polls; avgSamples 4 = readings averaged into the value the curve reads; hysteresisC 3 = the hysteresis band in °C (see hysteresisHoldSec); verifyEveryLoops 5 = razer backend only: every 5th poll the script reads the fan back and writes the rpm again when it is not in manual mode at the set rpm (another tool took over; the log line carries `(re-assert)`). On lhm the check compares only the value the script itself set, so it cannot see an outside write (another fan tool such as GIGABYTE Control Center, GCC; HOW-TO-TUNE.md section 2): watch the rpm instead |
 | `hysteresisHoldSec` (s) | number, 0..600 | 60 | the hysteresis band holds the last curve step at most this long, then the curve value at the temp is followed |
 | `boostEnabled`, `riseC`, `boostMinTempC`, `boostRpm`, `boostHoldSec` | bool, number | true, 2, 65, 400, 15 | rise boost: a rise of riseC C held for 2 polls, only when the averaged temp is at least boostMinTempC (app: Boost from, 40..100); a boost under 20 s drops at once when it ends |
 | `rampDownEnabled`, `rampDownStep`, `rampDownEverySec` | bool, number | true, 100, 15 | slow ramp-down |
-| `ambientEnabled`, `ambientBaseC`, `ambientRpmPerC`, `ambientEverySec` | bool, number | true, 25, 100, 900 | room-temp floor: indoor estimate above ambientBaseC adds ambientRpmPerC per C (default room 26 C: +100 rpm) |
-| `roomTempC` (C) | number, 10..40 | 26 | your room temp (indoors); drives the room-temp floor. The older `indoorSetpointC` is read when it is missing |
-| `outdoorNudge`, `outdoorNudgeMaxC` (C) | number, 0..1 and 0..5 | 0.1, 1.5 | the Open-Meteo OUTDOOR temp only nudges it: indoor = roomTempC + clamp((outdoor - roomTempC) * nudge, -max, +max); no location = roomTempC alone |
+| `ambientEnabled`, `ambientBaseC`, `ambientRpmPerC`, `ambientEverySec` | bool, number | true, 25, 100, 900 | room-temp floor: indoor estimate above ambientBaseC adds ambientRpmPerC per C (defaults with no outdoor reading: room 26 C, +100 rpm; with an outdoor reading the estimate moves, e.g. outdoor 18.5 C gives 21.5 C, +0 rpm; outdoor 35 C gives 31.4 C, +600 rpm) |
+| `roomTempC` (C) | number, 10..40 | 26 | your room temp (indoors); the base of the room-temp floor estimate, not a fixed value: once a location is set the outdoor temp moves the estimate (see `outdoorNudge`); only `outdoorNudge` 0 (or no location) pins the estimate to it. The older `indoorSetpointC` is read when it is missing |
+| `outdoorNudge`, `outdoorNudgeMaxC` (C) | number, 0..1 and 0..10 | 0.6, 6 | unheated homes track the weather, so the Open-Meteo OUTDOOR temp moves the estimate a lot: indoor = roomTempC + clamp((outdoor - roomTempC) * nudge, -max, +max); with the defaults outdoor 18.5 C gives 21.5 C, outdoor 35 C gives 31.4 C; no location = roomTempC alone |
 | `targetDownEverySec` (s) | number, 3..120 | 15 | target mode: at most one down step per this many seconds (rate limit) |
 | `locationMode`, `location`, `manualLocation` | string, {name, latitude, longitude} | `auto`, none | where the outdoor temp is read |
 | `calibrateMaxC`, `calibrateHoldSec` | number | 90, 60 | -Calibrate safety cap and hold per level |
@@ -250,9 +304,23 @@ room-temp floor when that is higher) within hysteresisHoldSec + intervalSec + ra
 ceil((fan rpm - curve rpm) / rampDownStep)) seconds, at most hysteresisHoldSec + intervalSec + rampDownEverySec * (1 +
 ceil((maxRpm - minRpm) / rampDownStep)) (defaults 60 + 3 + 15 * 25 = 438 s, about 7 minutes): the hysteresis band holds the
 last step at most hysteresisHoldSec, then the fan eases down one rampDownStep per rampDownEverySec. While the fan is
-not on the curve value the log line ends in a plain `why="..."` (for example `easing down from a recent peak, -100 rpm
-every 15 s; curve wants 3400, reached in about 60 s`, `+200 rpm: room is warm`, `boost: temp rising fast, +400 rpm`,
-`hysteresis: holding 3600 rpm for up to 45 s more`), and the Curve chart draws the actual fan rpm as its own ring
+not on the curve value the log line ends in a plain `why="..."` naming only the reasons that act now, every number from
+the same poll (the rpm the fan runs at after it, the curve value at the temp, the step the hysteresis band holds and its
+time left, rampDownStep and rampDownEverySec), the time being the fan's own path down: no drop below the held step
+until the hold ends, then one step per interval from the next drop, rounded up to a poll. The hold is named only when
+it makes that time longer than no hold, the ramp-down only when it makes it longer than a direct drop: at 4000 rpm with
+the curve at 3000, the band holding 3200 for 40 s and -100 rpm every 15 s (next drop in 12 s), the ramp reaches 3200
+long after the hold ends, so only the ramp-down is named (`slow ramp-down: easing down from 4000 rpm, -100 rpm every
+15 s; 4000 -> 3000 rpm (the curve value) in about 147 s`); at 3300 rpm (next drop in 3 s) both act
+(`hysteresis: the curve step stays at 3200 rpm (the curve at this temp is 3000) for up to 40 s more (temp within 3 C of
+the last step); slow ramp-down: easing down from 3300 rpm, -100 rpm every 15 s; 3300 -> 3000 rpm (the curve value) in
+about 57 s`). The same poll's numbers are also logged as `whyv="held= left= hfloor= settle= up= step= every= next= poll=
+ramp= boost= hc="`. The app's caption under the chart ("Why the fan is not on the curve: ...") is computed by the app
+from the chart's own two values, the actual fan rpm and the curve value at the live temp, with the `whyv` numbers;
+with a fan-curve.ps1 older than 1.0.2 (no `whyv`) it reads the held step, the ramp clock and the room floor from the
+line's `curve=`, `ramp=` and `floor=`, the hold left from its why text (else hysteresisHoldSec) and the step, interval
+and poll from the config, and says "about" (other plain reasons, for example `+200 rpm: room is warm`,
+`boost: temp rising fast, +400 rpm`), and the Curve chart draws the actual fan rpm as its own ring
 marker next to the curve value at the live temp (rounded to 100 rpm and held in min..max fan, as the script reads the
 curve), with that line under it. A dashed line in the ring's colour runs across the whole plot at the current fan rpm
 (the final value of the last log line), so the gap between the curve dot at the live temp and the fan reads at a
@@ -297,6 +365,15 @@ LibreHardwareMonitor once the CPU temp driver is installed.
 5. First release: push a tag `v1.0.0`; the workflow makes the release the updater finds.
 6. v1.0.1 (dashboard and Settings split, HOW-TO-TUNE.md in the zip): main pushes the signed tag `v1.0.1`; the running
    app offers it through Check for updates, then turn the task off and on once (step 1).
+7. v1.0.2 (Update now updates in place in every layout): main pushes the signed tag `v1.0.2`. A v1.0.0 or v1.0.1 copy
+   in `app\publish` (fan-curve.ps1 at the repo root) cannot reach it from its own button: that code treats this layout as
+   a build from source and only opens the release page; no release can change code that already runs. A copy from the
+   release zip (exe next to fan-curve.ps1) updates itself from 1.0.0 as before. Shortest path for `app\publish`, once:
+   close the app, `git pull` in the repo (brings the new fan-curve.ps1 to the root), `node app/publish-app.mjs` (rebuilds
+   `app\publish\FanCurveApp.exe` as 1.0.2), start the app, then turn the task off and on once (step 1). From 1.0.2 on,
+   Update now swaps both places itself. The running RazerFanCurve task keeps the old fan-curve.ps1 until it is restarted:
+   the app restarts a running task at its first start after the swap and logs it to `_update\swap.log`; when it cannot,
+   the About update line tells you to turn the fan task off and on once.
 
 ## License
 

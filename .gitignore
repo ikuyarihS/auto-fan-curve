@@ -15,5 +15,8 @@ ambient.json.tmp
 app/bin/
 app/obj/
 app/publish/
+app/publish-*/
 dist/
 _update/
+# LibreHardwareMonitor folder the updater's split-layout swap copies next to the root fan-curve.ps1
+lhm/

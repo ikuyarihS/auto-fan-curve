@@ -100,8 +100,14 @@ table: in the column header), never beside the box, so every row stays 40px and 
   control is kept; none is lost in the move.
 - Curve table row: point number, °C box with - and + steppers, rpm box with - and + steppers, then a trash button
   (glyph.delete) with tooltip and accessible name "Remove point N"; both steppers use the same icon family and size.
-- Check for updates: a click always shows a line next to the button: "Checking..." at once, then "Up to date (x.y.z)",
-  "Update available: x.y.z" with an Install button, or "Could not check: <reason>".
+- Check for updates: a click always shows a line next to the button, the current version first: "Version x.y.z -
+  checking..." at once, then "Version x.y.z - up to date", "Version x.y.z - update available: a.b.c" with an Install
+  button, or "Version x.y.z - could not check: <reason>". At the first start after an update the line also says what
+  happened to the fan task (restarted so it runs the new fan-curve.ps1, or turn it off and on once). When the swap
+  itself stopped (swap.log ends "swap FAILED ..."), the next start says once "The last update did not finish:
+  <reason>." and names what works: click Install again while Check for updates still offers the update, else (the app
+  was replaced, another file such as lhm\ was not, so it reads up to date) turn the fan task off, close the app, unpack
+  the release zip over the install folder, start the app and turn the task on. Never only "run Update now again".
 - CPU temp driver box: one or two short lines saying when the driver is needed (CPU temp through LibreHardwareMonitor
   with no ThrottleStop or HWiNFO source) and when it is optional (an older CPU source works, so the fan already works).
 

@@ -117,14 +117,14 @@ clamps to on its own; "suggested" = my advice only, nothing enforces it.
 | Key | What it does | Default | Safe range | Symptom it fixes |
 |---|---|---|---|---|
 | `ambientEnabled` | switch: raises the minimum fan when the room estimate is above the base; false = nothing fetched, no floor | true | true / false | idle too loud on a warm day (false, or raise the base) |
-| `roomTempC` | your indoor room temp; it drives the floor | 26 | app and script: 10..40 | floor wrong for your room (set your real room temp) |
+| `roomTempC` | your indoor room temp: the base of the estimate the floor uses (the outdoor temp moves it once a location is set; `outdoorNudge` 0 pins it) | 26 | app and script: 10..40 | floor wrong for your room (set your real room temp) |
 | `ambientBaseC` | room temp where the floor starts to rise | 25 | app: 15..40 | floor kicks in too early (raise) |
 | `ambientRpmPerC` | rpm added to the minimum per C above the base (capped at maxRpm) | 100 | app: 0..500 | room heat makes idle too loud (lower) or too warm (raise) |
 | `ambientEverySec` | how often the outdoor temp is fetched (Open-Meteo) | 900 | app: 60..3600; script: at least 60 | none for the fan; network use |
-| `outdoorNudge` | share of (outdoor - roomTempC) added to the estimate | 0.1 | script: 0..1 | estimate swings with the weather (lower) |
-| `outdoorNudgeMaxC` | largest nudge in C either way | 1.5 | script: 0..5 | same |
+| `outdoorNudge` | share of (outdoor - roomTempC) added to the estimate | 0.6 | script: 0..1 | estimate swings with the weather (lower) |
+| `outdoorNudgeMaxC` | largest move of the estimate in C either way | 6 | script: 0..10 | same |
 | `indoorSetpointC` | older name of `roomTempC`, read only when `roomTempC` is missing | none | script: 10..40 (same clamp as roomTempC) | an old config: rename it to `roomTempC` |
-| `location` | `{ "name", "latitude", "longitude" }`: where the Open-Meteo outdoor temp is fetched for the nudge; only the coordinates rounded to 2 decimals are sent | none: nothing fetched, the estimate is roomTempC alone | script: latitude -90..90, longitude -180..180 (outside = not fetched, logged) | Room (est.) ignores the weather (set it), or you want nothing fetched (leave it unset) |
+| `location` | `{ "name", "latitude", "longitude" }`: where the Open-Meteo outdoor temp that moves the estimate is fetched; only the coordinates rounded to 2 decimals are sent | none: nothing fetched, the estimate is roomTempC alone | script: latitude -90..90, longitude -180..180 (outside = not fetched, logged) | Room (est.) ignores the weather (set it), or you want nothing fetched (leave it unset) |
 | `latitude`, `longitude`, `locationName` | flat keys the script reads when `location` lacks them | none | as `location` | an old or hand-made config |
 | `locationMode` | read by the app only, never by the script: `auto` = Windows location (only when Windows already allows it), `manual` = city search or raw lat/lon; the app writes the result to `location` | `auto` | `auto` / `manual` | wrong city picked (`manual`) |
 
@@ -132,8 +132,10 @@ Set the location in the app, Settings > Location (the script's log says the same
 `FanCurveApp.exe --location detect` or `FanCurveApp.exe --location manual <city> [--pick n]`.
 
 Estimate: indoor = roomTempC + clamp((outdoor - roomTempC) * outdoorNudge, -outdoorNudgeMaxC, +outdoorNudgeMaxC).
-With no location set nothing is fetched and the estimate is roomTempC alone. With the defaults (room 26, base 25) the
-floor is minRpm + 100.
+With no location set nothing is fetched and the estimate is roomTempC alone: with the defaults (room 26, base 25) the
+floor is then minRpm + 100. With a location the outdoor temp moves it (defaults nudge 0.6, max 6 C): outdoor 18.5 C
+(e.g. Hanoi in winter) gives 26 - 4.5 = 21.5 C, below the base, so the floor adds +0 (minRpm); outdoor 35 C gives 31.4 C,
+so the floor is minRpm + 600 (capped at maxRpm). Set `outdoorNudge` 0 to pin the estimate to roomTempC.
 
 ### Target mode (only with `"mode": "target"`)
 

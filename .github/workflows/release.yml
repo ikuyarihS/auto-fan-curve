@@ -65,6 +65,28 @@ jobs:
         shell: pwsh
         run: Compress-Archive -Path dist/pkg/* -DestinationPath "dist/auto-fan-curve-$env:VER.zip"
 
+      # The zip "Update now" swaps in: the app and the script files at its root (the updater refuses a zip without
+      # FanCurveApp.exe and copies fan-curve.ps1 and its helpers to where the running copy keeps them), never a
+      # fan-curve.json (the user's config is never replaced), and the exe's file version is the tag's version (else the
+      # updated app would offer the same update again). Any miss stops the run before a release exists.
+      - name: Check the zip
+        shell: pwsh
+        run: |
+          $zip = "dist/auto-fan-curve-$env:VER.zip"
+          if (-not (Test-Path -LiteralPath $zip)) { Write-Host "::error::$zip is missing."; exit 1 }
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $z = [System.IO.Compression.ZipFile]::OpenRead((Resolve-Path -LiteralPath $zip).Path)
+          try { $names = @($z.Entries | ForEach-Object { $_.FullName -replace '\\', '/' }) } finally { $z.Dispose() }
+          $need = @('FanCurveApp.exe', 'FanCurveApp.dll', 'fan-curve.ps1', 'install-task.ps1', 'fan-curve.example.json', 'lhm/LibreHardwareMonitorLib.dll')
+          $missing = @($need | Where-Object { $names -notcontains $_ })
+          if ($missing.Count -gt 0) { Write-Host "::error::$zip lacks at its root: $($missing -join ', '). Update now cannot swap it in."; exit 1 }
+          $cfg = @($names | Where-Object { ($_ -split '/')[-1] -ieq 'fan-curve.json' })
+          if ($cfg.Count -gt 0) { Write-Host "::error::$zip holds $($cfg -join ', '): an update would replace the user's config."; exit 1 }
+          $fv = (Get-Item -LiteralPath 'dist/pkg/FanCurveApp.exe').VersionInfo
+          $got = "$($fv.FileMajorPart).$($fv.FileMinorPart).$($fv.FileBuildPart)"
+          if ($got -ne $env:VER) { Write-Host "::error::FanCurveApp.exe is version $got, the tag says $env:VER."; exit 1 }
+          Write-Host "Zip ok: $zip, $($names.Count) entries, FanCurveApp.exe $got"
+
       # Exactly one published release per tag, holding the zip; never adds a second release.
       - name: Publish the release
         shell: bash

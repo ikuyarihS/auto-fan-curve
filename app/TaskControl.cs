@@ -11,6 +11,7 @@ namespace FanCurveApp
         public string State = "Unknown";   // Running | Ready | Queued | Disabled | NotFound | Error | Unknown
         public string Detail = "";
         public bool Running => State == "Running";
+        public bool Skipped;   // RestartIfRunning left the task alone: it did not read Running right before the restart
         public bool CanToggle => State == "Running" || State == "Ready" || State == "Queued";
     }
 
@@ -67,12 +68,58 @@ namespace FanCurveApp
 
         // Save's restart: the new script takes the fan over at once, so no auto restore in between; when the task does not
         // come back (start failed, or it ended at once) the fan goes back to auto instead of staying at its last rpm
+        // (--task restart: an explicit restart, it starts a task that is off too)
         public static TaskState Restart()
         {
             var s = Act("Stop-ScheduledTask", "Ready");
             if (s.State == "Error") return s;
             WaitLockFree(15000);   // else the new script finds the old lock and exits at once
-            var st = Start();
+            return AfterStart(Start());
+        }
+
+        // the restart of Save and of the first start after an update: ONE powershell call reads the task state and runs
+        // Stop and Start only while Get-ScheduledTask reads Running right there, so a task turned off in Task Scheduler after
+        // the app last read it (that read plus the spawn of a powershell take about a second) stays off; a separate read
+        // and then a Stop call left that gap open, and the Start turned the stopped task back on. Between Stop and Start it
+        // waits for the old script to free its lock (as WaitLockFree). __TASK__ and __MUTEX__ are filled in; the text holds
+        // no double quote, so a test can lift it from this file and run it against stub cmdlets.
+        internal const string RestartIfRunningPs =
+            "$ErrorActionPreference='Stop'; $n='__TASK__'; " +
+            "$s=[string](Get-ScheduledTask -TaskName $n).State; " +
+            "if ($s -ne 'Running') { 'restart:skipped ' + $s; exit 0 }; " +
+            "Stop-ScheduledTask -TaskName $n; 'restart:stopped'; " +
+            "for ($i=0; $i -lt 20 -and [string](Get-ScheduledTask -TaskName $n).State -eq 'Running'; $i++) { Start-Sleep -Milliseconds 250 }; " +
+            "$sw=[Diagnostics.Stopwatch]::StartNew(); " +
+            "while ($sw.ElapsedMilliseconds -lt 15000) { $m=$null; $held=$true; try { $held=[Threading.Mutex]::TryOpenExisting('__MUTEX__', [ref]$m); if ($held) { $m.Dispose() } } catch [UnauthorizedAccessException] { $held=$true }; if (-not $held) { break }; Start-Sleep -Milliseconds 200 }; " +
+            "Start-ScheduledTask -TaskName $n; 'restart:started'";
+
+        public static TaskState RestartIfRunning()
+        {
+            var r = Ps(RestartIfRunningPs.Replace("__TASK__", TaskName).Replace("__MUTEX__", LockName().Replace("'", "''")));
+            var outp = (r.Output ?? "").Trim();
+            int skip = outp.IndexOf("restart:skipped ", StringComparison.Ordinal);
+            if (r.Code == 0 && skip >= 0)
+            {
+                var now = Query(); now.Skipped = true;
+                now.Detail = (now.Detail.Length > 0 ? now.Detail + "; " : "") + "not restarted: the task read "
+                    + FirstLine(outp.Substring(skip + "restart:skipped ".Length)) + " right before the restart (turned off meanwhile), so it was left as is";
+                return now;
+            }
+            int stop = outp.IndexOf("restart:stopped", StringComparison.Ordinal);
+            if (r.Code != 0)
+            {
+                // nothing stopped yet: nothing changed; stopped but not started again: the fan goes back to auto below
+                if (stop < 0) return outp.Contains("No MSFT_ScheduledTask") ? NotFound() : new TaskState { State = "Error", Detail = "restart failed: " + FirstLine(outp) };
+                return AfterStart(new TaskState { State = "Error", Detail = "Start-ScheduledTask failed: " + FirstLine(outp.Substring(stop + "restart:stopped".Length).Trim()) });
+            }
+            TaskState s = Query();
+            for (int i = 0; i < 20 && s.State != "Running" && s.State != "Queued"; i++) { Thread.Sleep(250); s = Query(); }
+            return AfterStart(s);
+        }
+
+        // after a restart's Start: a task that ended at once (or never started) puts the fan back to auto
+        static TaskState AfterStart(TaskState st)
+        {
             if (st.State == "Running" || st.State == "Queued")
             {
                 // a start that ends at once (lock still held, bad config) reads Running first: look again after 3 s
@@ -128,11 +175,17 @@ namespace FanCurveApp
             }
         }
 
+        // the script's single-instance lock name (same rule as fan-curve.ps1)
+        static string LockName()
+        {
+            var t = Environment.GetEnvironmentVariable("FANCURVE_TEST_MUTEX");
+            return string.IsNullOrEmpty(t) ? @"Global\RazerFanCurve" : @"Global\FanCurveTest-" + t;
+        }
+
         // true once no process holds the script's single-instance lock (same name rule as fan-curve.ps1), or after ms
         public static bool WaitLockFree(int ms)
         {
-            var t = Environment.GetEnvironmentVariable("FANCURVE_TEST_MUTEX");
-            var name = string.IsNullOrEmpty(t) ? @"Global\RazerFanCurve" : @"Global\FanCurveTest-" + t;
+            var name = LockName();
             var sw = Stopwatch.StartNew();
             while (true)
             {

@@ -108,7 +108,10 @@ namespace FanCurveApp
                 case "--smoke": return Smoke(cfg);
                 case "--render": NewApp(); return MainWindow.Cli(args, cfg);
                 case "--update-ui": NewApp(); return MainWindow.Cli(args, cfg);
+                case "--design-probe": NewApp(); return MainWindow.Cli(args, cfg);
                 case "--startup": return MainWindow.Cli(args, cfg);
+                case "--after-swap": return MainWindow.Cli(args, cfg);
+                case "--why-caption-test": return WhyCaptionTest.Run(args);
             }
             // the window path takes only --config <json>, --tray and the tests' --run-key: any other leading argument (an
             // unknown option or a bare word / path; the app takes no positional argument) is a usage error (rc 2) that never
@@ -174,8 +177,14 @@ Test:
                                    the fan is never written, the real log is untouched) and print its log
   --render <png> [--config <json>] [--theme dark|light|system] [--width <px>] [--expand] [--live <C>:<rpm>]
                                    draw offscreen, never shown (--live: chart temp and actual rpm for tests)
-  --update-ui [--config <json>] [--with-start-check]   click Check for updates headless (FANCURVE_UPDATE_FEED stub)
-                                   and print every status text it showed
+  --design-probe <dir> [--config <json>] [--theme dark|light|system] [--width <px>]   design receipt, offscreen: dashboard.png,
+                                   settings.png and close-trace.json (exit 1 on a one-column card pass while Settings closes)
+  --update-ui [--config <json>] [--with-start-check | --app-start]   click Check for updates headless (FANCURVE_UPDATE_FEED
+                                   stub) and print every status text it showed; --app-start: no click, the start check
+                                   posted as the app posts it, with no synchronization context (the real start path)
+  --why-caption-test [--script <fan-curve.ps1>]   the chart caption fixtures (screenshot, hold only, ramp only,
+                                   both, floor, on the curve) through the app's caption and fan-curve.ps1 Get-WhyPlain;
+                                   prints PASS/FAIL per fixture, exit 0 = all pass, 1 = a fail, 2 = not measured
   --smoke [--config <json>]        build the window without showing it
 Run:
   --task state|start|stop|restart  the fan-curve scheduled task (stop puts the fan back in auto)

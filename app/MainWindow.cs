@@ -145,11 +145,17 @@ namespace FanCurveApp
         static readonly string[] SectionGlyphs = { "", "", "", "", "" };
         // --render --section <key>: only that Settings section drawn; --render --width: the page width the panel sizes from
         public static string RenderSection; public static double RenderWidth;
+        // --render --close-trace: headless stands in for the slide-out (the panel stays shown until EndClose, as during the
+        // real animation), and every StatGrid arrange pass is recorded with its phase and page width
+        static bool RenderSlide; static List<TracePass> LayoutTrace; static string TracePhase; static double TracePage;
+        sealed class TracePass { public string phase { get; set; } public double page { get; set; } public int cols { get; set; } public double width { get; set; } public int cards { get; set; } }
         // the curve chart, the task state dot and the Start with Windows checkbox (HKCU Run key)
         readonly Canvas chart = new Canvas { ClipToBounds = true, Height = 240 };
         // the ACTUAL fan rpm (last log reading) drawn as its own marker next to the curve value at the live temp, and the
         // script's plain why="..." (logged when the fan differs from the curve) as one line under the chart
         int? liveRpm;
+        // the newest reading's log line (null for none, an exit or a fallback line): the caption's held step, hold and ramp
+        string whyLine;
         readonly TextBlock whyText = new TextBlock { TextWrapping = TextWrapping.Wrap, FontSize = Tokens.TextBody, Margin = new Thickness(0, Tokens.S2, 0, 0), Visibility = Visibility.Collapsed };
         readonly SH.Ellipse stateDot = new SH.Ellipse { Width = 10, Height = 10 };
         // the state word store (On, Off, Queued, Not installed, Error, Unknown; PillWord): the dashboard shows the state as the
@@ -214,9 +220,12 @@ namespace FanCurveApp
             // the CPU temp driver (PawnIO): the installed version now, the latest release once per start in the background
             // (never blocks the window; a network failure is a quiet note). Headless runs read only a test feed, never the network
             driverState = PawnIo.Check(headless && PawnIo.FeedStubbed); ShowDriver();
-            if (!headless) _ = CheckDriverLatest();
+            // the start checks are posted to the dispatcher: this constructor runs before app.Run, with no synchronization
+            // context, so a check started here resumed off the UI thread and its label write threw unseen (v1.0.1: About kept
+            // "Checking..." until a click); posted, they resume on the UI thread and update the label, shown or not (--tray too)
+            if (!headless) PostCheck(CheckDriverLatest);
             // updates: one check of GitHub Releases at start (never in headless runs: --render, --smoke)
-            if (!headless) _ = CheckUpdates(false);
+            if (!headless) PostCheck(() => CheckUpdates(false));
             if (headless) return;
             Loaded += (s, e) => Entrance();
             BuildTray();
@@ -224,7 +233,143 @@ namespace FanCurveApp
             timer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(3) };
             timer.Tick += (s, e) => { tick++; RefreshLogs(); if (IsVisible || tick % 5 == 0) RefreshState(); };
             timer.Start();
-            RefreshState();
+            // the first task state poll and the after-update task restart are posted too (same cause as the start checks
+            // above: an await started here resumes off the UI thread and its label write throws unseen)
+            Dispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.Background, new Action(RefreshState));
+            PostCheck(AfterSwap);
+        }
+
+        // after Update now the swap script starts the app again, but the RazerFanCurve task keeps running the old fan-curve.ps1
+        // (its powershell read the script once at start) until the task is restarted. At the first start after a swap
+        // (<exe folder>\_update\swap.log ends with "swap done", or with "robocopy exit N", N below 8, when the swap script of
+        // the app the update came from, 1.0.1 or older, wrote it) a running task is restarted through the Fan task control
+        // (TaskControl.RestartIfRunning, as Save does), and the outcome is logged to swap.log (a line is appended before the restart, so
+        // the next start finds no "swap done" last line and never restarts it again). A task that is off, not installed, or a
+        // config that is not the task's gets a status line instead. swapNote stays on the About update line.
+        // An older swap's "robocopy exit N" of 8 or more (some files may not have been replaced) also gets the status line.
+        // FinishSwap holds the logic; --after-swap drives it with a stub task (tests never touch the real one).
+        string swapNote;
+        async Task AfterSwap()
+        {
+            var line = await FinishSwap(Path.Combine(UpdateService.InstallDir(), "_update", "swap.log"), liveConfig, () => TaskControl.Query(),
+                async () =>
+                {
+                    // RestartIfRunning reads the state in the same powershell call that runs Stop and Start: a task turned
+                    // off in Task Scheduler since FinishSwap read it is left off, never started again by the restart
+                    bool left = false;
+                    await RunAction(() => { var r = TaskControl.RestartIfRunning(); left = r.Skipped; return r; }, null);
+                    if (left) return StoppedBeforeRestart;
+                    return actionError == null && task != null && task.Running ? null : (actionError ?? (string.IsNullOrEmpty(task?.Detail) ? "the task did not come back" : task.Detail));
+                });
+            if (line != null) { swapNote = line; UpdStatus(updateText.Text); }
+        }
+
+        // the last swap.log line: "done" = the swap copied everything ("swap done"; the swap script of 1.0.1 and older ends
+        // "robocopy exit N", N below 8 = copied), "failed" = that older script's exit of 8 or more, null = no swap to finish
+        // (no log, or a log a start already handled), "aborted" = "swap FAILED ..." (the swap script stopped and never started
+        // the app: the next manual start shows the reason once, then marks it seen in swap.log)
+        internal static string SwapEnd(string last)
+        {
+            var t = (last ?? "").Trim();
+            if (t == "swap done") return "done";
+            if (t.StartsWith("swap FAILED", StringComparison.Ordinal)) return "aborted";
+            var m = System.Text.RegularExpressions.Regex.Match(t, @"^robocopy exit (\d+)\b");
+            if (!m.Success) return null;
+            return int.TryParse(m.Groups[1].Value, out var code) && code < 8 ? "done" : "failed";
+        }
+
+        const string ToggleHint = "turn the fan task off and on once (the power button) so it runs the new fan-curve.ps1";
+
+        // the restart callback's answer when the task was no longer running right before the restart (it is left off)
+        internal const string StoppedBeforeRestart = "\u0001stopped-before-restart";
+
+        // the reason of a "swap FAILED ..." line in plain words: "swap FAILED <code>" = a robocopy step stopped with that exit
+        // code; "swap FAILED: <text>" = the swap script's own reason
+        internal static string SwapFailReason(string last)
+        {
+            var r = (last ?? "").Trim();
+            r = r.Length >= "swap FAILED".Length ? r.Substring("swap FAILED".Length).TrimStart(':', ' ') : "";
+            if (int.TryParse(r, out var code))
+                return "a file copy stopped with robocopy exit " + code + " (a file in use, such as lhm\\ loaded by the fan task, differs from the release and could not be replaced)";
+            return r.Length == 0 ? "the swap script stopped (see _update\\swap.log)" : r;
+        }
+
+        // the status line for a fan task that is not running after a swap, in plain words for every TaskState
+        // (Running is handled by the restart; Ready | Queued | Disabled | NotFound | Error | Unknown, or anything else)
+        internal static string NotRunningLine(string state)
+        {
+            switch (state ?? "")
+            {
+                case "Ready": return "Updated: the fan task is off; it runs the new fan-curve.ps1 when turned on.";
+                case "Queued": return "Updated: the fan task is starting; it runs the new fan-curve.ps1 once it starts.";
+                case "Disabled": return "Updated: the fan task is disabled in Task Scheduler; enable it there and turn it on, then it runs the new fan-curve.ps1.";
+                case "NotFound": return "Updated: the fan task is not installed, so nothing runs fan-curve.ps1 yet; run install-task.ps1 once in an admin PowerShell (it sits next to fan-curve.ps1) to install it.";
+                case "Error": return "Updated, but the app could not read the fan task state; " + ToggleHint + ".";
+                default: return "Updated, but the fan task state is not known; " + ToggleHint + ".";
+            }
+        }
+
+        // the first start after a swap: a running fan task is restarted (restart returns null when the task came back, else
+        // the reason) so it runs the new fan-curve.ps1. Every outcome appends one line to swap.log, which is also the marker:
+        // the log then ends with neither "swap done" nor "robocopy exit N", so a later start does nothing. Returns the status
+        // line for the About update line, null when there was no swap to finish.
+        internal static async Task<string> FinishSwap(string log, bool live, Func<TaskState> query, Func<Task<string>> restart)
+        {
+            string last;
+            try { if (!File.Exists(log)) return null; last = File.ReadAllLines(log).LastOrDefault(l => l.Trim().Length > 0); } catch { return null; }
+            var end = SwapEnd(last);
+            if (end == null) return null;
+            bool Note(string m) { try { File.AppendAllText(log, m + Environment.NewLine); return true; } catch { return false; } }
+            if (end == "aborted")
+            {
+                // shown once: the appended line is the "seen" mark (the log no longer ends with "swap FAILED"), and the task
+                // is never restarted (the install may be mixed: exe new, lhm\ or fan-curve.ps1 old)
+                var why = SwapFailReason(last);
+                Note("the app showed the failed swap once: " + why);
+                // a robocopy step may have replaced FanCurveApp.exe before a later one (lhm\ held by the fan task) stopped: the
+                // app then reads up to date and Check for updates shows no Install button, so the line names the step that works
+                var dir = Path.GetDirectoryName(Path.GetDirectoryName(Path.GetFullPath(log))) ?? "the app folder";
+                return "The last update did not finish: " + why + ". If Check for updates still offers the update, click Install again."
+                    + " If it reads up to date (the app was replaced, another file was not): turn the fan task off (the power button; it holds lhm\\ open),"
+                    + " close the app (also from the tray icon), unpack the release zip from GitHub Releases over " + dir
+                    + " (it holds no fan-curve.json, so your settings stay; when fan-curve.ps1 sits in the folder above, copy fan-curve.ps1 and lhm\\ there too),"
+                    + " then start the app and turn the task on.";
+            }
+            if (end == "failed")
+            {
+                Note("fan task not restarted after the swap: the older swap script logged " + last.Trim());
+                return "Updated, but the older updater logged " + last.Trim() + " (some files may not have been replaced; see _update\\swap.log): " + ToggleHint + ".";
+            }
+            if (!live) { Note("fan task not restarted after the swap: the app runs with another config"); return "Updated: " + ToggleHint + "."; }
+            TaskState st;
+            try { st = await Task.Run(query); }
+            catch (Exception ex) { st = new TaskState { State = "Unknown", Detail = ex.Message }; }
+            if (!st.Running)
+            {
+                bool off = st.State == "Ready";
+                Note(off ? "fan task off after the swap: it runs the new fan-curve.ps1 when turned on" : "fan task not restarted after the swap: state " + st.State);
+                return NotRunningLine(st.State);
+            }
+            // the marker goes in first: when it cannot be written the task is not restarted (no restart on every start)
+            if (!Note("fan task restart after the swap: started")) return "Updated: " + ToggleHint + ".";
+            // the state is read again right before the restart: a task turned off in Task Scheduler since the read above is
+            // left off (a restart would start it again and undo that stop)
+            try { st = await Task.Run(query); }
+            catch (Exception ex) { st = new TaskState { State = "Unknown", Detail = ex.Message }; }
+            if (!st.Running)
+            {
+                Note("fan task not restarted after the swap: it was no longer running right before the restart (state " + st.State + ")");
+                return NotRunningLine(st.State);
+            }
+            string err;
+            try { err = await restart(); } catch (Exception ex) { err = ex.Message; }
+            if (err == StoppedBeforeRestart)
+            {
+                Note("fan task not restarted after the swap: it was turned off right before the restart, so it was left off");
+                return NotRunningLine("Ready");
+            }
+            Note(err == null ? "fan task restarted by the app after the swap: it now runs the new fan-curve.ps1" : "fan task restart after the swap FAILED: " + err);
+            return err == null ? "Updated: the fan task was restarted and now runs the new fan-curve.ps1." : "Updated, but the fan task restart failed: " + ToggleHint + ".";
         }
 
         // design: Segoe UI Variable, type scale 12/14/16/20/28/40, spacing on 4/8, colours only from the Fluent theme
@@ -444,6 +589,8 @@ namespace FanCurveApp
                 foreach (UIElement e in InternalChildren) if (e.Visibility == Visibility.Collapsed) e.Arrange(new Rect(0, 0, 0, 0));
                 if (n == 0) return final;
                 int c = Cols(final.Width);
+                // --close-trace: every arrange pass of every stat grid, with the page width of its phase
+                LayoutTrace?.Add(new TracePass { phase = TracePhase, page = TracePage, cols = c, width = Math.Round(final.Width, 1), cards = n });
                 double cw = Math.Max(0, (final.Width - Gap * (c - 1)) / c), y = 0;
                 var rows = RowHeights(c);
                 for (int i = 0; i < n; i++)
@@ -474,10 +621,6 @@ namespace FanCurveApp
         // a stat value's shown text (its runs): TextBlock.Text keeps the old value once the runs are set through Inlines
         static string StatText(TextBlock t) => string.Concat(t.Inlines.OfType<System.Windows.Documents.Run>().Select(r => r.Text));
 
-        static void OpenLink(string url)
-        {
-            try { System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(url) { UseShellExecute = true }); } catch { }
-        }
 
         // the fan backend line of the hero, from the script's last "fan backend: <name> (<why>)" log line
         static string BackendLine(SourceInfo s)
@@ -629,41 +772,59 @@ namespace FanCurveApp
         }
 
         // updates (GitHub Releases, the RecBox flow): UpdateService reads releases/latest at start and on the button; a newer release shows its version
-        // and Update now (download, swap the folder, restart); a build from source opens the release page instead
+        // and Update now (download, swap the exe folder and fan-curve.ps1 where it lives, restart); a release with no zip gets a status line only
         // v1.0.0 "dead button": the start check set the button disabled and wrote nothing until it ended, and it used the
         // download's HttpClient (5 minute timeout), so a slow or stalled releases/latest request left a greyed button next
         // to the plain "Version 1.0.0" line and a click did nothing. Now no check disables the button, every check writes
-        // "Checking..." at once, a click during a running check joins it, the check times out after
-        // UpdateService.CheckTimeoutSec, and every outcome writes one line: "Up to date (v)", "Update available: v" with
-        // the Install button, or "Could not check: <reason>".
+        // "Version <current> - checking..." at once (the current version is always on the line), a click during a running
+        // check joins it, the check times out after UpdateService.CheckTimeoutSec (a watchdog ends it 20 s later whatever
+        // the request does), and every outcome writes one line: "Version <current> - up to date", "Version <current> -
+        // update available: v" with the Install button, or "Version <current> - could not check: <reason>".
         async Task CheckUpdates(bool manual)
         {
-            UpdStatus("Checking...");
+            UpdStatus(CheckingText);
             try
             {
                 if (updateCheck == null || updateCheck.IsCompleted) updateCheck = UpdateService.CheckAsync();
-                var r = await updateCheck;
+                var check = updateCheck;
+                if (await Task.WhenAny(check, Task.Delay(TimeSpan.FromSeconds(UpdateService.CheckTimeoutSec + 20))) != check)
+                {
+                    if (updateCheck == check) updateCheck = null;
+                    throw new TimeoutException();
+                }
+                var r = await check;
                 if (r.Version == null) throw new InvalidDataException("the latest release names no version (tag " + (r.Tag.Length > 0 ? r.Tag : "none") + ")");
                 if (UpdateService.IsNewer(r))
                 {
                     pendingUpdate = r;
                     installBtn.Visibility = Visibility.Visible;
-                    installBtn.ToolTip = UpdateService.InstallDir() != null ? "Download the release zip, swap the install folder and restart the app"
-                        : "This copy was built from source: Install opens the release page";
+                    installBtn.ToolTip = !string.IsNullOrEmpty(r.AssetUrl) ? "Download the release zip, swap the app folder and fan-curve.ps1 where it lives, and restart the app"
+                        : "This release has no auto-fan-curve zip: Install only says so on the status line";
                     AutomationProperties.SetName(installBtn, "Install " + r.Version);
-                    UpdStatus($"Update available: {r.Version}");
+                    UpdStatus($"Version {UpdateService.Current} - update available: {r.Version}");
                 }
                 else
                 {
                     pendingUpdate = null; installBtn.Visibility = Visibility.Collapsed;
-                    UpdStatus($"Up to date ({UpdateService.Current})");
+                    UpdStatus($"Version {UpdateService.Current} - up to date");
                 }
             }
-            catch (Exception e) { UpdStatus("Could not check: " + UpdateService.Reason(e)); }
+            catch (Exception e) { UpdStatus($"Version {UpdateService.Current} - could not check: " + UpdateService.Reason(e)); }
         }
 
-        // the update status line (and, for --update-ui, the trail of every text it showed)
-        void UpdStatus(string s) { updateText.Text = s; updateTrail?.Add(s); }
+        static string CheckingText => $"Version {UpdateService.Current} - checking...";
+
+        // the update status line (and, for --update-ui, the trail of every text it showed); a write from off the UI thread
+        // goes through the dispatcher, never a throw that leaves the old text on the line
+        void UpdStatus(string s)
+        {
+            if (!Dispatcher.CheckAccess()) { Dispatcher.BeginInvoke(new Action(() => UpdStatus(s))); return; }
+            updateText.Text = swapNote == null || s.EndsWith(swapNote) ? s : s + ". " + swapNote; updateTrail?.Add(s);
+        }
+
+        // a start check posted to the dispatcher: it runs once the dispatcher pumps (app.Run), with the UI synchronization
+        // context, so every await in it resumes on the UI thread
+        void PostCheck(Func<Task> check) => Dispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.Background, new Action(() => _ = check()));
 
         // the Settings panel (app/DESIGN.md, Layout; Z-22, K-1, A-8): false = closed, true = open on the right. The dashboard
         // always stays visible: the panel pushes it when the page keeps dash.min beside the panel (the window first widens by
@@ -696,11 +857,29 @@ namespace FanCurveApp
             }
             else
             {
+                // the panel leaves the dashboard's column before the window gives back the width it added: a pushed panel
+                // kept its Auto column through the slide-out, so the shrunk window left the dashboard about 280 px for
+                // the length of the slide (the stat cards in one column); it slides out over the full-width dashboard
+                UndockPanel();
                 if (widened > 0) { Width = Math.Max(MinWidth, ActualWidth - widened); widened = 0; }
                 if (!headless && IsLoaded) Slide(false);
-                else { panelBorder.Visibility = Visibility.Collapsed; scrim.Visibility = Visibility.Collapsed; }
+                else if (!RenderSlide) EndClose();
                 if (IsLoaded) settingsBtn.Focus();
             }
+        }
+
+        // closing: the panel takes the overlay slot (both columns, right-aligned, its width kept), so the Auto column
+        // holds nothing and the dashboard gets the whole page on the first layout pass
+        void UndockPanel()
+        {
+            Grid.SetColumn(panelBorder, 0); Grid.SetColumnSpan(panelBorder, 2);
+            if (!double.IsNaN(panelBorder.Width)) panelBorder.HorizontalAlignment = HorizontalAlignment.Right;
+        }
+
+        // the end of the slide-out (or a close with no slide): the panel and the scrim hide
+        void EndClose()
+        {
+            panelBorder.Visibility = Visibility.Collapsed; scrim.Visibility = Visibility.Collapsed;
         }
 
         // panel width (Z-22): 40% of the page, never under panel.min or over panel.max
@@ -738,7 +917,7 @@ namespace FanCurveApp
                 panelSlide.BeginAnimation(TranslateTransform.XProperty, new System.Windows.Media.Animation.DoubleAnimation(open ? p : 0, open ? 0 : p, ms) { EasingFunction = ease });
             else { panelSlide.BeginAnimation(TranslateTransform.XProperty, null); panelSlide.X = 0; }
             var fade = new System.Windows.Media.Animation.DoubleAnimation(open ? 0 : 1, open ? 1 : 0, ms) { EasingFunction = ease };
-            if (!open) fade.Completed += (s, e) => { if (!settingsShown) { panelBorder.Visibility = Visibility.Collapsed; scrim.Visibility = Visibility.Collapsed; } };
+            if (!open) fade.Completed += (s, e) => { if (!settingsShown) EndClose(); };
             panelBorder.BeginAnimation(OpacityProperty, fade);
         }
 
@@ -769,7 +948,8 @@ namespace FanCurveApp
         async Task InstallClick()
         {
             if (pendingUpdate == null) { await CheckUpdates(true); return; }
-            if (UpdateService.InstallDir() == null) { OpenLink(pendingUpdate.Page); UpdStatus($"Update available: {pendingUpdate.Version} (opened the release page)"); return; }
+            // the app never opens a browser (owner): a release with no auto-fan-curve zip gets a status-line message only
+            if (string.IsNullOrEmpty(pendingUpdate.AssetUrl)) { UpdStatus($"Version {UpdateService.Current} - update available: {pendingUpdate.Version}, but the release has no auto-fan-curve zip to install"); return; }
             installBtn.IsEnabled = false;
             try
             {
@@ -856,7 +1036,7 @@ namespace FanCurveApp
             dashHead.Children.Add(toggleBtn);
 
             // first run (no location yet): one question, the city for the room-temp floor; the fan backend is detected
-            var frText = new TextBlock { Text = "First run: the script detects the fan backend and the sensors itself. Pick your city so the outdoor temp can nudge your room-temp estimate, or skip it (the floor then uses your room temp alone).", TextWrapping = TextWrapping.Wrap, FontSize = Tokens.TextBody };
+            var frText = new TextBlock { Text = "First run: the script detects the fan backend and the sensors itself. Pick your city so the outdoor temp moves your room-temp estimate, or skip it (the floor then uses your room temp alone).", TextWrapping = TextWrapping.Wrap, FontSize = Tokens.TextBody };
             var frBtn = new Button { Padding = Tokens.PadButton, HorizontalAlignment = HorizontalAlignment.Left, Margin = new Thickness(0, Tokens.S2, 0, 0) };
             SetIconContent(frBtn, GlyphPin, "Set location");
             frBtn.Click += (s, e) => { if (settingsEx != null) { settingsEx.IsExpanded = true; settingsEx.BringIntoView(); } citySearch.Focus(); };
@@ -864,7 +1044,7 @@ namespace FanCurveApp
 
             // the stat cards show only what drives the fan: CPU, GPU, Avg (the value the curve reads) and Fan lead (the
             // primary row, larger numbers); Room (est.) (the indoor estimate that sets the floor) is its own group with its
-            // detail caption (the outdoor temp only nudges it); equal wrapping columns (StatRow), so nothing overlaps at any width
+            // detail caption (the outdoor temp moves it, up to 6 °C by default); equal wrapping columns (StatRow), so nothing overlaps at any width
             var cpuM = StatCard("CPU", GlyphCpu, cpuText, true);
             var gpuM = StatCard("GPU", GlyphGpu, gpuText, true);
             var avgM = StatCard("Avg", GlyphAvg, avgText, true);
@@ -876,7 +1056,7 @@ namespace FanCurveApp
             roomM.SetBinding(VisibilityProperty, new System.Windows.Data.Binding("Visibility") { Source = ambGroup });
             var primary = StatRow(cpuM, gpuM, avgM, fanM, roomM);
             primary.Margin = new Thickness(0, 0, 0, Tokens.S4);
-            ToolTipService.SetToolTip(roomM, "Room (est.): the indoor estimate the Room-temp floor uses (the script logs it as ambient=indoor X C): your room temp (roomTempC, default 26 °C) nudged at most outdoorNudgeMaxC (default 1.5 °C) by the Open-Meteo outdoor temp. Orange above 30 °C.");
+            ToolTipService.SetToolTip(roomM, "Room (est.): the indoor estimate the Room-temp floor uses (the script logs it as ambient=indoor X C): your room temp (roomTempC, default 26 °C) moved toward the Open-Meteo outdoor temp by outdoorNudge (default 0.6) of the gap, at most outdoorNudgeMaxC (default 6 °C) either way: outdoor 18.5 °C gives 21.5 °C, 35 °C gives 31.4 °C. Orange above 30 °C.");
             ambText.SetResourceReference(TextBlock.ForegroundProperty, "TextFillColorSecondaryBrush");
             ambText.Margin = new Thickness(0, Tokens.S1, 0, 0);
             ambGroup.Children.Add(ambText);
@@ -995,7 +1175,7 @@ namespace FanCurveApp
             SetIconContent(installBtn, GlyphDownload, "Install"); installBtn.Padding = Tokens.PadButton; installBtn.Margin = new Thickness(Tokens.S4, 0, 0, 0);
             installBtn.Visibility = Visibility.Collapsed; installBtn.Click += async (s, e) => await InstallClick();
             updateText.Text = "Version " + UpdateService.Current; updateText.VerticalAlignment = VerticalAlignment.Center; updateText.Margin = new Thickness(0);
-            // a live region: a screen reader reads Checking... and the outcome too
+            // a live region: a screen reader reads "Version <current> - checking..." and the outcome too
             AutomationProperties.SetLiveSetting(updateText, AutomationLiveSetting.Polite);
             var updRow = new DockPanel { Margin = new Thickness(0, 0, 0, Tokens.S4) };
             DockPanel.SetDock(updateBtn, Dock.Left); DockPanel.SetDock(installBtn, Dock.Right);
@@ -2046,7 +2226,7 @@ namespace FanCurveApp
                 gl.Add(row); gl.AddRange(subs);
             }
 
-            const string privacyTip = "The outdoor temp is fetched for this place (Open-Meteo); it nudges the Room (est.) value. No IP lookup; only the place rounded to 2 decimals (about 1 km) leaves the PC. Room-temp floor off = nothing is fetched.";
+            const string privacyTip = "The outdoor temp is fetched for this place (Open-Meteo); it moves the Room (est.) value. No IP lookup; only the place rounded to 2 decimals (about 1 km) leaves the PC. Room-temp floor off = nothing is fetched.";
             locModeBox.Items.Add(new ComboBoxItem { Content = "Auto (this PC)", Tag = ReactiveStore.ModeAuto });
             locModeBox.Items.Add(new ComboBoxItem { Content = "Manual", Tag = ReactiveStore.ModeManual });
             locModeBox.MinWidth = 130; locModeBox.Margin = new Thickness(0, 0, Tokens.S2, 0); AutomationProperties.SetName(locModeBox, "Location mode");
@@ -2111,7 +2291,9 @@ namespace FanCurveApp
             finally { building = was; }
             RefreshLocationText(); UpdateAmbient();
             // refresh at app start (never in the headless modes: tests stub the locator and run it through the CLI)
-            if (!headless && !startDetected) { startDetected = true; if (loadedReactive.LocationMode == ReactiveStore.ModeAuto) _ = DetectLocation(true); }
+            // posted like the start checks: LoadConfig runs from the constructor before app.Run (no synchronization context),
+            // so an un-posted start resumed off the UI thread and left "Detecting..." and a disabled Detect button forever
+            if (!headless && !startDetected) { startDetected = true; if (loadedReactive.LocationMode == ReactiveStore.ModeAuto) PostCheck(() => DetectLocation(true)); }
         }
 
         // the reactive settings as the controls have them; a number that does not parse is an error (and keeps the loaded value)
@@ -2199,7 +2381,8 @@ namespace FanCurveApp
             var a = ReactiveStore.ReadAmbient(cfgPath, DateTimeOffset.Now);
             bool ok = a != null && !a.Stale;
             // Room (est.): the indoor estimate as fan-curve.ps1 computes it (and logs it as ambient=indoor X C):
-            // roomTempC + clamp((outdoor - roomTempC) * nudge, -max, +max); the outdoor temp shows only in this detail caption
+            // roomTempC + clamp((outdoor - roomTempC) * nudge, -max, +max), defaults nudge 0.6 and max 6 °C (unheated homes track
+            // the weather); the outdoor temp shows only in this detail caption
             // Room-temp floor off: fan-curve.ps1 applies no room floor, so the card and its caption leave the header
             // (they come back on the next refresh once the floor is switched on and saved)
             if (!DriveParams(cfgPath).AmbientOn)
@@ -2216,7 +2399,7 @@ namespace FanCurveApp
             var ic = CultureInfo.InvariantCulture;
             SetStat(roomText, Math.Round(ip.Room + nud, 1).ToString("0.0", ic), "°C");
             string basis = $"Room (est.) sets the fan floor: your room temp {ip.Room.ToString("0.#", ic)} °C"
-                + (outC.HasValue ? $" with an outdoor nudge of {nud.ToString("+0.0;-0.0;0.0", ic)} °C" : ", no outdoor nudge");
+                + (outC.HasValue ? $", moved {nud.ToString("+0.0;-0.0;0.0", ic)} °C by the outdoor temp" : ", not moved by the outdoor temp");
             ambText.Text = basis + (a == null ? " (no outdoor reading yet: the script writes ambient.json next to the config)"
                 : a.Stale ? $" (the last outdoor reading, {a.Name} {a.At.ToLocalTime():HH:mm}, is over 2 h old)"
                 : outC.HasValue ? $" (outdoor {outC.Value.ToString("0.0", ic)} °C, {a.Name}, updated {a.At.ToLocalTime():HH:mm})"
@@ -2251,10 +2434,10 @@ namespace FanCurveApp
         }
 
         // the indoor estimate inputs as fan-curve.ps1 reads them, read only: "roomTempC" (the older indoorSetpointC when it
-        // is missing; default 26, held in 10..40), outdoorNudge (0.1, held in 0..1), outdoorNudgeMaxC (1.5, held in 0..5)
+        // is missing; default 26, held in 10..40), outdoorNudge (0.6, held in 0..1), outdoorNudgeMaxC (6, held in 0..10)
         static (double Room, double Nudge, double NudgeMax) IndoorParams(string cfg)
         {
-            double room = 26, nudge = 0.1, max = 1.5;
+            double room = 26, nudge = 0.6, max = 6;
             try
             {
                 var b = File.ReadAllBytes(cfg);
@@ -2269,7 +2452,7 @@ namespace FanCurveApp
                 }
             }
             catch { }
-            return (Math.Max(10, Math.Min(40, room)), Math.Max(0, Math.Min(1, nudge)), Math.Max(0, Math.Min(5, max)));
+            return (Math.Max(10, Math.Min(40, room)), Math.Max(0, Math.Min(1, nudge)), Math.Max(0, Math.Min(10, max)));
         }
 
         // the built-in preset into the editor: curve, fan limits, averaging, every reactive switch on with its default
@@ -2381,7 +2564,9 @@ namespace FanCurveApp
             // fan-curve.ps1 reads the config once at start, so a running task is restarted to pick it up
             if (!task.Running) { saveText.Text = msg + " Fan control is off; the script reads the new values when turned on."; return; }
             saveText.Text = msg + " Restarting the task so the script reads them.";
-            await RunAction(() => TaskControl.Restart(), msg + " Task restarted, the script now uses them.", msg);
+            // the task.Running read above is up to 3 s old: RestartIfRunning reads it again in the call that stops and
+            // starts it, so a task turned off in Task Scheduler meanwhile stays off
+            await RunAction(() => TaskControl.RestartIfRunning(), msg + " Task restarted, the script now uses them.", msg);
         }
 
         async Task SetTask(bool on) => await RunAction(on ? (Func<TaskState>)TaskControl.Start : TaskControl.Stop, null);
@@ -2427,6 +2612,9 @@ namespace FanCurveApp
                 case "Queued": stateText.Text = "Starting: the task is queued"; break;
                 case "Disabled": stateText.Text = "The RazerFanCurve task is disabled in Task Scheduler"; break;
                 case "NotFound": stateText.Text = "Not installed" + detail; break;
+                // Error and Unknown in plain words like the after-update line (NotRunningLine); only a state outside the list is named
+                case "Error": stateText.Text = "Could not read the fan task state" + detail; break;
+                case "Unknown": stateText.Text = "The fan task state is not known" + detail; break;
                 default: stateText.Text = "Task state " + st.State + detail; break;
             }
             string tip = st.Running ? "Fan task: on - click to turn off" : st.State == "Ready" ? "Fan task: off - click to turn on" : "Fan task: " + stateText.Text;
@@ -2487,9 +2675,9 @@ namespace FanCurveApp
                 liveTemp = r != null && double.TryParse(Convert.ToString((object)r.Avg, CultureInfo.InvariantCulture), NumberStyles.Float, CultureInfo.InvariantCulture, out var lt) ? lt : (double?)null;
                 liveRpm = r != null && int.TryParse(r.Rpm, NumberStyles.Integer, CultureInfo.InvariantCulture, out var lr) ? lr : (int?)null;
             }
-            var wm = r == null ? null : System.Text.RegularExpressions.Regex.Match(r.Line ?? "", "why=\"([^\"]*)\"");
-            whyText.Text = wm != null && wm.Success ? "Why the fan is not on the curve: " + wm.Groups[1].Value : "";
-            whyText.Visibility = whyText.Text.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
+            // the caption is set by DrawChart (WhyCaption), from the same actual rpm and curve value its markers show
+            whyLine = r == null || r.State == "exit" || r.State == "fallback" ? null : r.Line;
+            whyText.Text = ""; whyText.Visibility = Visibility.Collapsed;
             DrawChart();
             metaText.Text = r == null ? "No reading in " + v.LogPath + " yet"
                 : r.State == "exit" ? $"The script exited at {r.Time} and left the fan at {r.Rpm} rpm"
@@ -2558,6 +2746,11 @@ namespace FanCurveApp
                     double mnR = ConfigStore.HwMinRpm, mxR = ConfigStore.HwMaxRpm;
                     try { var cur = Current(); if (cur.TryGetValue("$.minRpm", out var a1)) mnR = a1; if (cur.TryGetValue("$.maxRpm", out var a2)) mxR = a2; } catch { }
                     double cv = CurveRpmAt(pts, now, mnR, mxR);
+                    Dictionary<string, double> cfgNow = null;
+                    try { cfgNow = Current(); } catch { }
+                    whyText.Text = WhyCaption(whyLine, fr, (int)Math.Round(cv), cfgNow);
+                    whyText.Visibility = whyText.Text.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
+                    if (!string.IsNullOrEmpty(LayoutDumpPath)) { try { File.WriteAllText(LayoutDumpPath + ".why.txt", whyText.Text); } catch { } }
                     double yc = Y(Math.Max(lo, Math.Min(hi, cv))), ya = Y(Math.Max(lo, Math.Min(hi, fr)));
                     var cdot = new SH.Ellipse { Width = 10, Height = 10 };
                     cdot.SetResourceReference(SH.Shape.FillProperty, "TextFillColorSecondaryBrush");
@@ -2614,6 +2807,98 @@ namespace FanCurveApp
                 }));
             }
             catch { }
+        }
+
+        // the caption under the chart ("Why the fan is not on the curve: ..."): fan = the actual rpm the chart's fan marker
+        // shows, curve = the curve value at the live temp its curve dot shows; the rest comes from the newest log line. A
+        // fan-curve.ps1 of 1.0.2 logs whyv="held= left= hfloor= settle= up= step= every= next= poll= ramp= boost= hc=" (exact);
+        // an older one does not, so the held step (curve=), the ramp clock (ramp=hold Ns / down) and the room floor (floor=)
+        // are read from its line, the hold left from its why text (else hysteresisHoldSec), the step, interval and poll from
+        // the config, and the caption says "about". Only reasons that act now are named: the hold when it makes the time
+        // longer than no hold, the ramp-down when it makes it longer than a direct drop. The time is the fan's own path from
+        // the actual rpm: no drop below the held step until the hold ends, then one step per interval from the next drop,
+        // rounded up to a poll; none while a boost runs (as fan-curve.ps1 Get-WhyEta)
+        public static string WhyCaption(string line, int fan, int curve, IDictionary<string, double> cfg)
+        {
+            if (string.IsNullOrEmpty(line) || fan == curve) return "";
+            var ic = CultureInfo.InvariantCulture;
+            double Cf(string k, double d) => cfg != null && cfg.TryGetValue(k, out var x) && x > 0 ? x : d;
+            string Tok(string s, string k)
+            {
+                var m = System.Text.RegularExpressions.Regex.Match(s, @"(?:^|\s)" + k + @"=([^\s""]*)");
+                return m.Success ? m.Groups[1].Value : null;
+            }
+            double Num(string s, double d) => s != null && double.TryParse(s.TrimStart('+'), NumberStyles.Float, ic, out var x) ? x : d;
+            int held, holdFloor, settle, boost; double left, step, every, next, poll; bool rampOn, approx; string hc;
+            var wv = System.Text.RegularExpressions.Regex.Match(line, "whyv=\"([^\"]*)\"");
+            if (wv.Success)
+            {
+                string s = wv.Groups[1].Value;
+                approx = false;
+                held = (int)Num(Tok(s, "held"), curve); left = Num(Tok(s, "left"), 0);
+                step = Num(Tok(s, "step"), 100); every = Num(Tok(s, "every"), 15); next = Num(Tok(s, "next"), every); poll = Num(Tok(s, "poll"), 3);
+                rampOn = Tok(s, "ramp") != "off"; boost = (int)Num(Tok(s, "boost"), 0); hc = Tok(s, "hc");
+                holdFloor = (int)Num(Tok(s, "hfloor"), held);
+                // the room floor or target mode lifts the settle point over the script's curve value: the same lift over the chart's
+                double up = Num(Tok(s, "up"), curve);
+                settle = curve + (int)Math.Max(0, Num(Tok(s, "settle"), up) - up);
+            }
+            else
+            {
+                string ct = Tok(line, "curve");
+                if (ct == null) return "";
+                approx = true;
+                held = (int)Num(ct, curve); boost = (int)Num(Tok(line, "boost"), 0);
+                int floor = (int)Num(Tok(line, "floor"), 0);
+                step = Cf("$.rampDownStep", 100); every = Cf("$.rampDownEverySec", 15); poll = Cf("$.intervalSec", 3);
+                hc = Cf("$.hysteresisC", 3).ToString("0.#", ic);
+                var lm = System.Text.RegularExpressions.Regex.Match(line, @"up to (\d+) s more");
+                left = held > curve ? (lm.Success ? Num(lm.Groups[1].Value, 0) : Cf("$.hysteresisHoldSec", 60)) : 0;
+                var rm = System.Text.RegularExpressions.Regex.Match(line, @"(?:^|\s)ramp=(.*?) final=");
+                string rp = rm.Success ? rm.Groups[1].Value : "";
+                var hm = System.Text.RegularExpressions.Regex.Match(rp, @"^hold (\d+)");
+                rampOn = rp != "down direct" && !(cfg != null && cfg.TryGetValue("$.rampDownEnabled", out var ro) && ro == 0);
+                next = hm.Success ? Num(hm.Groups[1].Value, every) : every;
+                holdFloor = Math.Max(held, floor); settle = Math.Max(curve, floor);
+            }
+            if (step <= 0) rampOn = false;
+            if (poll <= 0) poll = 1;
+            double hl = held > curve && left > 0 ? left : 0;
+            double Eta(double h, bool ramp)
+            {
+                if (fan <= settle) return 0;
+                if (!ramp) return h > 0 && holdFloor > settle ? h : 0;
+                double t = 0, lvl = fan, nx = Math.Max(0, next); int n = 0;
+                while (lvl > settle && n++ < 1000)
+                {
+                    double low = nx < h ? holdFloor : settle;
+                    if (low >= lvl) { nx = Math.Max(nx, h); continue; }
+                    lvl = Math.Max(low, lvl - step); t = nx; nx += every;
+                }
+                return t;
+            }
+            string ab = approx ? "about " : "";
+            string F(double v) => v.ToString("0.#", ic);
+            var parts = new List<string>();
+            bool down = boost == 0 && fan > settle;
+            double eta = Eta(hl, rampOn);
+            if (boost > 0) parts.Add($"boost: temp rising fast, +{boost} rpm");
+            if (down && hl > 0 && eta > Eta(0, rampOn))
+                parts.Add($"hysteresis: the curve step stays at {held} rpm (the curve at this temp is {curve} rpm) for {ab}{Math.Ceiling(hl).ToString("0", ic)} s more"
+                    + (string.IsNullOrEmpty(hc) ? "" : $" (temp within {hc} °C of the last step)"));
+            // the room floor or target mode also when the fan already sits on it (fan = settle, nothing left to ramp down): a
+            // hold of the same step changes nothing then, so the floor is the reason named (fan 3000, floor 3000, curve 2800)
+            if (boost == 0 && settle > curve && fan >= settle) parts.Add($"the room floor or target mode keeps it at {settle} rpm, {settle - curve} over the curve");
+            if (down && rampOn && eta > Eta(hl, false)) parts.Add($"slow ramp-down: easing down from {fan} rpm, -{F(step)} rpm every {F(every)} s");
+            if (down)
+            {
+                double e = Math.Ceiling(eta / poll - 1e-9) * poll;
+                parts.Add($"{fan} -> {settle} rpm ({(settle == curve ? "the curve value" : "the curve value plus the room floor or target mode")}) "
+                    + (e <= 0 ? "on the next poll" : $"in {ab}{F(e)} s"));
+            }
+            if (parts.Count == 0) parts.Add($"fan {fan} rpm, curve {curve} rpm");
+            return "Why the fan is not on the curve: " + string.Join("; ", parts)
+                + (approx ? " (about: this older fan-curve.ps1 does not log its hold timer or ramp clock, so they are read from its log line and the config)" : "");
         }
 
         // the curve rpm at temp t exactly as fan-curve.ps1 Get-CurveRpm computes it: each point rounded to 100 (away from
@@ -2894,7 +3179,10 @@ namespace FanCurveApp
             var r = StatNumber(rpmText);
             var fb = r.HasValue && curve ? FanBand(r.Value, rpm1, mx) : Band.None;
             string p1 = mx > 0 ? Math.Round(rpm1 * 100 / mx).ToString("0", ic) : "0";
-            SetBand(rpmText, fb, dark, fb == Band.Cool ? $"Low, {p1}% of max or under" : fb == Band.Warm ? $"Mid, over {p1}% of max"
+            // the % the word names is the fan's own rpm / max fan (4000 of 5000 = 80%); the idle point's share (point 1's
+            // rpm / max fan) is the band edge, named as such (v1.0.1 showed only the edge: "Mid, over 52% of max" at 80%)
+            string pf = r.HasValue && mx > 0 ? Math.Round((double)r.Value * 100 / mx).ToString("0", ic) : "0";
+            SetBand(rpmText, fb, dark, fb == Band.Cool ? $"Low, {pf}% of max (idle {p1}%)" : fb == Band.Warm ? $"Mid, {pf}% of max (idle {p1}%)"
                 : fb == Band.Hot ? "Max fan" : r.HasValue ? "No curve to compare" : "No reading");
             var rm = StatNumber(roomText);
             var rb = rm.HasValue && rm.Value > RoomWarmC ? Band.Warm : Band.None;
@@ -2931,7 +3219,8 @@ namespace FanCurveApp
                     card.Background = tint; card.BorderBrush = gb; card.BorderThickness = new Thickness(Tokens.BandEdge);
                 }
             }
-            if (c != null) c.Text = cue;
+            // the cue trims inside a narrow card; the tooltip always carries the whole line
+            if (c != null) { c.Text = cue; c.ToolTip = cue; }
         }
 
         // --render: the chart labels (text and box) and every button, header and stat card icon (glyph in the icon font,
@@ -3393,13 +3682,31 @@ namespace FanCurveApp
             if (!UseRunKeyArg(args)) { Console.Error.WriteLine(@"--run-key must name a key under HKCU\Software\FanCurveAppTest"); return 2; }
             switch (args.Length > 0 ? args[0] : "")
             {
+                case "--after-swap":
+                    {
+                        // tests: the first start after an update with a stub fan task, never the real one:
+                        // --after-swap <swap.log> [--task-state <State>, default Running] [--not-live] [--restart-error <reason>]
+                        var log = args.Length > 1 ? args[1] : null;
+                        if (string.IsNullOrEmpty(log) || log.StartsWith("--")) { Console.Error.WriteLine("--after-swap needs <swap.log>"); return 2; }
+                        // --task-state-later: the state every read after the first returns (a stop made during the swap finish)
+                        string state = Opt("--task-state") ?? "Running", later = Opt("--task-state-later") ?? state, rerr = Opt("--restart-error");
+                        bool restarted = false;
+                        int reads = 0;
+                        var line = FinishSwap(log, !args.Contains("--not-live"), () => new TaskState { State = reads++ == 0 ? state : later },
+                            () => { restarted = true; return Task.FromResult(rerr); }).GetAwaiter().GetResult();
+                        Console.WriteLine($"after-swap restarted={(restarted ? "true" : "false")} status={line ?? "none"}");
+                        return 0;
+                    }
                 case "--update-ui":
                     {
                         // tests: Check for updates clicked headless (feed stubbed by FANCURVE_UPDATE_FEED, never the network in
-                        // tests); --with-start-check first starts the window's start check, then clicks while it runs (v1.0.0 cause)
+                        // tests); --with-start-check first starts the window's start check, then clicks while it runs (v1.0.0 cause);
+                        // --app-start: the real start path instead (v1.0.1 cause): no synchronization context set (the app builds the
+                        // window before app.Run), the start check posted as the constructor posts it, no click, the window never shown
+                        bool appStart = args.Contains("--app-start");
                         if (Application.Current == null) new Application { ShutdownMode = ShutdownMode.OnExplicitShutdown };
                         var disp = System.Windows.Threading.Dispatcher.CurrentDispatcher;
-                        System.Threading.SynchronizationContext.SetSynchronizationContext(new System.Windows.Threading.DispatcherSynchronizationContext(disp));
+                        if (!appStart) System.Threading.SynchronizationContext.SetSynchronizationContext(new System.Windows.Threading.DispatcherSynchronizationContext(disp));
                         var w = new MainWindow(cfg, true, false) { updateTrail = new List<string>() };
                         void Pump()
                         {
@@ -3408,18 +3715,20 @@ namespace FanCurveApp
                             System.Windows.Threading.Dispatcher.PushFrame(f);
                         }
                         bool startRunning = false;
-                        if (args.Contains("--with-start-check")) { _ = w.CheckUpdates(false); startRunning = w.updateCheck != null && !w.updateCheck.IsCompleted; }
+                        if (appStart) w.PostCheck(() => w.CheckUpdates(false));
+                        else if (args.Contains("--with-start-check")) { _ = w.CheckUpdates(false); startRunning = w.updateCheck != null && !w.updateCheck.IsCompleted; }
                         bool enabledAtClick = w.updateBtn.IsEnabled;
-                        w.updateBtn.RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Primitives.ButtonBase.ClickEvent));
+                        if (!appStart) w.updateBtn.RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Primitives.ButtonBase.ClickEvent));
                         var sw = System.Diagnostics.Stopwatch.StartNew();
-                        while (sw.ElapsedMilliseconds < 40000 && (w.updateCheck == null || !w.updateCheck.IsCompleted || w.updateTrail.Count == 0 || w.updateTrail[w.updateTrail.Count - 1] == "Checking..."))
+                        while (sw.ElapsedMilliseconds < 40000 && (w.updateCheck == null || !w.updateCheck.IsCompleted || w.updateTrail.Count == 0 || w.updateTrail[w.updateTrail.Count - 1] == CheckingText))
                         { Pump(); System.Threading.Thread.Sleep(10); }
                         Pump();
                         foreach (var t in w.updateTrail) Console.WriteLine("status " + t);
+                        Console.WriteLine("label " + w.updateText.Text);
                         Console.WriteLine($"button enabled-at-click={(enabledAtClick ? "true" : "false")} start-check-running={(startRunning ? "true" : "false")} install={(w.installBtn.Visibility == Visibility.Visible ? "shown" : "hidden")} install-name=\"{AutomationProperties.GetName(w.installBtn)}\"");
                         var last = w.updateTrail.Count > 0 ? w.updateTrail[w.updateTrail.Count - 1] : "";
                         w.Close();
-                        return last.Length > 0 && last != "Checking..." ? 0 : 1;
+                        return last.Length > 0 && last != CheckingText && w.updateText.Text == last ? 0 : 1;
                     }
                 case "--render":
                     {
@@ -3441,7 +3750,28 @@ namespace FanCurveApp
                             if (Opt("--config") == null) { Console.Error.WriteLine("--ui-probe needs --config <a scratch copy>; it never writes the live fan-curve.json"); return 2; }
                             return UiProbe(cfg, uiOut);
                         }
+                        if (Opt("--close-trace") is string traceOut) return CloseTrace(cfg, traceOut, width);
                         return Render(cfg, png, theme, width);
+                    }
+                case "--design-probe":
+                    {
+                        // --design-probe <dir> [--config <json>] [--theme dark|light|system] [--width <px>]: the design receipt, headless
+                        // and offscreen (never shown, nothing saved): dashboard.png, settings.png (the Settings panel open) and
+                        // close-trace.json (every card grid pass while Settings closes; exit 1 on a one-column pass at 700 px or more); not the --render --ui-probe editor check
+                        string dir = args.Length > 1 && !args[1].StartsWith("--", StringComparison.Ordinal) ? args[1] : null;
+                        string theme = (Opt("--theme") ?? "dark").ToLowerInvariant();
+                        if (dir == null || (theme != "dark" && theme != "light" && theme != "system"))
+                        { Console.Error.WriteLine("usage: --design-probe <dir> [--config <json>] [--theme dark|light|system] [--width <px>]"); return 2; }
+                        Directory.CreateDirectory(dir);
+                        int width = int.TryParse(Opt("--width"), out var uw) && uw >= 360 ? uw : 900;
+                        RenderSection = null; RenderLive = null; RenderStats = null; RenderWidth = width;
+                        RenderExpand = false; RenderDashboard = true;
+                        int rc = Render(cfg, Path.Combine(dir, "dashboard.png"), theme, width);
+                        if (rc != 0) return rc;
+                        RenderExpand = true; RenderDashboard = false;
+                        rc = Render(cfg, Path.Combine(dir, "settings.png"), theme, width);
+                        if (rc != 0) return rc;
+                        return CloseTrace(cfg, Path.Combine(dir, "close-trace.json"), width);
                     }
                 case "--startup":
                     {
@@ -3466,6 +3796,64 @@ namespace FanCurveApp
         {
             try { using (var k = Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize")) return k?.GetValue("AppsUseLightTheme") is int v && v == 0; }
             catch { return false; }
+        }
+
+        // --render <png> --close-trace <json> --width <px>: Settings opened and closed headless, never shown. The page is
+        // <px> wide with the panel closed; opening always widens it by the panel (PanelWidth of the page plus the panel, a superset of the real app),
+        // closing gives that width back while the panel stays shown as during its slide-out, then the slide ends. Every
+        // StatGrid arrange pass goes to <json> as {phase, page, cols, width, cards}: phases open, close (slide running)
+        // and idle. Exit 1 when a pass draws one column at a page of 700 px or more, else 0; exit 2 (unmeasured, never a
+        // pass) when the close or the idle phase recorded no arrange pass or a pass held no card: no grid was laid out there.
+        public static int CloseTrace(string cfg, string outJson, int width)
+        {
+            if (Application.Current == null) new Application { ShutdownMode = ShutdownMode.OnExplicitShutdown };
+            int wide = (int)Math.Round(width + PanelWidth(width + PanelWidth(width)));
+            RenderDashboard = true; RenderExpand = false; RenderSlide = true; RenderWidth = wide;
+            LayoutTrace = new List<TracePass>();
+            var w = new MainWindow(cfg, true, false);
+            var root = (FrameworkElement)w.Content;
+            void Lay(string phase, double page)
+            {
+                TracePhase = phase; TracePage = page;
+                for (int i = 0; i < 3; i++)
+                {
+                    root.Measure(new Size(page, 1200));
+                    root.Arrange(new Rect(0, 0, page, 1200));
+                    root.UpdateLayout();
+                }
+                // one more arrange of every shown stat grid: the settled layout of the phase is recorded even when the
+                // passes above found nothing to redo
+                foreach (var g in Grids(root)) g.InvalidateArrange();
+                root.UpdateLayout();
+            }
+            IEnumerable<StatGrid> Grids(DependencyObject d)
+            {
+                for (int i = 0; i < VisualTreeHelper.GetChildrenCount(d); i++)
+                {
+                    var ch = VisualTreeHelper.GetChild(d, i);
+                    // only grids that draw: a hidden or collapsed branch (the dashboard collapsed) is never forced to arrange,
+                    // so a phase with no shown grid records no pass and the run is unmeasured (exit 2), never a pass
+                    if (ch is UIElement u && u.Visibility != Visibility.Visible) continue;
+                    if (ch is StatGrid sg) yield return sg;
+                    foreach (var x in Grids(ch)) yield return x;
+                }
+            }
+            Lay("closed", width);
+            w.ShowView(true);
+            Lay("open", wide);
+            w.widened = wide - width;
+            w.ShowView(false);
+            RenderWidth = width;
+            Lay("close", width);
+            w.EndClose();
+            Lay("idle", width);
+            var trace = LayoutTrace; LayoutTrace = null; RenderSlide = false;
+            bool bad = trace.Any(t => t.cols == 1 && t.page >= 700);
+            int closePasses = trace.Count(t => t.phase == "close" && t.cards > 0), idlePasses = trace.Count(t => t.phase == "idle" && t.cards > 0);
+            bool unmeasured = closePasses == 0 || idlePasses == 0 || trace.Any(t => t.cards == 0);
+            File.WriteAllText(Path.GetFullPath(outJson), System.Text.Json.JsonSerializer.Serialize(new { width, wide, push = w.panelPush, passes = trace, closePasses, idlePasses, unmeasured, oneColumn = bad }));
+            if (unmeasured) { Console.Error.WriteLine($"--close-trace unmeasured: close {closePasses} and idle {idlePasses} stat grid passes with cards"); return 2; }
+            return bad ? 1 : 0;
         }
 
         // the window laid out and drawn offscreen (Measure/Arrange + RenderTargetBitmap), never shown, never activated

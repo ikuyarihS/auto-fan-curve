@@ -62,7 +62,8 @@ $cfgNote = $null
 if (Test-Path -LiteralPath $cfgPath) {
     $cfg = Get-Content -LiteralPath $cfgPath -Raw | ConvertFrom-Json
 } else {
-    # first run: no config yet; the fan backend is detected, the room-temp floor stays off until a location is set
+    # first run: no config yet; the fan backend is detected; with no location set nothing is fetched and the room-temp
+    # floor (on by default) uses roomTempC alone
     $cfg = [pscustomobject]$cfgDefaults
     if ($SimTemps -eq '' -and -not $DryRun) {
         try { ($cfgDefaults | ConvertTo-Json -Depth 4) | Set-Content -LiteralPath $cfgPath -Encoding utf8; $cfgNote = "config: none found, wrote defaults to $cfgPath" }
@@ -712,10 +713,12 @@ $ambEvery = [math]::Max(60, (Get-CfgNum 'ambientEverySec' 900))
 $ambTimeoutSec = 10
 $ambStaleSec = 7200
 # indoor estimate (the owner is almost always indoors): roomTempC (default 26 C; the older key indoorSetpointC is read
-# when roomTempC is missing) drives the ambient floor. The Open-Meteo temp is OUTDOOR and only nudges the estimate:
+# when roomTempC is missing) is the base of the ambient floor. Unheated homes track the weather, so the Open-Meteo
+# OUTDOOR temp moves the estimate a lot:
 # indoor = roomTempC + clamp((outdoor - roomTempC) * outdoorNudge, -outdoorNudgeMaxC, +outdoorNudgeMaxC)
-# (defaults 0.1 and 1.5 C); no outdoor temp (no location, failed or stale fetch) = roomTempC alone
-# Every key is held inside its README range (roomTempC 10..40, outdoorNudge 0..1, outdoorNudgeMaxC 0..5); a room
+# (defaults 0.6 and 6 C: outdoor 18.5 -> 21.5, outdoor 35 -> 31.4); no outdoor temp (no location, failed or stale
+# fetch) = roomTempC alone. Set outdoorNudge 0 to pin the estimate to roomTempC (the owner override).
+# Every key is held inside its README range (roomTempC 10..40, outdoorNudge 0..1, outdoorNudgeMaxC 0..10); a room
 # temp outside is logged and clamped
 $indoorSetC = 26.0
 if ($null -ne $cfg.roomTempC) { try { $indoorSetC = [double]$cfg.roomTempC } catch {} }
@@ -725,8 +728,8 @@ $roomRaw = $indoorSetC
 # double literals: [math]::Min(1, 0.1) picks the int overload in PowerShell and returns 0
 $indoorSetC = [double][math]::Max(10.0, [math]::Min(40.0, [double]$indoorSetC))
 if ($roomRaw -ne $indoorSetC) { Write-Log ('roomTempC {0} C is outside 10..40: using {1} C' -f $roomRaw.ToString([cultureinfo]::InvariantCulture), $indoorSetC.ToString([cultureinfo]::InvariantCulture)) }
-$outNudge = [math]::Max(0.0, [math]::Min(1.0, [double](Get-CfgNum 'outdoorNudge' 0.1)))
-$outNudgeMaxC = [math]::Max(0.0, [math]::Min(5.0, [double](Get-CfgNum 'outdoorNudgeMaxC' 1.5)))
+$outNudge = [math]::Max(0.0, [math]::Min(1.0, [double](Get-CfgNum 'outdoorNudge' 0.6)))
+$outNudgeMaxC = [math]::Max(0.0, [math]::Min(10.0, [double](Get-CfgNum 'outdoorNudgeMaxC' 6.0)))
 # location (owner-selectable in the app): location { name, latitude, longitude }; flat latitude/longitude also read
 # no built-in location: until one is set nothing is fetched and the room-temp floor uses roomTempC alone
 $locName = $null; $locLat = 0.0; $locLon = 0.0; $locSet = $false
@@ -741,7 +744,7 @@ try {
         else { Write-Log "ambient: location $la,$ln out of range; outdoor temp not fetched, the room-temp floor uses roomTempC alone" }
     }
 } catch { Write-Log "ambient: location unreadable ($($_.Exception.Message)); outdoor temp not fetched, the room-temp floor uses roomTempC alone" }
-if (-not $locSet -and $ambOn -and -not $sim) { Write-Log 'ambient: no location set: the room-temp floor uses roomTempC alone (pick a city in the app, Settings > Location, to let the outdoor temp nudge it)' }
+if (-not $locSet -and $ambOn -and -not $sim) { Write-Log 'ambient: no location set: the room-temp floor uses roomTempC alone (pick a city in the app, Settings > Location, to let the outdoor temp move it)' }
 # only city-level coordinates (2 decimals, about 1 km) leave the machine; nothing else is sent
 $locLatQ = [math]::Round($locLat, 2); $locLonQ = [math]::Round($locLon, 2)
 $ambUrl = 'https://api.open-meteo.com/v1/forecast?latitude={0}&longitude={1}&current=temperature_2m,relative_humidity_2m' -f $locLatQ.ToString($invC), $locLonQ.ToString($invC)
@@ -771,7 +774,7 @@ function Set-Ambient([double]$t, $h) {
         ($o | ConvertTo-Json) | Set-Content -LiteralPath $tmp -Encoding utf8
         Move-Item -LiteralPath $tmp -Destination $ambCachePath -Force
     } catch { Write-Log "ambient cache write failed: $($_.Exception.Message)" }
-    # the Open-Meteo OUTDOOR temp (it only nudges the Room (est.) estimate); humidity drives nothing, so it is not logged
+    # the Open-Meteo OUTDOOR temp (it moves the Room (est.) estimate, x0.6 up to 6 C by default); humidity drives nothing, so it is not logged
     Write-Log ("ambient: outdoor={0:N1} C (Open-Meteo, {1}, {2},{3})" -f $t, $locName, $locLatQ.ToString($invC), $locLonQ.ToString($invC))
 }
 function Read-AmbientCache {
@@ -833,7 +836,7 @@ function Get-AmbientFloor([datetime]$now) {
     $nudge = 0.0
     if ($null -ne $out) { $nudge = [math]::Max(-$outNudgeMaxC, [math]::Min($outNudgeMaxC, ($out - $indoorSetC) * $outNudge)) }
     $room = [math]::Round($indoorSetC + $nudge, 1)
-    $src = 'indoor {0}C (room {1}C, {2} nudge {3}C)' -f $room.ToString('0.0', $invC), $indoorSetC.ToString('0.0', $invC), $outNote, $nudge.ToString('+0.0;-0.0;0.0', $invC)
+    $src = 'indoor {0}C (room {1}C, {2} moves it {3}C)' -f $room.ToString('0.0', $invC), $indoorSetC.ToString('0.0', $invC), $outNote, $nudge.ToString('+0.0;-0.0;0.0', $invC)
     if ($room -le $ambBase) { return @{ floor = $minRpm; note = ('{0} <= {1}C +0' -f $src, $ambBase) } }
     $add = [int]([math]::Round($ambPerC * ($room - $ambBase) / 100.0, [MidpointRounding]::AwayFromZero) * 100)
     $f = [int][math]::Min($maxRpm, $minRpm + $add)
@@ -857,6 +860,54 @@ $loopRpm = 0
 # curve value at the temp is followed, so a steady temp below always reaches the curve (README: ramp-down bound)
 $hystHoldSec = [math]::Max(0.0, [math]::Min(600.0, [double](Get-CfgNum 'hysteresisHoldSec' 60)))
 $script:hystSince = $null
+# the plain "why" the app shows under the chart; every number comes from this poll's own values, never a second source:
+# $fan = the rpm the fan runs at after this poll, $curve = the curve value at the temp, $held = the curve step the
+# hysteresis band holds ($curve when none) for $holdLeft s more, $holdFloor / $settle = the lowest rpm the fan may reach
+# while the band holds / once it ends (room floor and target mode included), $nextDrop = s until the slow ramp-down may
+# drop next. Only the reasons that act now are named. The time is the fan's own path from $fan to $settle: no drop below
+# $holdFloor until the hold ends, then one $step per $every s, rounded up to a poll ($poll s); none while a boost runs.
+# the s from $fan down to $settle: no drop below $holdFloor for $hl s, one $step per $every s from $nextDrop (no ramp-down:
+# straight to $holdFloor, then to $settle when the hold ends). Get-WhyPlain names the hold or the ramp-down only when it
+# makes this time longer (the hold vs $hl = 0, the ramp-down vs a direct drop), so a reason that changes nothing is not named
+function Get-WhyEta([int]$fan, [int]$settle, [int]$holdFloor, [double]$hl, [bool]$rampOn, [int]$step, [double]$every, [double]$nextDrop) {
+    if ($fan -le $settle) { return 0.0 }
+    if (-not $rampOn -or $step -le 0) { if ($hl -gt 0 -and $holdFloor -gt $settle) { return $hl }; return 0.0 }
+    $t = 0.0; $lvl = $fan; $next = [math]::Max(0.0, $nextDrop); $n = 0
+    while ($lvl -gt $settle -and $n -lt 1000) {
+        $n++
+        $low = if ($next -lt $hl) { $holdFloor } else { $settle }
+        if ($low -ge $lvl) { $next = [math]::Max($next, $hl); continue }
+        $lvl = [math]::Max($low, $lvl - $step); $t = $next; $next += $every
+    }
+    return $t
+}
+function Get-WhyPlain([int]$fan, [int]$curve, [int]$held, [double]$holdLeft, [string]$holdC, [int]$boost, [string[]]$extra,
+    [int]$holdFloor, [int]$settle, [bool]$rampOn, [int]$step, [double]$every, [double]$nextDrop, [double]$poll) {
+    if ($fan -eq $curve) { return $null }
+    if ($step -le 0) { $rampOn = $false }
+    if ($poll -le 0) { $poll = 1 }
+    $plain = @()
+    if ($boost -gt 0) { $plain += ('boost: temp rising fast, +{0} rpm' -f $boost) }
+    $hl = if ($held -gt $curve -and $holdLeft -gt 0) { $holdLeft } else { 0.0 }
+    $down = ($boost -eq 0 -and $fan -gt $settle)
+    $t = Get-WhyEta $fan $settle $holdFloor $hl $rampOn $step $every $nextDrop
+    if ($down -and $hl -gt 0 -and $t -gt (Get-WhyEta $fan $settle $holdFloor 0.0 $rampOn $step $every $nextDrop)) {
+        $plain += ('hysteresis: the curve step stays at {0} rpm (the curve at this temp is {1}) for up to {2} s more (temp within {3} C of the last step)' -f $held, $curve, [int][math]::Ceiling($hl), $holdC) }
+    foreach ($e in @($extra)) { if ($e) { $plain += $e } }
+    # the room floor or target mode also when the fan already sits on it ($fan = $settle): a hold of the same step changes
+    # nothing then, so the floor is named, never the hold (fan 3000, floor 3000, held 3000, curve 2800)
+    if ($boost -eq 0 -and $settle -gt $curve -and $fan -ge $settle) {
+        $plain += ('the room floor or target mode keeps it at {0} rpm, {1} over the curve' -f $settle, ($settle - $curve)) }
+    if ($down -and $rampOn -and $t -gt (Get-WhyEta $fan $settle $holdFloor $hl $false $step $every $nextDrop)) {
+        $plain += ('slow ramp-down: easing down from {0} rpm, -{1} rpm every {2} s' -f $fan, $step, $every) }
+    if ($down) {
+        $eta = [int]([math]::Ceiling($t / $poll) * $poll)
+        $to = if ($settle -eq $curve) { 'the curve value' } else { 'the curve value plus the room floor or target mode' }
+        $plain += ('{0} -> {1} rpm ({2}) in about {3} s' -f $fan, $settle, $to, $eta)
+    }
+    if ($plain.Count -eq 0) { $plain += ('fan {0} rpm, curve {1} rpm' -f $fan, $curve) }
+    return ($plain -join '; ')
+}
 $simList = @(); $simIdx = 0
 # a sim token is a cpu temp ("74") or a cpu:gpu pair ("74:68"); "-" is a poll with no temp (sensor loss)
 if ($sim) {
@@ -890,7 +941,7 @@ $tgtDownStep = [int][math]::Max(100, (Get-CfgNum 'targetDownStepRpm' 100))
 # every poll and never steps up while the temp is falling, so no error piles up while the fan sits at a bound)
 $tgtDownEvery = [math]::Max(3.0, [math]::Min(120.0, [double](Get-CfgNum 'targetDownEverySec' 15)))
 $script:tgtPrevErr = $null; $script:tgtDownAt = [datetime]::MinValue
-Write-Log ("mode: {0}{1}; ambient floor uses the indoor estimate (room {2} C, outdoor nudge x{3} up to {4} C)" -f $(if ($tmode) { 'target' } else { 'curve' }),
+Write-Log ("mode: {0}{1}; ambient floor uses the indoor estimate (room {2} C, the outdoor temp moves it x{3} of the gap, up to {4} C)" -f $(if ($tmode) { 'target' } else { 'curve' }),
     $(if ($tmode) { " (cpu {0} C, gpu {1} C, margin {2} C, +{3} rpm/C up to +{4} while above and rising, -{5} rpm every {6} s below by the margin; the curve is the floor)" -f $cpuTargetC, $gpuTargetC, $tgtMargin, $tgtGain, $tgtMaxStep, $tgtDownStep, $tgtDownEvery } else { '' }),
     $indoorSetC, $outNudge, $outNudgeMaxC)
 
@@ -1045,17 +1096,23 @@ try {
             # Ramp-down bound: once temps are steady below, the fan reaches the curve value at the temp ($up) within
             # hysteresisHoldSec + (ceil((rpm - curve) / rampDownStep) + 1) * rampDownEverySec + intervalSec (README).
             if ($target -ne $up) {
-                $plain = @()
-                if ($boost -gt 0) { $plain += ('boost: temp rising fast, +{0} rpm' -f $boost) }
-                if ($curveT -gt $up -and $null -ne $script:hystSince) { $plain += ('hysteresis: holding {0} rpm for up to {1} s more (temp within {2} C of the last step)' -f $curveT, [int][math]::Max(0, $hystHoldSec - ($now - $script:hystSince).TotalSeconds), $cfg.hysteresisC) }
-                if ($tmode -and $base -gt $curveT) { $plain += ('target mode: +{0} rpm over the curve to hold CPU {1} C / GPU {2} C ({3})' -f ($base - $curveT), $cpuTargetC, $gpuTargetC, $act) }
-                if ($af.floor -gt $minRpm -and $af.floor -gt $base) { $plain += ('+{0} rpm: room is warm' -f ($af.floor - $minRpm)) }
-                if ($target -gt $want) {
-                    $eta = [int]([math]::Ceiling(($target - $want) / [double]$rampStep) * $rampEvery)
-                    $plain += ('easing down from a recent peak, -{0} rpm every {1} s; curve wants {2}, reached in about {3} s' -f $rampStep, $rampEvery, $up, $eta)
-                }
-                if ($plain.Count -eq 0) { $plain += ('curve wants {0}' -f $up) }
-                $why += ' why="' + ($plain -join '; ') + '"'
+                $extra = @()
+                if ($tmode -and $base -gt $curveT) { $extra += ('target mode: +{0} rpm over the curve to hold CPU {1} C / GPU {2} C ({3})' -f ($base - $curveT), $cpuTargetC, $gpuTargetC, $act) }
+                # named when the floor lifts the fan over the curve value, also when it equals the held step ($base)
+                if ($af.floor -gt $minRpm -and $af.floor -ge $base -and $af.floor -gt $up) { $extra += ('+{0} rpm: room is warm' -f ($af.floor - $minRpm)) }
+                $holdLeft = if ($curveT -gt $up -and $null -ne $script:hystSince) { [math]::Max(0.0, $hystHoldSec - ($now - $script:hystSince).TotalSeconds) } else { 0.0 }
+                $holdFloor = [int][math]::Min($maxRpm, [math]::Max($base, $af.floor))
+                $settle = [int][math]::Min($maxRpm, [math]::Max($up + [math]::Max(0, $base - $curveT), $af.floor))
+                # this poll's change resets the ramp-down clock (lastChangeAt = now below)
+                $nextDrop = if ($target -ne $current) { [double]$rampEvery } else { [math]::Max(0.0, $rampEvery - ($now - $lastChangeAt).TotalSeconds) }
+                $plainWhy = Get-WhyPlain -fan $target -curve $up -held $curveT -holdLeft $holdLeft -holdC ([string]$cfg.hysteresisC) -boost $boost -extra $extra `
+                    -holdFloor $holdFloor -settle $settle -rampOn ([bool]$rampOn) -step $rampStep -every $rampEvery -nextDrop $nextDrop -poll (Get-CfgNum 'intervalSec' 3)
+                if ($plainWhy) { $why += ' why="' + $plainWhy + '"' }
+                # the same poll's numbers for the app's caption (it recomputes from the chart's actual and curve rpm), invariant
+                $why += (' whyv="held={0} left={1} hfloor={2} settle={3} up={4} step={5} every={6} next={7} poll={8} ramp={9} boost={10} hc={11}"' -f $curveT,
+                    ([math]::Round($holdLeft, 1)).ToString($invC), $holdFloor, $settle, $up, $rampStep, ([double]$rampEvery).ToString($invC),
+                    ([math]::Round($nextDrop, 1)).ToString($invC), ([double](Get-CfgNum 'intervalSec' 3)).ToString($invC),
+                    $(if ($rampOn) { 'on' } else { 'off' }), $boost, ([string]$cfg.hysteresisC).Trim())
             }
             $verify = ($loop % [int]$cfg.verifyEveryLoops -eq 0)
             $reassert = $false
