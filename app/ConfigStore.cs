@@ -11,7 +11,7 @@ using System.Threading.Tasks;
 
 namespace FanCurveApp
 {
-    // A place the script fetches room temp + humidity for (Open-Meteo, outdoor): config location { name, latitude, longitude }
+    // A place the script fetches the outdoor temp for (Open-Meteo; it nudges the room estimate): config location { name, latitude, longitude }
     public sealed class Place
     {
         public string Name = ""; public double Latitude, Longitude; public string Detail = "";
@@ -54,7 +54,7 @@ namespace FanCurveApp
 
     public sealed class LocationResult { public Place Place; public string Source = "manual"; public string Note = ""; public bool Located; }
 
-    public sealed class AmbientReading { public double? TempC, Humidity; public DateTimeOffset At; public string Name = ""; public bool Stale; }
+    public sealed class AmbientReading { public double? TempC; public DateTimeOffset At; public string Name = ""; public bool Stale; }
 
     // where the app finds the place: Windows location (only when access is already Allowed, never a prompt) or a stub (tests)
     public interface ILocator { string Access(); Task<double[]> Locate(CancellationToken ct); }
@@ -112,7 +112,7 @@ namespace FanCurveApp
         {
             ("boostEnabled", "Rise boost", "When the hottest temp jumps by the rise or more since the last poll, adds the boost on top of the curve for the hold time, so a sudden load gets air before the average catches up."),
             ("rampDownEnabled", "Slow ramp-down", "On the way down the fan drops at most the step every so many seconds; going up stays immediate. Avoids the fan pumping up and down."),
-            ("ambientEnabled", "Room-temp floor", "Fetches the outdoor temp for the location (Open-Meteo) and raises the minimum fan by the rpm per degree above the base. Off = nothing is fetched. Humidity is logged and shown only, it does not change the fan."),
+            ("ambientEnabled", "Room-temp floor", "Raises the minimum fan by the rpm per degree the room temp (est.) is above the base. The estimate is your room temp below, nudged by the outdoor temp for the location (Open-Meteo). Off = nothing is fetched."),
         };
         public static readonly ReactiveField[] Fields =
         {
@@ -124,7 +124,7 @@ namespace FanCurveApp
             new ReactiveField("roomTempC", "ambientEnabled", "Room temp", "°C", 10, 40, 1, 26, "Your room temp indoors: it drives the floor; the outdoor temp only nudges it (at most 1.5 °C)."),
             new ReactiveField("ambientBaseC", "ambientEnabled", "Base", "°C", 15, 40, 1, 25, "Room temp where the floor starts to rise."),
             new ReactiveField("ambientRpmPerC", "ambientEnabled", "Per °C", "rpm", 0, 500, 10, 100, "Minimum fan added per degree above the base (capped at max fan)."),
-            new ReactiveField("ambientEverySec", "ambientEnabled", "Fetch", "s", 60, 3600, 60, 900, "How often the script fetches the room temp."),
+            new ReactiveField("ambientEverySec", "ambientEnabled", "Fetch", "s", 60, 3600, 60, 900, "How often the script fetches the outdoor temp (it nudges the Room (est.) value)."),
         };
 
         // the built-in preset (owner 2026-12, heavy work use): curve, fan limits, averaging and every reactive switch on
@@ -358,7 +358,7 @@ namespace FanCurveApp
             return res;
         }
 
-        // ---- the script's ambient cache: ambient.json next to the config { tempC, humidity, at, name, ... } ----
+        // ---- the script's ambient cache: ambient.json next to the config { tempC, at, name, ... } (the app reads only these) ----
         public static string AmbientPath(string cfgPath) => Path.Combine(Path.GetDirectoryName(Path.GetFullPath(cfgPath)), "ambient.json");
 
         public static AmbientReading ReadAmbient(string cfgPath, DateTimeOffset now)
@@ -372,7 +372,6 @@ namespace FanCurveApp
                     var r = d.RootElement;
                     var a = new AmbientReading();
                     if (r.TryGetProperty("tempC", out var t) && t.TryGetDouble(out var tv)) a.TempC = tv;
-                    if (r.TryGetProperty("humidity", out var h) && h.TryGetDouble(out var hv)) a.Humidity = hv;
                     if (r.TryGetProperty("name", out var n) && n.ValueKind == JsonValueKind.String) a.Name = n.GetString();
                     // 'at' is written with ToString('o'): an offset when the clock was local; no offset = local time
                     if (!(r.TryGetProperty("at", out var at) && at.ValueKind == JsonValueKind.String &&
@@ -506,10 +505,46 @@ namespace FanCurveApp
     public sealed class Field
     {
         public readonly string Path, Label, Unit;
+        // the settings group the window shows the box in (an explicit column, never guessed from the path words)
+        public readonly string Group;
         public readonly double Min, Max, Step;
-        public Field(string path, string label, double min, double max, double step, string unit)
-        { Path = path; Label = label; Min = min; Max = max; Step = step; Unit = unit; }
+        // the value fan-curve.ps1 uses when the key is missing from the file (NaN = none): a window Save may add the key
+        public readonly double Default;
+        public Field(string path, string label, double min, double max, double step, string unit, string group = "", double def = double.NaN)
+        { Path = path; Label = label; Min = min; Max = max; Step = step; Unit = unit; Group = group ?? ""; Default = def; }
         public string Format(double v) => ConfigStore.FormatNumber(v) + (Unit.Length > 0 ? " " + Unit : "");
+        // a top-level key with a script default: Save with InsertMissing adds it when the file lacks it
+        public bool Insertable => !double.IsNaN(Default) && Path.StartsWith("$.", StringComparison.Ordinal) && Path.IndexOf('.', 2) < 0;
+        // typed text of this box: thousands separators only where the range reaches 1000 or the unit is rpm (the one rule
+        // the window's number boxes use too: NumberBox.Parse passes Thousands to NumberText)
+        public bool Thousands => Unit == "rpm" || Max >= 1000;
+        public bool TryParse(string text, out double v) => NumberText.TryParse(text, Thousands, out v);
+    }
+
+    // Typed number text, one rule for every box: "3000", "3,000", "3 000" (rpm or any range up to 1000 and more:
+    // groups of 3 digits after , or a space), "63.5" or "63,5" (a single comma with one digit after it = decimal comma).
+    // "1e4", "4.5k", "0x10", "NaN", "Infinity", an empty box or any other text = invalid (false): the caller keeps the
+    // text and marks the box red, never a silent fall back to min.
+    public static class NumberText
+    {
+        static readonly System.Text.RegularExpressions.Regex Plain = new System.Text.RegularExpressions.Regex(@"^[+-]?\d+(\.\d+)?$");
+        static readonly System.Text.RegularExpressions.Regex DecimalComma = new System.Text.RegularExpressions.Regex(@"^[+-]?\d+,\d$");
+        static readonly System.Text.RegularExpressions.Regex Grouped = new System.Text.RegularExpressions.Regex(@"^[+-]?\d{1,3}([,   ]\d{3})+(\.\d+)?$");
+
+        public static bool TryParse(string text, bool thousands, out double v)
+        {
+            v = double.NaN;
+            string s = (text ?? "").Trim();
+            string norm;
+            if (s.Length == 0) return false;
+            if (Plain.IsMatch(s)) norm = s;
+            else if (DecimalComma.IsMatch(s)) norm = s.Replace(',', '.');
+            else if (thousands && Grouped.IsMatch(s)) norm = System.Text.RegularExpressions.Regex.Replace(s, @"[,   ]", "");
+            else return false;
+            if (!double.TryParse(norm, NumberStyles.AllowLeadingSign | NumberStyles.AllowDecimalPoint, CultureInfo.InvariantCulture, out v) ||
+                double.IsNaN(v) || double.IsInfinity(v)) { v = double.NaN; return false; }
+            return true;
+        }
     }
 
     public sealed class SaveResult
@@ -519,6 +554,19 @@ namespace FanCurveApp
         public List<string> Changed = new List<string>();
     }
 
+    // log text as the app shows or prints it (window "Last log line" and --tail): a log written by an older fan-curve.ps1
+    // still ends some lines with the outdoor humidity ("ambient: room=24.5 C humidity=91% (outdoor, ...; humidity does
+    // not change the fan)"): humidity drives nothing, so it never reaches the UI or the CLI, and that "room=" value is
+    // the outdoor reading, shown as "outdoor=" so it never contradicts the Room (est.) card
+    public static class LogText
+    {
+        public static string NoHumidity(string line) =>
+            System.Text.RegularExpressions.Regex.Replace(
+                System.Text.RegularExpressions.Regex.Replace(line ?? "", @"\s*;\s*humidity does not change the fan|\s+humidity=\S*", "",
+                    System.Text.RegularExpressions.RegexOptions.IgnoreCase),
+                @"\bambient: room=", "ambient: outdoor=");
+    }
+
     // One save: number edits by path, the cpuSource choice, the hwinfoEnabled flag, and the whole curve (null = keep).
     public sealed class ConfigEdit
     {
@@ -526,6 +574,9 @@ namespace FanCurveApp
         public Dictionary<string, string> Strings = new Dictionary<string, string>();
         public Dictionary<string, bool> Bools = new Dictionary<string, bool>();
         public List<double[]> Curve;
+        // the window's Save: a number edit of a top-level key the file lacks (an Insertable Field, e.g. cpuTargetC) adds
+        // that one key before the closing brace; off (the CLI) = an absent key stays "unknown setting"
+        public bool InsertMissing;
         // the reactive switches/numbers, locationMode and the location keys (flat, as fan-curve.ps1 reads them); null = keep
         public ReactiveSettings Reactive;
         public int Count => Numbers.Count + Strings.Count + Bools.Count + (Curve != null ? 1 : 0) + (Reactive != null ? 1 : 0);
@@ -553,21 +604,75 @@ namespace FanCurveApp
         public const int RpmStep = 100, HwMinRpm = 2000, HwMaxRpm = 5000, MaxPoints = 16;
         public const double MinTemp = 30, MaxTemp = 100;
 
+        // the settings groups in the order the window shows them (Field.Group is one of these)
+        public const string GroupCurve = "Curve", GroupTiming = "Smoothing and timing", GroupTarget = "Target mode",
+            GroupBackend = "Backend", GroupCpuWatch = "CPU watch", GroupLegacy = "Legacy";
+        public static readonly string[] Groups = { GroupCurve, GroupTiming, GroupTarget, GroupBackend, GroupCpuWatch, GroupLegacy };
+
+        // path, label, min, max, step, unit, group, script default (NaN = not insertable). Target mode ranges: the
+        // script clamps (targetMarginC and targetGainRpmPerC at least 0, the two rpm steps at least 100, targetDownEverySec
+        // 3..120) with an upper bound the app sets; the temps 40..100 hold HOW-TO-TUNE.md's suggested 65..85 / 60..80
         public static readonly Field[] Settings =
         {
-            new Field("$.minRpm", "Min fan", HwMinRpm, HwMaxRpm, RpmStep, "rpm"),
-            new Field("$.maxRpm", "Max fan", HwMinRpm, HwMaxRpm, RpmStep, "rpm"),
-            new Field("$.fallbackRpm", "Fallback fan", HwMinRpm, HwMaxRpm, RpmStep, "rpm"),
-            new Field("$.hysteresisC", "Hysteresis", 0, 10, 1, "°C"),
-            new Field("$.avgSamples", "Average of samples", 1, 10, 1, ""),
-            new Field("$.intervalSec", "Poll every", 1, 30, 1, "s"),
-            new Field("$.verifyEveryLoops", "Verify fan every", 1, 50, 1, "loops"),
-            new Field("$.hwinfoRestartHours", "Restart HWiNFO after", 1, 11, 1, "h"),
-            new Field("$.cpuWatch.tempC", "CPU watch at temp", 50, 100, 1, "°C"),
-            new Field("$.cpuWatch.loadPct", "CPU watch at load", 10, 100, 1, "%"),
-            new Field("$.cpuWatch.top", "CPU watch logs top", 1, 20, 1, "processes"),
-            new Field("$.cpuWatch.cooldownSec", "CPU watch cooldown", 10, 600, 10, "s"),
+            new Field("$.minRpm", "Min fan", HwMinRpm, HwMaxRpm, RpmStep, "rpm", GroupCurve, 2600),
+            new Field("$.maxRpm", "Max fan", HwMinRpm, HwMaxRpm, RpmStep, "rpm", GroupCurve, 5000),
+            new Field("$.fallbackRpm", "Fallback fan", HwMinRpm, HwMaxRpm, RpmStep, "rpm", GroupCurve, 4000),
+            new Field("$.hysteresisC", "Hysteresis", 0, 10, 1, "°C", GroupTiming, 3),
+            new Field("$.avgSamples", "Average of samples", 1, 10, 1, "", GroupTiming, 4),
+            new Field("$.intervalSec", "Poll every", 1, 30, 1, "s", GroupTiming, 3),
+            new Field("$.cpuTargetC", "CPU target", 40, 100, 1, "°C", GroupTarget, 75),
+            new Field("$.gpuTargetC", "GPU target", 40, 100, 1, "°C", GroupTarget, 70),
+            new Field("$.targetMarginC", "Hold band under target", 0, 20, 0.5, "°C", GroupTarget, 3),
+            new Field("$.targetGainRpmPerC", "Step up per °C over", 0, 2000, 10, "rpm/°C", GroupTarget, 100),
+            new Field("$.targetMaxStepRpm", "Largest step up", 100, 3000, RpmStep, "rpm", GroupTarget, 400),
+            new Field("$.targetDownStepRpm", "Step down", 100, 3000, RpmStep, "rpm", GroupTarget, 100),
+            new Field("$.targetDownEverySec", "Step down at most every", 3, 120, 1, "s", GroupTarget, 15),
+            new Field("$.verifyEveryLoops", "Verify fan every", 1, 50, 1, "loops", GroupBackend, 5),
+            new Field("$.hwinfoRestartHours", "Restart HWiNFO after", 1, 11, 1, "h", GroupLegacy),
+            new Field("$.cpuWatch.tempC", "CPU watch at temp", 50, 100, 1, "°C", GroupCpuWatch),
+            new Field("$.cpuWatch.loadPct", "CPU watch at load", 10, 100, 1, "%", GroupCpuWatch),
+            new Field("$.cpuWatch.top", "CPU watch logs top", 1, 20, 1, "processes", GroupCpuWatch),
+            new Field("$.cpuWatch.cooldownSec", "CPU watch cooldown", 10, 600, 10, "s", GroupCpuWatch),
         };
+
+        // The "Symptom it fixes" column of HOW-TO-TUNE.md by config key, the one copy in the app (a box's tooltip leads
+        // with it; a curve cell reads the curve row). Each text is the guide's cell verbatim; app/check-symptoms.py compares them.
+        public static readonly IReadOnlyDictionary<string, string> Symptoms = new Dictionary<string, string>
+        {
+            ["curve"] = "too loud or too hot at a given temp",
+            ["minRpm"] = "idle too loud (lower it), idle too warm (raise it)",
+            ["maxRpm"] = "fan never reaches full speed: put the top curve point at maxRpm (razer: maxRpm 5000 is its top speed; lhm: maxRpm is the 100 % duty scale, so raising it lowers the duty for the same curve rpm)",
+            ["fallbackRpm"] = "too loud or too weak when sensors drop",
+            ["intervalSec"] = "reacts too slowly (lower) or log too busy (raise)",
+            ["avgSamples"] = "fan follows every spike (raise), reacts late (lower)",
+            ["hysteresisC"] = "fan hunting up and down around one temp (raise)",
+            ["hysteresisHoldSec"] = "fan stays high too long after load (lower)",
+            ["verifyEveryLoops"] = "razer: another tool keeps taking the fan (lower); lhm: none, fix GCC's fan profile (section 2)",
+            ["riseC"] = "boost fires too often (raise), load gets hot before the fan reacts (lower)",
+            ["boostRpm"] = "spikes reach the hot band (raise), boost too loud (lower)",
+            ["boostHoldSec"] = "short bursts of noise (lower)",
+            ["rampDownStep"] = "fan stays loud long after load (raise)",
+            ["rampDownEverySec"] = "slow to quiet down (lower), audible stepping (raise)",
+            ["roomTempC"] = "floor wrong for your room (set your real room temp)",
+            ["ambientBaseC"] = "floor kicks in too early (raise)",
+            ["ambientRpmPerC"] = "room heat makes idle too loud (lower) or too warm (raise)",
+            ["ambientEverySec"] = "none for the fan; network use",
+            ["cpuTargetC"] = "CPU sits in the hot band (lower)",
+            ["gpuTargetC"] = "GPU sits in the hot band (lower)",
+            ["targetMarginC"] = "fan hunting in target mode (raise)",
+            ["targetGainRpmPerC"] = "overshoots the target under load (raise)",
+            ["targetMaxStepRpm"] = "fan surges in big jumps (lower)",
+            ["targetDownStepRpm"] = "slow to quiet after load (raise)",
+            ["targetDownEverySec"] = "stepping down audible or hunting (raise)",
+        };
+
+        // "$.maxRpm", "maxRpm" or a curve cell "$.curve.2.1" -> its symptom text; null = the guide gives none
+        public static string SymptomOf(string path)
+        {
+            var k = (path ?? "").StartsWith("$.", StringComparison.Ordinal) ? path.Substring(2) : path ?? "";
+            if (k.StartsWith("curve.", StringComparison.Ordinal)) k = "curve";
+            return Symptoms.TryGetValue(k, out var s) ? s : null;
+        }
 
         // string settings with their allowed values (fan-curve.ps1 lowercases cpuSource; any value but throttlestop skips the log)
         public static readonly Dictionary<string, string[]> Choices = new Dictionary<string, string[]>
@@ -632,8 +737,8 @@ namespace FanCurveApp
             var list = new List<Field>();
             for (int i = 0; i < n; i++)
             {
-                list.Add(new Field($"$.curve.{i}.0", $"Point {i + 1} temp", MinTemp, MaxTemp, 1, "°C"));
-                list.Add(new Field($"$.curve.{i}.1", $"Point {i + 1} fan", lo, hi, RpmStep, "rpm"));
+                list.Add(new Field($"$.curve.{i}.0", $"Point {i + 1} temp", MinTemp, MaxTemp, 1, "°C", GroupCurve));
+                list.Add(new Field($"$.curve.{i}.1", $"Point {i + 1} fan", lo, hi, RpmStep, "rpm", GroupCurve));
             }
             return list;
         }
@@ -764,9 +869,16 @@ namespace FanCurveApp
             var spans = toks.Where(kv => kv.Value.Kind == TokKind.Number).ToDictionary(kv => kv.Key, kv => (kv.Value.Start, kv.Value.Len));
             var values = Values(b, spans);
             var oldCurve = CurveOf(values);
+            var inserts = new List<string>();
             foreach (var kv in edit.Numbers)
             {
-                if (!spans.ContainsKey(kv.Key)) res.Errors.Add($"unknown setting {kv.Key}");
+                if (!spans.ContainsKey(kv.Key))
+                {
+                    var nf = edit.InsertMissing ? Settings.FirstOrDefault(f => f.Path == kv.Key && f.Insertable) : null;
+                    if (nf == null) res.Errors.Add($"unknown setting {kv.Key}");
+                    else if (toks.ContainsKey(kv.Key)) res.Errors.Add($"{kv.Key} is not a number in the file");
+                    else { values[kv.Key] = kv.Value; if (Math.Abs(kv.Value - nf.Default) > 1e-9) inserts.Add(kv.Key); }
+                }
                 else if (edit.Curve != null && kv.Key.StartsWith("$.curve.", StringComparison.Ordinal)) res.Errors.Add($"{kv.Key}: edit the curve as a whole or point by point, not both");
                 else values[kv.Key] = kv.Value;
             }
@@ -795,7 +907,7 @@ namespace FanCurveApp
             if (res.Errors.Count > 0) { res.Status = "invalid"; return res; }
 
             var reps = new List<(int Start, int Len, byte[] Bytes, string Key)>();
-            foreach (var kv in edit.Numbers)
+            foreach (var kv in edit.Numbers.Where(x => spans.ContainsKey(x.Key)))
                 if (Math.Abs(ParseAt(b, spans[kv.Key]) - kv.Value) > 1e-9)
                     reps.Add((spans[kv.Key].Start, spans[kv.Key].Len, Encoding.UTF8.GetBytes(FormatNumber(kv.Value)), kv.Key));
             foreach (var kv in strings)
@@ -811,6 +923,16 @@ namespace FanCurveApp
             }
             if (curveTok != null && !SameCurve(oldCurve, edit.Curve))
                 reps.Add((curveTok.Start, curveTok.Len, RenderCurve(b, curveTok, edit.Curve), "$.curve"));
+            if (inserts.Count > 0)
+            {
+                // an absent key at a value other than the script default: added after the root object's last value, in the
+                // file's own newline and indent, "key":  value as PowerShell ConvertTo-Json writes it; no other byte moves
+                var end = RootEnd(b);
+                if (end.At < 0) { res.Errors.Add("no top-level object to add " + string.Join(", ", inserts) + " to"); res.Status = "invalid"; return res; }
+                for (int i = 0; i < inserts.Count; i++)
+                    reps.Add((end.At, 0, Encoding.UTF8.GetBytes((i == 0 && end.Empty ? "" : ",") + end.Nl + end.Indent + "\"" +
+                        inserts[i].Substring(2) + "\":  " + FormatNumber(edit.Numbers[inserts[i]])), inserts[i]));
+            }
             if (reps.Count == 0) { res.Status = "unchanged"; return res; }
 
             using (var ms = new MemoryStream())
@@ -831,6 +953,27 @@ namespace FanCurveApp
             }
             res.Status = "saved";
             return res;
+        }
+
+        // where a new top-level key goes: right after the root object's last value (At = -1: no root object)
+        static (int At, bool Empty, string Nl, string Indent) RootEnd(byte[] b)
+        {
+            int off = b.Length >= 3 && b[0] == 0xEF && b[1] == 0xBB && b[2] == 0xBF ? 3 : 0;
+            bool Ws(byte c) => c == ' ' || c == '\t' || c == '\r' || c == '\n';
+            int s = off; while (s < b.Length && Ws(b[s])) s++;
+            int i = b.Length - 1; while (i >= off && Ws(b[i])) i--;
+            if (s >= b.Length || b[s] != (byte)'{' || i <= s || b[i] != (byte)'}') return (-1, false, null, null);
+            int j = i - 1; while (j > s && Ws(b[j])) j--;
+            string text = Encoding.UTF8.GetString(b, off, b.Length - off);
+            string nl = text.Contains("\r\n") ? "\r\n" : "\n", indent = "    ";
+            int q = text.IndexOf('"');
+            if (q > 0)
+            {
+                int ls = text.LastIndexOfAny(new[] { '\n', '{' }, q - 1) + 1;
+                string ind = text.Substring(ls, q - ls);
+                if (ind.Length > 0 && ind.Trim().Length == 0) indent = ind;
+            }
+            return (j + 1, j == s, nl, indent);
         }
 
         // the curve array in the layout the file uses: PowerShell ConvertTo-Json style (one value per line, indented

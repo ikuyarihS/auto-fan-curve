@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.ComponentModel;
 using System.IO;
 using System.Linq;
+using System.Windows.Input;
 using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Automation;
@@ -22,11 +23,18 @@ namespace FanCurveApp
     // Window built in code (no XAML). Closing hides to the tray; Exit is in the tray menu.
     public sealed class MainWindow : Window
     {
-        static readonly Brush ErrorBrush = new SolidColorBrush(Color.FromRgb(0xD1, 0x34, 0x38));
         readonly string cfgPath;
+        // CP-31 hero dials (each stat value's value arc and dial size), the CP-28 preset pill and its segments, and the
+        // theme the Tokens text and error colours were last applied for (ApplyThemeTokens)
+        readonly Dictionary<TextBlock, (SH.Path Arc, double D)> statDials = new Dictionary<TextBlock, (SH.Path, double)>();
+        Border presetPill; readonly List<Button> presetSegments = new List<Button>(); int presetSelected = -1;
+        bool? tokensDark;
         readonly bool headless;
         Dictionary<string, double> loaded = new Dictionary<string, double>();
         readonly Dictionary<string, Slider> sliders = new Dictionary<string, Slider>();
+        // the chart's last plot mapping { L, T, pw, ph, t0, t1, lo, hi } (null until drawn) and the point being dragged
+        double[] chartMap;
+        int dragIndex = -1;
         readonly StackPanel curvePanel = new StackPanel(), settingsPanel = new StackPanel();
         readonly TextBlock stateText = new TextBlock(), cpuText = Big(), gpuText = Big(), rpmText = Big(),
             metaText = Small(), lastText = Small(), errorText = new TextBlock(), saveText = Small(), pathText = Small();
@@ -36,27 +44,39 @@ namespace FanCurveApp
         Border footer;
         string actionError;   // last task restart/toggle error: keeps the bar open until the next edit
         // curve editing, presets and the CPU source toggles
-        readonly TextBlock sourceText = new TextBlock { FontSize = 14, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 8, 0, 0) }, presetText = Small();
+        readonly TextBlock sourceText = new TextBlock { FontSize = Tokens.TextBody, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, Tokens.S2, 0, 0) }, presetText = Small();
         readonly ComboBox cpuSourceBox = new ComboBox(), presetBox = new ComboBox();
-        readonly CheckBox hwinfoBox = new CheckBox();
+
         readonly TextBox presetName = new TextBox();
         readonly Button addPointBtn = new Button(), loadPresetBtn = new Button(), savePresetBtn = new Button();
         // reactive switches and numbers (keys as fan-curve.ps1 reads them), the location (auto/manual) and the room temp hero
         readonly Dictionary<string, CheckBox> reSwitch = new Dictionary<string, CheckBox>();
-        readonly Dictionary<string, TextBox> reNum = new Dictionary<string, TextBox>();
+        readonly Dictionary<string, NumberBox> reNum = new Dictionary<string, NumberBox>();
+        // the reactive switch rows (and the location block) by Settings group: LoadConfig places them under their header
+        readonly Dictionary<string, List<UIElement>> reGroupRows = new Dictionary<string, List<UIElement>>();
         readonly ComboBox locModeBox = new ComboBox(), cityResults = new ComboBox();
         readonly TextBox citySearch = new TextBox(), latBox = new TextBox(), lonBox = new TextBox();
         readonly Button detectBtn = new Button(), citySearchBtn = new Button(), cityUseBtn = new Button();
-        readonly TextBlock locNameText = new TextBlock { FontSize = 14, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 8, 0, 2) };
+        readonly TextBlock locNameText = new TextBlock { FontSize = Tokens.TextBody, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, Tokens.S2, 0, Tokens.S0) };
 
-        readonly TextBlock roomText = new TextBlock { Text = "-" }, humText = new TextBlock { Text = "-" };
-        readonly TextBlock ambText = new TextBlock { FontSize = 12, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 0, 0, 8) };
+        // the hero values that drive the fan: avgText = the value the curve reads (the hotter of CPU and GPU, averaged);
+        // roomText = Room (est.), the indoor estimate that sets the room-temp floor (the script logs it as ambient=indoor X C)
+        readonly TextBlock avgText = new TextBlock { Text = "-" }, roomText = new TextBlock { Text = "-" };
+        // the Room (est.) card and its caption: shown only while the Room-temp floor is on (ambientEnabled in the config the
+        // script reads), since with the floor off the script applies no room floor and the estimate drives nothing
+        readonly StackPanel ambGroup = new StackPanel { Margin = new Thickness(0, 0, 0, Tokens.S2) };
+        // each hero value's severity cue (a word under the number, so a band never rests on colour alone) and its band
+        readonly Dictionary<TextBlock, TextBlock> statCues = new Dictionary<TextBlock, TextBlock>();
+        readonly Dictionary<TextBlock, Band> statBands = new Dictionary<TextBlock, Band>();
+        bool? renderDark;
+        const string GlyphAvg = "", GlyphRoom = "";
+        readonly TextBlock ambText = new TextBlock { FontSize = Tokens.TextDense, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 0, 0, Tokens.S2) };
         ReactiveSettings loadedReactive = new ReactiveSettings();
         Place uiManual = ReactiveStore.Unset(), uiAuto;
         // the hero stat cards (name, card, label, value) for --render's bounds file; the fan backend, PawnIO and first-run lines
         readonly List<(string Name, Border Card, TextBlock Label, TextBlock Value, TextBlock Icon)> statCards = new List<(string, Border, TextBlock, TextBlock, TextBlock)>();
         // the stat card glyphs (Segoe Fluent Icons on Windows 11, Segoe MDL2 Assets on Windows 10: same code points)
-        const string GlyphCpu = "", GlyphGpu = "", GlyphFan = "", GlyphOutdoor = "", GlyphHumidity = "";
+        const string GlyphCpu = "", GlyphGpu = "", GlyphFan = "";
         static readonly FontFamily IconFont = new FontFamily("Segoe Fluent Icons, Segoe MDL2 Assets");
         // main button and section header glyphs (same font, same code points on Windows 10 and 11); --render checks each one
         // is in the icon font and draws ink (WriteRenderUi)
@@ -78,7 +98,7 @@ namespace FanCurveApp
         static StackPanel IconLabel(string glyph, string text, string kind, double fontSize = 0, bool semibold = false)
         {
             var sp = new StackPanel { Orientation = Orientation.Horizontal, Tag = "icon" };
-            var ic = new TextBlock { Text = glyph, FontFamily = IconFont, FontSize = fontSize > 0 ? Math.Round(fontSize * 0.85) : 14, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 8, 0) };
+            var ic = new TextBlock { Text = glyph, FontFamily = IconFont, FontSize = fontSize > 0 ? Math.Round(fontSize * 0.85) : Tokens.TextBody, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, Tokens.S2, 0) };
 
             var tx = new TextBlock { Text = text, VerticalAlignment = VerticalAlignment.Center };
             if (fontSize > 0) tx.FontSize = fontSize;
@@ -96,8 +116,11 @@ namespace FanCurveApp
             b.Content = IconLabel(glyph, text, "button");
         }
         readonly TextBlock fanCtlText = Small(), driverText = Small(), updateText = Small();
-        readonly StackPanel firstRunBox = new StackPanel { Visibility = Visibility.Collapsed, Margin = new Thickness(0, 0, 0, 16) };
-        readonly Button updateBtn = new Button();
+        readonly StackPanel firstRunBox = new StackPanel { Visibility = Visibility.Collapsed, Margin = new Thickness(0, 0, 0, Tokens.S4) };
+        readonly Button updateBtn = new Button(), driverBtn = new Button();
+        PawnIo.State driverState;
+        bool driverBusy;
+        FrameworkElement srcBlockRef, srcNoteRef;
         Expander settingsEx;
         UpdateService.Release pendingUpdate;
         string locNoteMsg = "";
@@ -109,7 +132,7 @@ namespace FanCurveApp
         // the ACTUAL fan rpm (last log reading) drawn as its own marker next to the curve value at the live temp, and the
         // script's plain why="..." (logged when the fan differs from the curve) as one line under the chart
         int? liveRpm;
-        readonly TextBlock whyText = new TextBlock { TextWrapping = TextWrapping.Wrap, FontSize = 13, Margin = new Thickness(0, 6, 0, 0), Visibility = Visibility.Collapsed };
+        readonly TextBlock whyText = new TextBlock { TextWrapping = TextWrapping.Wrap, FontSize = Tokens.TextBody, Margin = new Thickness(0, Tokens.S2, 0, 0), Visibility = Visibility.Collapsed };
         readonly SH.Ellipse stateDot = new SH.Ellipse { Width = 10, Height = 10 };
         // the state pill around the dot: one friendly word per task state (On, Off, Queued, Not installed, Error, Unknown),
         // never the raw TaskState name, on a tint of the state colour (PillWord)
@@ -122,14 +145,19 @@ namespace FanCurveApp
         // --render --live <C>:<rpm>: the chart's live temp and actual rpm come from the argument, not the log (tests only)
         bool liveFixed;
         public static string RenderLive;
+        // --render --stats <cpu>,<gpu>,<avg>,<rpm>[,<room>]: the hero values come from the argument (tests only)
+        public static string RenderStats;
+        // every text the chart drew (AddLabel), with its box, for the FANCURVE_CHART_LAYOUT ".texts.json" dump
+        readonly List<(string Text, Rect Box)> chartTexts = new List<(string Text, Rect Box)>();
         bool startupSync, entered;
         readonly bool liveConfig;
         Dictionary<string, string> loadedTexts = new Dictionary<string, string>();
         static readonly (string Value, string Label)[] CpuChoices =
         {
-            ("throttlestop", "ThrottleStop, then HWiNFO, then LHM"),
-            ("lhm", "HWiNFO, then LHM (skip ThrottleStop)"),
+            ("lhm", "LibreHardwareMonitor (built in)"),
         };
+        // config keys of the older CPU sources: the script still reads them, the window shows no control for them
+        static readonly string[] LegacyPaths = { "$.hwinfoRestartHours" };
         WF.NotifyIcon tray;
         WF.ToolStripMenuItem trayOn, trayOff;
         DispatcherTimer timer;
@@ -155,6 +183,10 @@ namespace FanCurveApp
             LoadConfig();
             RefreshLogs();
             SyncStartup();
+            // the CPU temp driver (PawnIO): the installed version now, the latest release once per start in the background
+            // (never blocks the window; a network failure is a quiet note). Headless runs read only a test feed, never the network
+            driverState = PawnIo.Check(headless && PawnIo.FeedStubbed); ShowDriver();
+            if (!headless) _ = CheckDriverLatest();
             // updates: one check of GitHub Releases at start (never in headless runs: --render, --smoke)
             if (!headless) _ = CheckUpdates(false);
             if (headless) return;
@@ -171,24 +203,24 @@ namespace FanCurveApp
         // resources (light and dark follow the Windows app theme), secondary text as an opaque theme brush (AA contrast)
         static TextBlock Big()
         {
-            var t = new TextBlock { FontSize = 40, FontWeight = FontWeights.SemiBold, Text = "-" };
+            var t = new TextBlock { FontSize = Tokens.TextDisplay, FontWeight = FontWeights.SemiBold, Text = "-" };
             System.Windows.Documents.Typography.SetNumeralAlignment(t, FontNumeralAlignment.Tabular);
             return t;
         }
         static TextBlock Small()
         {
-            var t = new TextBlock { FontSize = 14, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 4, 0, 0) };
+            var t = new TextBlock { FontSize = Tokens.TextBody, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, Tokens.S1, 0, 0) };
             t.SetResourceReference(TextBlock.ForegroundProperty, "TextFillColorSecondaryBrush");
             return t;
         }
 
-        // press feedback on every button: a short eased scale (80 ms down, 120 ms back); with client area
+        // press feedback on every button: a short eased scale (Tokens.MotionFeedbackMs down, Tokens.MotionStateMs back); with client area
         // animation off (reduced motion) there is no movement, the theme's colour states remain
         static MainWindow()
         {
-            EventManager.RegisterClassHandler(typeof(Button), UIElement.PreviewMouseLeftButtonDownEvent, new MouseButtonEventHandler((s, e) => Press(s as Button, 0.97, 80)), true);
-            EventManager.RegisterClassHandler(typeof(Button), UIElement.PreviewMouseLeftButtonUpEvent, new MouseButtonEventHandler((s, e) => Press(s as Button, 1, 120)), true);
-            EventManager.RegisterClassHandler(typeof(Button), UIElement.MouseLeaveEvent, new MouseEventHandler((s, e) => Press(s as Button, 1, 120)), true);
+            EventManager.RegisterClassHandler(typeof(Button), UIElement.PreviewMouseLeftButtonDownEvent, new MouseButtonEventHandler((s, e) => Press(s as Button, Tokens.PressScale, Tokens.MotionFeedbackMs)), true);
+            EventManager.RegisterClassHandler(typeof(Button), UIElement.PreviewMouseLeftButtonUpEvent, new MouseButtonEventHandler((s, e) => Press(s as Button, 1, Tokens.MotionStateMs)), true);
+            EventManager.RegisterClassHandler(typeof(Button), UIElement.MouseLeaveEvent, new MouseEventHandler((s, e) => Press(s as Button, 1, Tokens.MotionStateMs)), true);
         }
 
         static void Press(Button b, double to, int ms)
@@ -218,26 +250,38 @@ namespace FanCurveApp
         {
             if (entered || page == null) return;
             entered = true;
-            page.Opacity = 0;
-            page.BeginAnimation(OpacityProperty, Spline(1, 250));
-            if (!SystemParameters.ClientAreaAnimation) return;
-            var tt = new TranslateTransform(0, 8);
-            page.RenderTransform = tt;
-            tt.BeginAnimation(TranslateTransform.YProperty, Spline(0, 250));
+            // CP-22 staggered entrance (K-17, K-28 calm): the cards and the chart card fade up one after another in reading
+            // order, MotionStaggerMs apart, only the first EntranceRows staggered (K-9); opacity always, the short rise only
+            // with Windows animations on (reduced motion keeps the fade, K-4); nothing waits for it (input works at once)
+            var pagePanel = ((object)page as Panel) ?? (((object)page as ContentControl)?.Content as Panel);
+            var items = pagePanel != null ? pagePanel.Children.OfType<UIElement>().ToList() : new List<UIElement> { page };
+            for (int i = 0; i < items.Count; i++)
+            {
+                var el = items[i];
+                var begin = TimeSpan.FromMilliseconds(Math.Min(i, Tokens.EntranceRows - 1) * Tokens.MotionStaggerMs);
+                el.Opacity = 0;
+                var fade = Spline(1, Tokens.MotionEntranceMs); fade.BeginTime = begin;
+                el.BeginAnimation(OpacityProperty, fade);
+                if (!SystemParameters.ClientAreaAnimation) continue;
+                var tt = new TranslateTransform(0, Tokens.S2);
+                el.RenderTransform = tt;
+                var rise = Spline(0, Tokens.MotionEntranceMs); rise.BeginTime = begin;
+                tt.BeginAnimation(TranslateTransform.YProperty, rise);
+            }
         }
 
         static Border Card(string title, UIElement content, string note = null)
         {
             var sp = new StackPanel();
-            if (title != null) { var hd = IconLabel(SectionGlyph(title), title, "header", 20, true); hd.Margin = new Thickness(0, 0, 0, note == null ? 12 : 4); sp.Children.Add(hd); }
+            if (title != null) { var hd = IconLabel(SectionGlyph(title), title, "header", Tokens.TextStat, true); hd.Margin = new Thickness(0, 0, 0, note == null ? Tokens.S3 : Tokens.S1); sp.Children.Add(hd); }
             if (note != null)
             {
-                var n = new TextBlock { Text = note, FontSize = 14, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 0, 0, 12) };
+                var n = new TextBlock { Text = note, FontSize = Tokens.TextBody, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 0, 0, Tokens.S3) };
                 n.SetResourceReference(TextBlock.ForegroundProperty, "TextFillColorSecondaryBrush");
                 sp.Children.Add(n);
             }
             sp.Children.Add(content);
-            var b = new Border { Child = sp, CornerRadius = new CornerRadius(8), Padding = new Thickness(16), Margin = new Thickness(0, 0, 0, 16), BorderThickness = new Thickness(1) };
+            var b = new Border { Child = sp, CornerRadius = new CornerRadius(Tokens.RadiusMd), Padding = new Thickness(Tokens.S4), Margin = new Thickness(0, 0, 0, Tokens.S4), BorderThickness = new Thickness(Tokens.Hairline) };
             b.SetResourceReference(Border.BackgroundProperty, "CardBackgroundFillColorDefaultBrush");
             b.SetResourceReference(Border.BorderBrushProperty, "CardStrokeColorDefaultBrush");
             return b;
@@ -250,28 +294,28 @@ namespace FanCurveApp
             var sp = new StackPanel();
             if (note != null)
             {
-                var n = new TextBlock { Text = note, FontSize = 14, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 0, 0, 12) };
+                var n = new TextBlock { Text = note, FontSize = Tokens.TextBody, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 0, 0, Tokens.S3) };
                 n.SetResourceReference(TextBlock.ForegroundProperty, "TextFillColorSecondaryBrush");
                 sp.Children.Add(n);
             }
             sp.Children.Add(content);
             var ex = new Expander
             {
-                Header = IconLabel(SectionGlyph(title), title, "header", 20, true),
+                Header = IconLabel(SectionGlyph(title), title, "header", Tokens.TextStat, true),
                 Content = sp, IsExpanded = RenderExpand && title == "Settings", HorizontalAlignment = HorizontalAlignment.Stretch,
-                HorizontalContentAlignment = HorizontalAlignment.Stretch, Margin = new Thickness(0, 0, 0, 16)
+                HorizontalContentAlignment = HorizontalAlignment.Stretch, Margin = new Thickness(0, 0, 0, Tokens.S4)
             };
             AutomationProperties.SetName(ex, title);
             // the panel fades in over 200 ms when opened: opacity only, so it also runs under reduced motion
-            ex.Expanded += (s, e) => { if (e.OriginalSource != ex) return; sp.Opacity = 0; sp.BeginAnimation(OpacityProperty, Spline(1, 200)); };
+            ex.Expanded += (s, e) => { if (e.OriginalSource != ex) return; sp.Opacity = 0; sp.BeginAnimation(OpacityProperty, Spline(1, Tokens.MotionPanelMs)); };
             return ex;
         }
 
         // a visible label above a control row, tied to the control for screen readers
         static StackPanel Labelled(string text, FrameworkElement target, UIElement row)
         {
-            var sp = new StackPanel { Margin = new Thickness(0, 0, 24, 8) };
-            var l = new TextBlock { Text = text, FontSize = 14, Margin = new Thickness(0, 0, 0, 4) };
+            var sp = new StackPanel { Margin = new Thickness(0, 0, Tokens.S6, Tokens.S2) };
+            var l = new TextBlock { Text = text, FontSize = Tokens.TextBody, Margin = new Thickness(0, 0, 0, Tokens.S1) };
             AutomationProperties.SetLabeledBy(target, l);
             sp.Children.Add(l); sp.Children.Add(row);
             return sp;
@@ -283,9 +327,9 @@ namespace FanCurveApp
         // the label row: a 16 px glyph, 8 px gap, then the label (trimmed, never past the card)
         Border StatCard(string label, string glyph, TextBlock value, bool primary)
         {
-            var l = new TextBlock { Text = label, FontSize = 14, TextTrimming = TextTrimming.CharacterEllipsis, VerticalAlignment = VerticalAlignment.Center };
+            var l = new TextBlock { Text = label, FontSize = Tokens.TextBody, TextTrimming = TextTrimming.CharacterEllipsis, VerticalAlignment = VerticalAlignment.Center };
             l.SetResourceReference(TextBlock.ForegroundProperty, "TextFillColorSecondaryBrush");
-            var ic = new TextBlock { Text = glyph, FontFamily = IconFont, FontSize = 16, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 8, 0) };
+            var ic = new TextBlock { Text = glyph, FontFamily = IconFont, FontSize = Tokens.TextIcon, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, Tokens.S2, 0) };
             ic.SetResourceReference(TextBlock.ForegroundProperty, "TextFillColorSecondaryBrush");
 
             var head = new Grid();
@@ -293,29 +337,84 @@ namespace FanCurveApp
             head.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
             Grid.SetColumn(l, 1);
             head.Children.Add(ic); head.Children.Add(l);
-            value.FontSize = primary ? 28 : 20; value.FontWeight = FontWeights.SemiBold; value.Tag = primary;
+            value.FontSize = primary ? Tokens.TextHero : Tokens.TextStat; value.FontWeight = FontWeights.SemiBold; value.Tag = primary;
             System.Windows.Documents.Typography.SetNumeralAlignment(value, FontNumeralAlignment.Tabular);
-            var vb = new Viewbox { Child = value, Stretch = Stretch.Uniform, StretchDirection = StretchDirection.DownOnly, HorizontalAlignment = HorizontalAlignment.Left, Margin = new Thickness(0, 4, 0, 0) };
-            var sp = new StackPanel(); sp.Children.Add(head); sp.Children.Add(vb);
-            var b = new Border { Child = sp, Padding = new Thickness(12, 8, 12, 12), CornerRadius = new CornerRadius(8) };
+            // CP-31 arc gauge: a 270 degree track, the value arc over it (its share of the value's range, UpdateDials) in the
+            // band colour (bound to the number's colour, so the band, its colour and its cue word keep one source), the number
+            // and its unit in the centre, the label and the cue word under the dial; the dial shrinks, never clips (DownOnly)
+            double dd = primary ? Tokens.DialHero : Tokens.DialStat;
+            var vb = new Viewbox { Child = value, Stretch = Stretch.Uniform, StretchDirection = StretchDirection.DownOnly, HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(Tokens.DialStroke + Tokens.S2) };
+            var track = new SH.Path { Data = ArcGeometry(dd, 1), StrokeThickness = Tokens.DialStroke, StrokeStartLineCap = PenLineCap.Round, StrokeEndLineCap = PenLineCap.Round };
+            track.SetResourceReference(SH.Shape.StrokeProperty, "ControlStrokeColorDefaultBrush");
+            var arc = new SH.Path { Data = Geometry.Empty, StrokeThickness = Tokens.DialStroke, StrokeStartLineCap = PenLineCap.Round, StrokeEndLineCap = PenLineCap.Round };
+            arc.SetBinding(SH.Shape.StrokeProperty, new System.Windows.Data.Binding("Foreground") { Source = value });
+            var dial = new Grid { Width = dd, Height = dd };
+            dial.Children.Add(track); dial.Children.Add(arc); dial.Children.Add(vb);
+            statDials[value] = (arc, dd);
+            var dialBox = new Viewbox { Child = dial, Stretch = Stretch.Uniform, StretchDirection = StretchDirection.DownOnly, HorizontalAlignment = HorizontalAlignment.Center, Margin = new Thickness(0, 0, 0, Tokens.S1) };
+            head.HorizontalAlignment = HorizontalAlignment.Center;
+            // the severity cue: one 12 px line under the label, trimmed inside the card (ApplyBands sets its word and colour)
+            var cue = new TextBlock { Text = "No reading", FontSize = Tokens.TextCue, TextTrimming = TextTrimming.CharacterEllipsis, HorizontalAlignment = HorizontalAlignment.Center, Margin = new Thickness(0, Tokens.S0, 0, 0) };
+            cue.SetResourceReference(TextBlock.ForegroundProperty, "TextFillColorSecondaryBrush");
+            statCues[value] = cue;
+            var sp = new StackPanel(); sp.Children.Add(dialBox); sp.Children.Add(head); sp.Children.Add(cue);
+            // a stat card sits inside the hero card: the small radius keeps the nested corners concentric (E-6)
+            var b = new Border { Child = sp, Padding = new Thickness(Tokens.S3, Tokens.S2, Tokens.S3, Tokens.S3), CornerRadius = new CornerRadius(Tokens.RadiusSm) };
             b.SetResourceReference(Border.BackgroundProperty, primary ? "SubtleFillColorSecondaryBrush" : "SubtleFillColorTertiaryBrush");
             AutomationProperties.SetName(b, label);
             statCards.Add((label, b, l, value, ic));
             return b;
         }
 
-        // equal cards: star columns with an 8 px gap column between them, so cards never overlap at any width
-        static Grid StatRow(params Border[] cards)
+        // equal cards that wrap: as many equal columns (8 px gaps) as fit at StatMinCard px each, the rest wrap to the next
+        // row (8 px apart), so no card and no value meets another at any window width (each value also scales down inside
+        // its own card, StatCard)
+        const double StatMinCard = 150;
+        static Panel StatRow(params Border[] cards)
         {
-            var g = new Grid();
-            for (int i = 0; i < cards.Length; i++)
-            {
-                if (i > 0) g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(8) });
-                g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-                Grid.SetColumn(cards[i], i * 2);
-                g.Children.Add(cards[i]);
-            }
+            var g = new StatGrid();
+            foreach (var c in cards) g.Children.Add(c);
             return g;
+        }
+
+        sealed class StatGrid : Panel
+        {
+            const double Gap = 8;
+            int Cols(double w)
+            {
+                int n = InternalChildren.Count;
+                if (n == 0 || double.IsInfinity(w)) return Math.Max(1, n);
+                return Math.Max(1, Math.Min(n, (int)Math.Floor((w + Gap) / (StatMinCard + Gap))));
+            }
+            double[] RowHeights(int c)
+            {
+                int n = InternalChildren.Count; var h = new double[(n + c - 1) / c];
+                for (int i = 0; i < n; i++) h[i / c] = Math.Max(h[i / c], InternalChildren[i].DesiredSize.Height);
+                return h;
+            }
+            protected override Size MeasureOverride(Size avail)
+            {
+                int n = InternalChildren.Count; if (n == 0) return new Size(0, 0);
+                int c = Cols(avail.Width);
+                double cw = double.IsInfinity(avail.Width) ? double.PositiveInfinity : Math.Max(0, (avail.Width - Gap * (c - 1)) / c), maxW = 0;
+                foreach (UIElement e in InternalChildren) { e.Measure(new Size(cw, double.PositiveInfinity)); maxW = Math.Max(maxW, e.DesiredSize.Width); }
+                var rows = RowHeights(c);
+                return new Size(double.IsInfinity(avail.Width) ? maxW * c + Gap * (c - 1) : avail.Width, rows.Sum() + Gap * (rows.Length - 1));
+            }
+            protected override Size ArrangeOverride(Size final)
+            {
+                int n = InternalChildren.Count; if (n == 0) return final;
+                int c = Cols(final.Width);
+                double cw = Math.Max(0, (final.Width - Gap * (c - 1)) / c), y = 0;
+                var rows = RowHeights(c);
+                for (int i = 0; i < n; i++)
+                {
+                    int r = i / c, k = i % c;
+                    if (k == 0 && r > 0) y += rows[r - 1] + Gap;
+                    InternalChildren[i].Arrange(new Rect(k * (cw + Gap), y, cw, rows[r]));
+                }
+                return final;
+            }
         }
 
         // a stat value: the number, then the unit at half size (12 px floor) in the secondary text colour; "-" has no unit
@@ -325,7 +424,7 @@ namespace FanCurveApp
             bool none = string.IsNullOrEmpty(num) || num == "-";
             t.Inlines.Add(new System.Windows.Documents.Run(none ? "-" : num));
             if (none || string.IsNullOrEmpty(unit)) return;
-            var u = new System.Windows.Documents.Run(" " + unit) { FontSize = Math.Max(12, Math.Round(t.FontSize * 0.5)), FontWeight = FontWeights.Normal };
+            var u = new System.Windows.Documents.Run(" " + unit) { FontSize = Math.Max(Tokens.TextDense, Math.Round(t.FontSize * 0.5)), FontWeight = FontWeights.Normal };
             u.SetResourceReference(System.Windows.Documents.TextElement.ForegroundProperty, "TextFillColorSecondaryBrush");
             t.Inlines.Add(u);
         }
@@ -362,15 +461,88 @@ namespace FanCurveApp
                 var r = e.TransformToAncestor(root).TransformBounds(new Rect(0, 0, e.ActualWidth, e.ActualHeight));
                 return new[] { Math.Round(r.X, 2), Math.Round(r.Y, 2), Math.Round(r.Width, 2), Math.Round(r.Height, 2) };
             }
-            var stats = statCards.Select(s => new Dictionary<string, object>
+            // a hidden card (Room (est.) while the Room-temp floor is off) is not on the page, so it is not listed
+            bool shown(DependencyObject e)
+            {
+                for (var p = e; p != null; p = VisualTreeHelper.GetParent(p))
+                    if (p is UIElement u && u.Visibility != Visibility.Visible) return false;
+                return true;
+            }
+            var stats = statCards.Where(s => shown(s.Card)).Select(s => new Dictionary<string, object>
             {
                 ["name"] = s.Name, ["primary"] = s.Value.Tag is bool p && p, ["text"] = StatText(s.Value), ["fontSize"] = s.Value.FontSize,
                 ["card"] = R(s.Card), ["label"] = R(s.Label), ["value"] = R(s.Value),
                 ["icon"] = R(s.Icon), ["iconFont"] = s.Icon.FontFamily.Source, ["glyph"] = ((int)s.Icon.Text[0]).ToString("X4"),
                 ["scale"] = s.Value.ActualWidth > 0 ? Math.Round(R(s.Value)[2] / s.Value.ActualWidth, 3) : 1.0,
+                ["band"] = statBands.TryGetValue(s.Value, out var bd) ? bd.ToString().ToLowerInvariant() : "none",
+                ["fg"] = s.Value.Foreground is System.Windows.Media.SolidColorBrush fb ? $"#{fb.Color.R:X2}{fb.Color.G:X2}{fb.Color.B:X2}" : "",
+                ["cue"] = statCues.TryGetValue(s.Value, out var cu) ? cu.Text : "",
+                ["cueBox"] = statCues.TryGetValue(s.Value, out var cb2) ? R(cb2) : null,
             }).ToList();
-            var o = new Dictionary<string, object> { ["width"] = width, ["rootWidth"] = Math.Round(root.ActualWidth, 2), ["stats"] = stats, ["caption"] = R(ambText), ["captionText"] = ambText.Text };
+            bool capOn = shown(ambText);
+            var o = new Dictionary<string, object> { ["width"] = width, ["rootWidth"] = Math.Round(root.ActualWidth, 2), ["stats"] = stats, ["caption"] = capOn ? R(ambText) : null, ["captionText"] = capOn ? ambText.Text : "" };
             File.WriteAllText(Path.GetFullPath(path), System.Text.Json.JsonSerializer.Serialize(o));
+        }
+
+        // the driver line and its button: Install CPU temp driver (missing), Update CPU temp driver (installed X, latest Y)
+        // (older) or (installed version unknown, latest Y); no button when current or when the latest version is unknown
+        void ShowDriver()
+        {
+            var s = driverState ?? PawnIo.Check(false);
+            s.LhmCpu = LhmCpu();
+            driverText.Text = s.Note;
+            var act = s.Action;
+            if (act.Length > 0)
+            {
+                SetIconContent(driverBtn, GlyphDownload, act); AutomationProperties.SetName(driverBtn, act);
+                driverBtn.Visibility = Visibility.Visible;
+            }
+            else driverBtn.Visibility = Visibility.Collapsed;
+            driverBtn.IsEnabled = !driverBusy;
+        }
+
+        // the CPU temp would come from LibreHardwareMonitor: the script reads it (lhm) or fell to GPU only, else (no source line
+        // yet) the config names no older source (throttlestop, hwinfo); an older source that works means a missing driver is not GPU only
+        bool LhmCpu()
+        {
+            var src = LastView?.Source;
+            string pref = loadedTexts.TryGetValue("$.cpuSource", out var t) ? t : src?.Pref;
+            return PawnIo.LhmCpuFrom(src?.Now, pref);
+        }
+
+        async Task CheckDriverLatest()
+        {
+            var s = await Task.Run(() => PawnIo.Check(true));
+            if (driverBusy) return;
+            driverState = s; ShowDriver();
+        }
+
+        // only a click runs the installer: latest release (https), download, signature must be Valid, then the Windows admin prompt
+        async Task DriverClick()
+        {
+            if (driverBusy) return;
+            driverBusy = true; driverBtn.IsEnabled = false;
+            try
+            {
+                var s = driverState;
+                if (s?.Latest == null || string.IsNullOrEmpty(s.Latest.AssetUrl))
+                {
+                    driverText.Text = "Checking the latest PawnIO release...";
+                    s = await Task.Run(() => PawnIo.Check(true));
+                    driverState = s;
+                    if (s.Latest == null) { driverText.Text = s.Note; return; }
+                }
+                driverText.Text = "Downloading " + PawnIo.AssetName + " (official PawnIO installer, GitHub namazso/PawnIO.Setup)...";
+                var prep = await PawnIo.PrepareAsync(s.Latest);
+                if (prep.Error != null) { driverText.Text = prep.Error; return; }
+                driverText.Text = "Signature valid, signer " + PawnIo.SignerCN + ". Windows asks for admin rights to install the driver...";
+                var err = await PawnIo.RunElevatedAsync(prep.File);
+                driverState = await Task.Run(() => PawnIo.Check(true));
+                ShowDriver();
+                driverText.Text = (err == null ? "Driver installed: turn the fan task off and on so the script reads the CPU temp. " : "Not installed: " + err + ". ") + driverState.Note;
+            }
+            catch (Exception e) { driverText.Text = "Driver install failed: " + e.Message + ". Nothing else was changed."; }
+            finally { driverBusy = false; driverBtn.IsEnabled = true; }
         }
 
         // updates (GitHub Releases, the RecBox flow): UpdateService reads releases/latest at start and on the button; a newer release shows its version
@@ -415,105 +587,113 @@ namespace FanCurveApp
         // there is an unsaved change, a validation error or a task action error (see Validate), collapsed otherwise
         UIElement BuildUi()
         {
-            var root = new StackPanel { Margin = new Thickness(24, 20, 24, 24) };
-            root.Children.Add(new TextBlock { Text = "Fan curve", FontSize = 28, FontWeight = FontWeights.SemiBold, Margin = new Thickness(0, 0, 0, 4) });
-            var lede = Small(); lede.Text = "The fan script follows the curve below. Edit it, then Save."; lede.Margin = new Thickness(0, 0, 0, 16);
+            var root = new StackPanel { Margin = new Thickness(Tokens.S6, Tokens.S5, Tokens.S6, Tokens.S6) };
+            root.Children.Add(new TextBlock { Text = "Fan curve", FontSize = Tokens.TextTitle, FontWeight = FontWeights.SemiBold, Margin = new Thickness(0, 0, 0, Tokens.S1) });
+            var lede = Small(); lede.Text = "The fan script follows the curve below. Edit it, then Save."; lede.Margin = new Thickness(0, 0, 0, Tokens.S4);
             root.Children.Add(lede);
 
             // live status, the hero: a state pill (dot plus one word, tinted by state), the task line and its toggle,
             // then CPU, GPU and fan as the largest numbers on the page, and the CPU source
-            var head = new Grid { Margin = new Thickness(0, 0, 0, 16) };
+            var head = new Grid { Margin = new Thickness(0, 0, 0, Tokens.S4) };
             head.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
             head.ColumnDefinitions.Add(new ColumnDefinition());
             head.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-            stateDot.Margin = new Thickness(0, 0, 8, 0); stateDot.VerticalAlignment = VerticalAlignment.Center;
+            stateDot.Margin = new Thickness(0, 0, Tokens.S2, 0); stateDot.VerticalAlignment = VerticalAlignment.Center;
             stateDot.SetResourceReference(SH.Shape.FillProperty, "ControlStrongFillColorDefaultBrush");
-            pillText.Text = "Reading"; pillText.FontSize = 14; pillText.FontWeight = FontWeights.SemiBold; pillText.VerticalAlignment = VerticalAlignment.Center;
+            pillText.Text = "Reading"; pillText.FontSize = Tokens.TextBody; pillText.FontWeight = FontWeights.SemiBold; pillText.VerticalAlignment = VerticalAlignment.Center;
             var pillRow = new StackPanel { Orientation = Orientation.Horizontal };
             pillRow.Children.Add(stateDot); pillRow.Children.Add(pillText);
-            pill.Child = pillRow; pill.CornerRadius = new CornerRadius(12); pill.Padding = new Thickness(10, 4, 12, 4); pill.BorderThickness = new Thickness(1);
-            pill.VerticalAlignment = VerticalAlignment.Center; pill.Margin = new Thickness(0, 0, 12, 0);
+            pill.Child = pillRow; pill.CornerRadius = new CornerRadius(Tokens.RadiusPill); pill.Padding = new Thickness(Tokens.S3, Tokens.S1, Tokens.S3, Tokens.S1); pill.BorderThickness = new Thickness(Tokens.Hairline);
+            pill.VerticalAlignment = VerticalAlignment.Center; pill.Margin = new Thickness(0, 0, Tokens.S3, 0);
             pill.SetResourceReference(Border.BackgroundProperty, "SubtleFillColorSecondaryBrush");
             pill.SetResourceReference(Border.BorderBrushProperty, "ControlStrokeColorDefaultBrush");
-            stateText.FontSize = 14; stateText.Text = "Reading task state"; stateText.TextWrapping = TextWrapping.Wrap;
-            stateText.VerticalAlignment = VerticalAlignment.Center; stateText.Margin = new Thickness(0, 0, 16, 0);
+            stateText.FontSize = Tokens.TextBody; stateText.Text = "Reading task state"; stateText.TextWrapping = TextWrapping.Wrap;
+            stateText.VerticalAlignment = VerticalAlignment.Center; stateText.Margin = new Thickness(0, 0, Tokens.S4, 0);
             Grid.SetColumn(stateText, 1);
             head.Children.Add(pill); head.Children.Add(stateText);
-            SetIconContent(toggleBtn, GlyphPower, "Turn on"); toggleBtn.MinWidth = 120; toggleBtn.Padding = new Thickness(16, 8, 16, 8);
+            SetIconContent(toggleBtn, GlyphPower, "Turn on"); toggleBtn.MinWidth = 120; toggleBtn.Padding = new Thickness(Tokens.S4, Tokens.S2, Tokens.S4, Tokens.S2);
             toggleBtn.VerticalAlignment = VerticalAlignment.Center; toggleBtn.IsEnabled = false;
             toggleBtn.Click += async (s, e) => await SetTask(!task.Running);
             Grid.SetColumn(toggleBtn, 2);
             head.Children.Add(toggleBtn);
 
             // first run (no location yet): one question, the city for the room-temp floor; the fan backend is detected
-            var frText = new TextBlock { Text = "First run: the script detects the fan backend and the sensors itself. Pick your city so the outdoor temp can nudge your room-temp estimate, or skip it (the floor then uses your room temp alone).", TextWrapping = TextWrapping.Wrap, FontSize = 14 };
-            var frBtn = new Button { Padding = new Thickness(12, 6, 12, 6), HorizontalAlignment = HorizontalAlignment.Left, Margin = new Thickness(0, 8, 0, 0) };
+            var frText = new TextBlock { Text = "First run: the script detects the fan backend and the sensors itself. Pick your city so the outdoor temp can nudge your room-temp estimate, or skip it (the floor then uses your room temp alone).", TextWrapping = TextWrapping.Wrap, FontSize = Tokens.TextBody };
+            var frBtn = new Button { Padding = Tokens.PadButton, HorizontalAlignment = HorizontalAlignment.Left, Margin = new Thickness(0, Tokens.S2, 0, 0) };
             SetIconContent(frBtn, GlyphPin, "Set location");
             frBtn.Click += (s, e) => { if (settingsEx != null) { settingsEx.IsExpanded = true; settingsEx.BringIntoView(); } citySearch.Focus(); };
             firstRunBox.Children.Add(frText); firstRunBox.Children.Add(frBtn);
 
-            // the stat cards: CPU, GPU and Fan lead (the primary row, larger numbers); room temp and humidity are their own
-            // group with the source caption right under it; equal star columns, so nothing overlaps at any window width
-            var primary = StatRow(StatCard("CPU", GlyphCpu, cpuText, true), StatCard("GPU", GlyphGpu, gpuText, true), StatCard("Fan", GlyphFan, rpmText, true));
-            primary.Margin = new Thickness(0, 0, 0, 12);
-            // outdoor temp + humidity at the location, from the script's ambient.json; "-" when unknown or over 2 h old.
-            // Labelled outdoor: it is the Open-Meteo value, not the room; the caption names the indoor estimate the floor uses
-            var roomM = StatCard("Outdoor temp", GlyphOutdoor, roomText, false);
-            ToolTipService.SetToolTip(roomM, "Outdoor temp at the location (Open-Meteo), fetched by the script. It is not the room: the Room-temp floor uses the indoor estimate, your room temp (roomTempC, default 26 °C) nudged at most 1.5 °C by this outdoor value.");
-            var humM = StatCard("Outdoor humidity", GlyphHumidity, humText, false);
-            ToolTipService.SetToolTip(humM, "Outdoor humidity at the location. Logged and shown only: it does not change the fan.");
+            // the stat cards show only what drives the fan: CPU, GPU, Avg (the value the curve reads) and Fan lead (the
+            // primary row, larger numbers); Room (est.) (the indoor estimate that sets the floor) is its own group with its
+            // detail caption (the outdoor temp only nudges it); equal wrapping columns (StatRow), so nothing overlaps at any width
+            var cpuM = StatCard("CPU", GlyphCpu, cpuText, true);
+            var gpuM = StatCard("GPU", GlyphGpu, gpuText, true);
+            var avgM = StatCard("Avg", GlyphAvg, avgText, true);
+            ToolTipService.SetToolTip(avgM, "The value the curve reads: the hotter of CPU and GPU, averaged over the last readings (avgSamples).");
+            var fanM = StatCard("Fan", GlyphFan, rpmText, true);
+            var primary = StatRow(cpuM, gpuM, avgM, fanM);
+            primary.Margin = new Thickness(0, 0, 0, Tokens.S3);
+            var roomM = StatCard("Room (est.)", GlyphRoom, roomText, false);
+            ToolTipService.SetToolTip(roomM, "Room (est.): the indoor estimate the Room-temp floor uses (the script logs it as ambient=indoor X C): your room temp (roomTempC, default 26 °C) nudged at most outdoorNudgeMaxC (default 1.5 °C) by the Open-Meteo outdoor temp. Orange above 30 °C.");
             ambText.SetResourceReference(TextBlock.ForegroundProperty, "TextFillColorSecondaryBrush");
-            ambText.Margin = new Thickness(0, 4, 0, 0);
-            var ambGroup = new StackPanel { Margin = new Thickness(0, 0, 0, 8) };
-            ambGroup.Children.Add(StatRow(roomM, humM)); ambGroup.Children.Add(ambText);
-            SetStat(cpuText, "-", ""); SetStat(gpuText, "-", ""); SetStat(rpmText, "-", ""); SetStat(roomText, "-", ""); SetStat(humText, "-", "");
+            ambText.Margin = new Thickness(0, Tokens.S1, 0, 0);
+            ambGroup.Children.Add(StatRow(roomM)); ambGroup.Children.Add(ambText);
+            SetStat(cpuText, "-", ""); SetStat(gpuText, "-", ""); SetStat(avgText, "-", ""); SetStat(rpmText, "-", ""); SetStat(roomText, "-", "");
 
-            // the fan backend (or monitor-only) and, when LibreHardwareMonitor cannot read the CPU, the PawnIO install step
-            // (a link to the official site; the app never installs a driver)
-            driverText.Inlines.Add(new System.Windows.Documents.Run("CPU temp needs the PawnIO driver, and it is not installed. Install it from the official site "));
-            var pawnLink = new System.Windows.Documents.Hyperlink(new System.Windows.Documents.Run("pawnio.eu")) { NavigateUri = new Uri(PawnIo.InstallUrl) };
-            pawnLink.RequestNavigate += (s, e) => OpenLink(PawnIo.InstallUrl);
-            driverText.Inlines.Add(pawnLink);
-            driverText.Inlines.Add(new System.Windows.Documents.Run(", then turn the fan task off and on. Until then the fan follows the GPU temp only."));
+            // the fan backend (or monitor-only) and, under the CPU source line, the CPU temp driver (PawnIO): its state and,
+            // when it is missing or older than the latest release, Install / Update CPU temp driver (the only way it runs)
             driverText.SetResourceReference(TextBlock.ForegroundProperty, "TextFillColorPrimaryBrush");
-            driverText.Visibility = Visibility.Collapsed;
-            fanCtlText.Margin = new Thickness(0, 8, 0, 0);
+            SetIconContent(driverBtn, GlyphDownload, "Install CPU temp driver");
+            driverBtn.Padding = new Thickness(Tokens.S3, Tokens.S1, Tokens.S3, Tokens.S1); driverBtn.Margin = new Thickness(0, Tokens.S2, 0, 0);
+            driverBtn.HorizontalAlignment = HorizontalAlignment.Left; driverBtn.Visibility = Visibility.Collapsed;
+            driverBtn.Click += async (s, e) => await DriverClick();
+            var driverBox = new StackPanel { Margin = new Thickness(0, Tokens.S1, 0, 0) };
+            driverBox.Children.Add(driverText); driverBox.Children.Add(driverBtn);
+            fanCtlText.Margin = new Thickness(0, Tokens.S2, 0, 0);
             var liveBox = new StackPanel();
             liveBox.Children.Add(head); liveBox.Children.Add(firstRunBox); liveBox.Children.Add(primary); liveBox.Children.Add(ambGroup);
-            liveBox.Children.Add(fanCtlText); liveBox.Children.Add(sourceText); liveBox.Children.Add(driverText); liveBox.Children.Add(metaText); liveBox.Children.Add(lastText);
+            liveBox.Children.Add(fanCtlText); liveBox.Children.Add(sourceText); liveBox.Children.Add(driverBox); liveBox.Children.Add(metaText); liveBox.Children.Add(lastText);
             var hero = Card("Now", liveBox, "From fan-curve.log and ambient.json, refreshed every 3 seconds. The script logs when it changes the fan.");
-            hero.Padding = new Thickness(20);
+            hero.Padding = new Thickness(Tokens.S5);
             root.Children.Add(hero);
 
             // the curve editor, the centrepiece: temp against fan speed drawn from the points below, the live temp marked
-            chart.Margin = new Thickness(0, 0, 0, 16); chart.Height = 260;
+            chart.Margin = new Thickness(0, 0, 0, Tokens.S4); chart.Height = 260;
             chart.SizeChanged += (s, e) => DrawChart();
             AutomationProperties.SetName(chart, "Curve chart: fan rpm by temperature");
+            // drag a point to move it, double-click to add one, right-click to remove one; the table below edits the same points
+            AutomationProperties.SetHelpText(chart, "Drag a point to move it, double-click to add one, right-click to remove one. The table below edits the same points with the keyboard.");
+            chart.ToolTip = "Drag a point to move it, double-click to add one, right-click to remove one";
+            if (chart.Background == null) chart.Background = Brushes.Transparent;
+            chart.MouseLeftButtonDown += ChartDown; chart.MouseMove += ChartMove; chart.MouseLeftButtonUp += ChartUp;
+            chart.LostMouseCapture += (o, e) => dragIndex = -1;
+            chart.MouseRightButtonUp += ChartRight;
             var curveBox = new StackPanel();
             curveBox.Children.Add(chart);
             AutomationProperties.SetName(whyText, "Why the fan differs from the curve");
             curveBox.Children.Add(whyText);
             curveBox.Children.Add(curvePanel);
-            SetIconContent(addPointBtn, GlyphAdd, "Add point"); addPointBtn.Padding = new Thickness(12, 6, 12, 6); addPointBtn.Margin = new Thickness(0, 8, 0, 0);
+            SetIconContent(addPointBtn, GlyphAdd, "Add point"); addPointBtn.Padding = Tokens.PadButton; addPointBtn.Margin = new Thickness(0, Tokens.S2, 0, 0);
             addPointBtn.HorizontalAlignment = HorizontalAlignment.Left;
             addPointBtn.Click += (s, e) => AddPoint();
             curveBox.Children.Add(addPointBtn);
             // presets: each control group has a visible label above it; the name box also shows a placeholder until typed in
-            var presetRow = new WrapPanel { Margin = new Thickness(0, 8, 0, 0) };
-            presetBox.MinWidth = 160; presetBox.Margin = new Thickness(0, 0, 8, 0); AutomationProperties.SetName(presetBox, "Preset");
-            SetIconContent(loadPresetBtn, GlyphOpen, "Load preset"); loadPresetBtn.Padding = new Thickness(12, 6, 12, 6);
+            var presetRow = new WrapPanel { Margin = new Thickness(0, Tokens.S2, 0, 0) };
+            presetBox.MinWidth = 160; presetBox.Margin = new Thickness(0, 0, Tokens.S2, 0); AutomationProperties.SetName(presetBox, "Preset");
+            SetIconContent(loadPresetBtn, GlyphOpen, "Load preset"); loadPresetBtn.Padding = Tokens.PadButton;
             loadPresetBtn.Click += (s, e) => LoadPreset();
             var loadRow = new StackPanel { Orientation = Orientation.Horizontal };
             loadRow.Children.Add(presetBox); loadRow.Children.Add(loadPresetBtn);
             presetRow.Children.Add(Labelled("Preset", presetBox, loadRow));
             presetName.MinWidth = 160; presetName.VerticalContentAlignment = VerticalAlignment.Center;
             AutomationProperties.SetName(presetName, "New preset name");
-            var presetHint = new TextBlock { Text = "e.g. Quiet desk", FontSize = 14, IsHitTestVisible = false, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(12, 0, 8, 0) };
+            var presetHint = new TextBlock { Text = "e.g. Quiet desk", FontSize = Tokens.TextBody, IsHitTestVisible = false, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(Tokens.S3, 0, Tokens.S2, 0) };
             presetHint.SetResourceReference(TextBlock.ForegroundProperty, "TextFillColorSecondaryBrush");
             presetName.TextChanged += (s, e) => presetHint.Visibility = presetName.Text.Length == 0 ? Visibility.Visible : Visibility.Collapsed;
-            var nameHost = new Grid { Margin = new Thickness(0, 0, 8, 0) };
+            var nameHost = new Grid { Margin = new Thickness(0, 0, Tokens.S2, 0) };
             nameHost.Children.Add(presetName); nameHost.Children.Add(presetHint);
-            SetIconContent(savePresetBtn, GlyphSave, "Save as preset"); savePresetBtn.Padding = new Thickness(12, 6, 12, 6);
+            SetIconContent(savePresetBtn, GlyphSave, "Save as preset"); savePresetBtn.Padding = Tokens.PadButton;
             savePresetBtn.Click += (s, e) => SavePreset();
             var saveRow = new StackPanel { Orientation = Orientation.Horizontal };
             saveRow.Children.Add(nameHost); saveRow.Children.Add(savePresetBtn);
@@ -525,29 +705,28 @@ namespace FanCurveApp
             presetBody.Children.Add(presetNote); presetBody.Children.Add(presetRow);
             var presetsEx = new Expander
             {
-                Header = IconLabel(SectionGlyph("Presets"), "Presets", "header", 14, true),
+                Header = IconLabel(SectionGlyph("Presets"), "Presets", "header", Tokens.TextBody, true),
                 Content = presetBody, IsExpanded = false, HorizontalAlignment = HorizontalAlignment.Stretch,
-                HorizontalContentAlignment = HorizontalAlignment.Stretch, Margin = new Thickness(0, 12, 0, 0)
+                HorizontalContentAlignment = HorizontalAlignment.Stretch, Margin = new Thickness(0, Tokens.S3, 0, 0)
             };
-            curveBox.Children.Add(presetsEx); curveBox.Children.Add(presetText);
+            curveBox.Children.Add(QuickPresetRow()); curveBox.Children.Add(presetsEx); curveBox.Children.Add(presetText);
             root.Children.Add(Card("Curve", curveBox, "Fan speed by temperature (the hotter of CPU and GPU, averaged). 2 to 16 points; each point needs a higher temp than the one before, the fan never drops as temp rises and stays inside min to max fan."));
 
             var settingsBox = new StackPanel();
             // CPU temp source: label above a full-width combo with short item labels, so the closed combo shows its whole text at 480 px
-            var srcNote = Small(); srcNote.Text = "LHM is LibreHardwareMonitor. HWiNFO is read only when Use HWiNFO is on."; srcNote.Margin = new Thickness(0, 4, 0, 12);
+            // shown only when fan-curve.json names an older CPU source: LibreHardwareMonitor is the one choice the window offers
+            var srcNote = Small(); srcNote.Text = "LibreHardwareMonitor is built in and reads the CPU temp once the CPU temp driver (PawnIO) is installed. The older source stays until you pick LibreHardwareMonitor and save."; srcNote.Margin = new Thickness(0, Tokens.S1, 0, Tokens.S3);
             cpuSourceBox.HorizontalAlignment = HorizontalAlignment.Stretch; AutomationProperties.SetName(cpuSourceBox, "CPU temp source");
             cpuSourceBox.SelectionChanged += (s, e) => { if (!building) Validate(); };
             var srcBlock = Labelled("CPU temp source", cpuSourceBox, cpuSourceBox); srcBlock.Margin = new Thickness(0);
             settingsBox.Children.Add(srcBlock); settingsBox.Children.Add(srcNote);
-            // the label wraps, so a 480 px window shows all of it
-            const string hwText = "Use HWiNFO (the script starts HWiNFO64 when it runs elevated)";
-            hwinfoBox.Content = new TextBlock { Text = hwText, TextWrapping = TextWrapping.Wrap }; hwinfoBox.Margin = new Thickness(0, 0, 0, 12);
-            AutomationProperties.SetName(hwinfoBox, hwText);
-            hwinfoBox.Checked += (s, e) => { if (!building) Validate(); };
-            hwinfoBox.Unchecked += (s, e) => { if (!building) Validate(); };
-            settingsBox.Children.Add(hwinfoBox);
+            srcBlockRef = srcBlock; srcNoteRef = srcNote;
+            srcBlock.Visibility = Visibility.Collapsed; srcNote.Visibility = Visibility.Collapsed;
             settingsBox.Children.Add(settingsPanel);
-            settingsBox.Children.Add(BuildReactiveUi());
+            // the reactive rows and the location block sit under their Settings group headers (LoadConfig places them)
+            var locBlock = BuildReactiveUi();
+            if (!reGroupRows.TryGetValue("Room and outdoor", out var roomRows)) reGroupRows["Room and outdoor"] = roomRows = new List<UIElement>();
+            roomRows.Add(locBlock);
             settingsEx = Section("Settings", settingsBox, "The script reads these when it starts.");
             root.Children.Add(settingsEx);
 
@@ -558,13 +737,13 @@ namespace FanCurveApp
             // one row: the checkbox, then its state line (wraps at narrow widths); how it works is in the help text and tooltip
             const string appNote = "Takes effect at once, for your Windows account only (no admin). Windows then starts the app in the tray, with no window.";
             startupBox.ToolTip = appNote; AutomationProperties.SetHelpText(startupBox, appNote);
-            startupBox.VerticalAlignment = VerticalAlignment.Center; startupBox.Margin = new Thickness(0, 0, 16, 0);
+            startupBox.VerticalAlignment = VerticalAlignment.Center; startupBox.Margin = new Thickness(0, 0, Tokens.S4, 0);
             startupText.TextWrapping = TextWrapping.Wrap; startupText.VerticalAlignment = VerticalAlignment.Center;
             // updates: the installed version, Check for updates / Update now (GitHub Releases of auto-fan-curve)
-            SetIconContent(updateBtn, GlyphSync, "Check for updates"); updateBtn.Padding = new Thickness(12, 6, 12, 6); updateBtn.Margin = new Thickness(0, 0, 16, 0);
+            SetIconContent(updateBtn, GlyphSync, "Check for updates"); updateBtn.Padding = Tokens.PadButton; updateBtn.Margin = new Thickness(0, 0, Tokens.S4, 0);
             updateBtn.Click += async (s, e) => await UpdateClick();
             updateText.Text = "Version " + UpdateService.Current; updateText.VerticalAlignment = VerticalAlignment.Center; updateText.Margin = new Thickness(0);
-            var updRow = new DockPanel { Margin = new Thickness(0, 0, 0, 16) };
+            var updRow = new DockPanel { Margin = new Thickness(0, 0, 0, Tokens.S4) };
             DockPanel.SetDock(updateBtn, Dock.Left); updRow.Children.Add(updateBtn); updRow.Children.Add(updateText);
             root.Children.Add(updRow);
             var appRow = new Grid();
@@ -575,23 +754,23 @@ namespace FanCurveApp
             root.Children.Add(Card(null, appRow));
 
             watchBox.IsReadOnly = true; watchBox.Height = 150; watchBox.FontFamily = new FontFamily("Cascadia Mono, Consolas");
-            watchBox.FontSize = 12; watchBox.TextWrapping = TextWrapping.NoWrap;
+            watchBox.FontSize = Tokens.TextDense; watchBox.TextWrapping = TextWrapping.NoWrap;
             watchBox.HorizontalScrollBarVisibility = ScrollBarVisibility.Auto; watchBox.VerticalScrollBarVisibility = ScrollBarVisibility.Auto;
             root.Children.Add(Section("CPU watch log", watchBox, "Top processes, logged when the CPU is hot or busy."));
             pathText.Text = "Config: " + Path.GetFullPath(cfgPath);
             root.Children.Add(pathText);
 
-            errorText.SetResourceReference(TextBlock.ForegroundProperty, "SystemFillColorCriticalBrush"); errorText.TextWrapping = TextWrapping.Wrap; errorText.Margin = new Thickness(0, 0, 0, 8);
+            errorText.SetResourceReference(TextBlock.ForegroundProperty, "SystemFillColorCriticalBrush"); errorText.TextWrapping = TextWrapping.Wrap; errorText.Margin = new Thickness(0, 0, 0, Tokens.S2);
             var buttons = new StackPanel { Orientation = Orientation.Horizontal };
-            SetIconContent(saveBtn, GlyphSave, "Save"); saveBtn.MinWidth = 120; saveBtn.Padding = new Thickness(16, 8, 16, 8);
+            SetIconContent(saveBtn, GlyphSave, "Save"); saveBtn.MinWidth = 120; saveBtn.Padding = new Thickness(Tokens.S4, Tokens.S2, Tokens.S4, Tokens.S2);
             saveBtn.SetResourceReference(StyleProperty, "AccentButtonStyle");
             saveBtn.Click += async (s, e) => await Save();
-            SetIconContent(revertBtn, GlyphUndo, "Revert"); revertBtn.MinWidth = 100; revertBtn.Padding = new Thickness(16, 8, 16, 8); revertBtn.Margin = new Thickness(8, 0, 0, 0);
+            SetIconContent(revertBtn, GlyphUndo, "Revert"); revertBtn.MinWidth = 100; revertBtn.Padding = new Thickness(Tokens.S4, Tokens.S2, Tokens.S4, Tokens.S2); revertBtn.Margin = new Thickness(Tokens.S2, 0, 0, 0);
             revertBtn.Click += (s, e) => { LoadConfig(); saveText.Text = "Reverted to the file on disk."; };
             buttons.Children.Add(saveBtn); buttons.Children.Add(revertBtn);
             var bar = new StackPanel();
             bar.Children.Add(errorText); bar.Children.Add(buttons); bar.Children.Add(saveText);
-            footer = new Border { Child = bar, Visibility = Visibility.Collapsed, Padding = new Thickness(24, 12, 24, 12), BorderThickness = new Thickness(0, 1, 0, 0) };
+            footer = new Border { Child = bar, Visibility = Visibility.Collapsed, Padding = new Thickness(Tokens.S6, Tokens.S3, Tokens.S6, Tokens.S3), BorderThickness = new Thickness(0, Tokens.Hairline, 0, 0) };
             footer.SetResourceReference(Border.BorderBrushProperty, "CardStrokeColorDefaultBrush");
             footer.SetResourceReference(Border.BackgroundProperty, "CardBackgroundFillColorDefaultBrush");
             DockPanel.SetDock(footer, Dock.Bottom);
@@ -605,21 +784,24 @@ namespace FanCurveApp
         // compact: a cell of the point table (no label column, the column header names it, a narrower value)
         UIElement SliderRow(Field f, double v, bool gapAbove, bool compact = false)
         {
-            var g = new Grid { Margin = new Thickness(0, gapAbove ? 12 : 2, 0, 2) };
+            var g = new Grid { Margin = new Thickness(0, gapAbove ? Tokens.S3 : Tokens.S0, 0, Tokens.S0) };
             g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(compact ? 0 : 170) });
             g.ColumnDefinitions.Add(new ColumnDefinition());
-            g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(compact ? 72 : 110) });
+            g.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });   // the box shows its own value and unit
             var label = new TextBlock { Text = f.Label, VerticalAlignment = VerticalAlignment.Center, Visibility = compact ? Visibility.Collapsed : Visibility.Visible };
             // bounds widen to hold an out-of-range value already in the file, so loading never rewrites it; validation flags it
-            var s = new Slider
+            var s = new NumberBox(f, compact)
             {
                 Minimum = Math.Min(f.Min, v), Maximum = Math.Max(f.Max, v), TickFrequency = f.Step, IsSnapToTickEnabled = true,
-                SmallChange = f.Step, LargeChange = f.Step * 5, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(8, 0, 8, 0),
+                SmallChange = f.Step, LargeChange = f.Step * 5, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(Tokens.S2, 0, Tokens.S2, 0),
+                // a full row would put the value far from its label on a wide window (box.max in DESIGN.md)
+                MaxWidth = Tokens.BoxMax, HorizontalAlignment = HorizontalAlignment.Left,
             };
             s.Value = v;
             AutomationProperties.SetName(s, f.Label);
             var val = new TextBlock { Text = f.Format(v), VerticalAlignment = VerticalAlignment.Center, HorizontalAlignment = HorizontalAlignment.Right, FontWeight = FontWeights.SemiBold };
             s.ValueChanged += (o, e) => { val.Text = f.Format(s.Value); if (!building) Validate(); };
+            val.Visibility = Visibility.Collapsed;
             Grid.SetColumn(s, 1); Grid.SetColumn(val, 2);
             g.Children.Add(label); g.Children.Add(s); g.Children.Add(val);
             if (!compact)
@@ -645,11 +827,44 @@ namespace FanCurveApp
             try
             {
                 loadError = null;
+                // the file's own curve comes back: no built-in preset is selected any more (Revert, a reload)
+                ClearPresetSelection();
                 loaded = ConfigStore.Load(cfgPath);
                 loadedTexts = ConfigStore.LoadTexts(cfgPath);
                 sliders.Clear(); curvePanel.Children.Clear(); settingsPanel.Children.Clear();
-                foreach (var f in ConfigStore.Settings.Where(x => loaded.ContainsKey(x.Path)))
-                    settingsPanel.Children.Add(SliderRow(f, loaded[f.Path], false));
+                // grouped as Curve / Target mode / Room and outdoor / Backend, each group under its own header
+                var setShown = ConfigStore.Settings.Where(x => loaded.ContainsKey(x.Path) && !LegacyPaths.Contains(x.Path)).ToList();
+                // every group the Field table names shows, the known ones first in their fixed order
+                foreach (var setGroup in SettingGroups.Concat(setShown.Select(x => GroupOf(x.Path))).Concat(reGroupRows.Keys).Distinct().ToList())
+                {
+                    var setFields = setShown.Where(x => GroupOf(x.Path) == setGroup).ToList();
+                    reGroupRows.TryGetValue(setGroup, out var reRows);
+                    // a target key the file lacks (target mode): a box at the script default (Field.Default), so the group
+                    // shows every target number; the window's Save adds that one key (ConfigEdit.InsertMissing) once its value
+                    // differs from the default, every other byte of the file kept; a key that cannot be added keeps the hint
+                    var missing = setGroup == TargetGroup && TargetModeOn(cfgPath)
+                        ? ConfigStore.Settings.Where(x => GroupOf(x.Path) == setGroup && !loaded.ContainsKey(x.Path)).ToList() : new List<Field>();
+                    var added = missing.Where(x => x.Insertable).ToList();
+                    foreach (var mf in added) loaded[mf.Path] = mf.Default;
+                    if (setFields.Count == 0 && (reRows == null || reRows.Count == 0) && missing.Count == 0) continue;
+                    var gh = new TextBlock { Text = setGroup, FontWeight = FontWeights.SemiBold, FontSize = Tokens.TextBody, Margin = new Thickness(0, settingsPanel.Children.Count > 0 ? Tokens.S5 : 0, 0, Tokens.S1) };
+                    AutomationProperties.SetName(gh, setGroup);
+                    settingsPanel.Children.Add(gh);
+                    if (added.Count > 0)
+                    {
+                        var an = Small(); an.Margin = new Thickness(0, 0, 0, Tokens.S1);
+                        an.Text = "Not in fan-curve.json yet, so these show the script default: " + string.Join(", ", added.Select(x => x.Label)) + ". Change one and Save adds that key to the file.";
+                        settingsPanel.Children.Add(an);
+                    }
+                    foreach (var mf in missing.Where(x => !x.Insertable))
+                    {
+                        var mh = Small(); mh.Margin = new Thickness(0, 0, 0, Tokens.S1);
+                        mh.Text = $"{mf.Label}: \"{mf.Path.Substring(2)}\" is not in fan-curve.json, so the script uses its default (HOW-TO-TUNE.md). Add the key to the file by hand to change it.";
+                        settingsPanel.Children.Add(mh);
+                    }
+                    foreach (var f in ConfigStore.Settings.Where(x => setFields.Contains(x) || added.Contains(x))) settingsPanel.Children.Add(SliderRow(f, loaded[f.Path], false));
+                    if (reRows != null) foreach (var el in reRows) settingsPanel.Children.Add(el);
+                }
                 BuildCurveRows(ConfigStore.CurveOf(loaded));   // after the settings: its rpm bounds are min/max fan
                 LoadToggles();
                 LoadReactiveUi();
@@ -661,6 +876,622 @@ namespace FanCurveApp
         }
 
         static bool IsCurveKey(string k) => k.StartsWith("$.curve.", StringComparison.Ordinal);
+
+        // the settings groups in the order shown: the Field table's groups (ConfigStore.Groups, one list) with the reactive
+        // "Room and outdoor" group before Backend, so the render order and UiProbe's group lookup follow Field.Group
+        const string TargetGroup = ConfigStore.GroupTarget, RoomGroup = "Room and outdoor";
+        static readonly string[] SettingGroups = ConfigStore.Groups.Take(Array.IndexOf(ConfigStore.Groups, ConfigStore.GroupBackend))
+            .Concat(new[] { RoomGroup }).Concat(ConfigStore.Groups.Skip(Array.IndexOf(ConfigStore.Groups, ConfigStore.GroupBackend))).ToArray();
+        // a reactive switch's group (its numbers follow it); a settings key takes Field.Group, never a path-word match
+        static readonly Dictionary<string, string> SwitchGroups = new Dictionary<string, string>
+        {
+            ["ambientEnabled"] = RoomGroup, ["boostEnabled"] = ConfigStore.GroupCurve, ["rampDownEnabled"] = ConfigStore.GroupCurve,
+        };
+        static string GroupOf(string path)
+        {
+            var f = ConfigStore.Settings.FirstOrDefault(x => x.Path == path);
+            if (f != null && f.Group.Length > 0) return f.Group;
+            return SwitchGroups.TryGetValue(path ?? "", out var k) ? k : ConfigStore.GroupCurve;
+        }
+
+        // fan-curve.json runs target mode: "mode" is "target" (trimmed, any case), as the script reads it; unreadable = no
+        static bool TargetModeOn(string cfg)
+        {
+            try
+            {
+                var b = File.ReadAllBytes(cfg);
+                int off = b.Length >= 3 && b[0] == 0xEF && b[1] == 0xBB && b[2] == 0xBF ? 3 : 0;
+                using (var d = System.Text.Json.JsonDocument.Parse(new ReadOnlyMemory<byte>(b, off, b.Length - off)))
+                    return d.RootElement.TryGetProperty("mode", out var m) && m.ValueKind == System.Text.Json.JsonValueKind.String
+                        && string.Equals(m.GetString().Trim(), "target", StringComparison.OrdinalIgnoreCase);
+            }
+            catch { return false; }
+        }
+
+        // a number box (WPF has none): type a value, step it with the arrow keys, the mouse wheel (while focused) or the
+        // small - and + buttons by the Field step, Shift (and Page Up/Down) by 5 steps; every value snaps to the step and stays
+        // in Minimum..Maximum (RangeBase coerces). It derives from Slider so the editor keeps one value type (sliders,
+        // ValueChanged, Minimum/Maximum, the save path); the steps and ranges come from the ConfigStore Field table only.
+        internal sealed class NumberBox : Slider
+        {
+            public readonly Field Field;
+            readonly bool compact;
+            readonly TextBox box = new TextBox { MinWidth = 64, MinHeight = Tokens.TargetMin, TextAlignment = TextAlignment.Right, VerticalContentAlignment = VerticalAlignment.Center };
+            readonly TextBlock unit = new TextBlock { VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(Tokens.S1, 0, Tokens.S0, 0) };
+            readonly TextBlock hint = Small();
+            readonly System.Windows.Controls.Primitives.RepeatButton up = new System.Windows.Controls.Primitives.RepeatButton(), down = new System.Windows.Controls.Primitives.RepeatButton();
+            readonly StackPanel root = new StackPanel();
+            ContentPresenter host;
+            string error = "";
+
+            public NumberBox(Field f, bool compact)
+            {
+                Field = f; this.compact = compact;
+                Focusable = false; IsTabStop = false;
+                Template = new ControlTemplate(typeof(NumberBox)) { VisualTree = new FrameworkElementFactory(typeof(ContentPresenter), "PART_Host") };
+                unit.Text = f.Unit ?? "";
+                // the unit label takes the primary text token of the theme (never the slider's own foreground, which is
+                // a near-white fill in the light theme)
+                unit.SetResourceReference(TextBlock.ForegroundProperty, "TextFillColorPrimaryBrush");
+                unit.Visibility = string.IsNullOrEmpty(f.Unit) ? Visibility.Collapsed : Visibility.Visible;
+                foreach (var (b, glyph, dir) in new[] { (down, "", -1), (up, "", 1) })
+                {
+                    b.Content = glyph; b.FontFamily = IconFont; b.FontSize = Tokens.TextDense; b.Width = Tokens.TargetMin; b.Height = Tokens.TargetMin; b.Margin = new Thickness(Tokens.S1, 0, 0, 0);
+                    b.IsTabStop = false; b.Delay = Tokens.RepeatDelayMs; b.Interval = Tokens.RepeatIntervalMs;
+                    int d = dir; b.Click += (o, e) => StepBy(d, Shift());
+                }
+                box.PreviewKeyDown += (o, e) => { if (OnKey(e.Key, Shift())) e.Handled = true; };
+                box.PreviewMouseWheel += (o, e) => { if (!box.IsKeyboardFocusWithin) return; Wheel(e.Delta, Shift()); e.Handled = true; };
+                box.LostKeyboardFocus += (o, e) => Commit();
+                hint.TextWrapping = TextWrapping.Wrap; hint.Margin = new Thickness(0, Tokens.S0, 0, 0);
+                var row = new DockPanel { LastChildFill = true };
+                DockPanel.SetDock(up, Dock.Right); DockPanel.SetDock(down, Dock.Right); DockPanel.SetDock(unit, Dock.Right);
+                row.Children.Add(up); row.Children.Add(down); row.Children.Add(unit); row.Children.Add(box);
+                root.Children.Add(row); root.Children.Add(hint);
+                ShowHint();
+            }
+
+            static bool Shift() => (Keyboard.Modifiers & ModifierKeys.Shift) != 0;
+            public string Text => box.Text;
+            public string Tip => box.ToolTip as string ?? "";
+            public string Hint => hint.Text;
+            // typed text that is not a number ("1e4", "4.5k"): its reason wins over the range check and stays until the text
+            // is fixed, stepped or Escape puts the value back; MarkCells counts it (Save stays off)
+            string typedError = "";
+            public string Error { get => typedError.Length > 0 ? typedError : error; set { error = value ?? ""; ShowHint(); } }
+
+            string Range => ConfigStore.FormatNumber(Field.Min) + " to " + Field.Format(Field.Max);
+
+            void ShowHint()
+            {
+                bool bad = Error.Length > 0;
+                hint.Text = bad ? Error : (compact ? "" : Range);
+                hint.Visibility = hint.Text.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
+                hint.SetResourceReference(TextBlock.ForegroundProperty, bad ? "SystemFillColorCriticalBrush" : "TextFillColorSecondaryBrush");
+                if (bad) { box.SetResourceReference(Control.BorderBrushProperty, "SystemFillColorCriticalBrush"); box.BorderThickness = new Thickness(Tokens.S0); }
+                else { box.ClearValue(Control.BorderBrushProperty); box.ClearValue(Control.BorderThicknessProperty); }
+                // the tooltip leads with the HOW-TO-TUNE.md "Symptom it fixes" text for this key (ConfigStore.Symptoms, the one copy)
+                var sym = ConfigStore.SymptomOf(Field.Path);
+                var help = bad ? Error : (sym != null ? "Fixes: " + sym + ". " : "") + "Allowed " + Range + ". Arrow keys or the mouse wheel step it, Shift steps by 5.";
+                AutomationProperties.SetHelpText(box, help);
+                box.ToolTip = Field.Label + ": " + help;
+            }
+
+            public bool OnKey(Key k, bool shift)
+            {
+                switch (k)
+                {
+                    case Key.Up: StepBy(1, shift); return true;
+                    case Key.Down: StepBy(-1, shift); return true;
+                    case Key.PageUp: StepBy(1, true); return true;
+                    case Key.PageDown: StepBy(-1, true); return true;
+                    case Key.Enter: Commit(); box.SelectAll(); return true;
+                    case Key.Escape:
+                        if (box.Text == ConfigStore.FormatNumber(Value) && typedError.Length == 0) return false;
+                        box.Text = ConfigStore.FormatNumber(Value); SetTyped(""); return true;
+                }
+                return false;
+            }
+
+            public void Wheel(int delta, bool shift) { if (delta != 0) StepBy(Math.Sign(delta), shift); }
+            public void StepBy(int dir, bool shift) { Commit(); Value = Stepped(Value, Field.Step, Minimum, Maximum, dir, shift); box.Text = ConfigStore.FormatNumber(Value); SetTyped(""); }
+            public void Type(string text) { box.Text = text; Commit(); }
+            public void Click(int dir) => (dir > 0 ? up : down).RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Primitives.ButtonBase.ClickEvent));
+
+            // typed text commits on Enter or leaving the box; an untouched box never snaps a loaded value (byte-preserving Save)
+            void Commit()
+            {
+                if (box.Text == ConfigStore.FormatNumber(Value)) { SetTyped(""); return; }
+                if (Parse(box.Text, Field.Step, Minimum, Maximum, Field.Unit, Field.Thousands) is double v) { Value = v; box.Text = ConfigStore.FormatNumber(Value); SetTyped(""); }
+                // not a number: red with its reason, the typed text kept, the value unchanged (never a silent fall to min)
+                else SetTyped("Not a number: type digits, e.g. " + ConfigStore.FormatNumber(Field.Max));
+            }
+
+            // a change of the typed-text error re-runs the window's checks (MarkCells, Save) through ValueChanged
+            void SetTyped(string e)
+            {
+                if (typedError == e) return;
+                typedError = e; ShowHint();
+                RaiseEvent(new RoutedPropertyChangedEventArgs<double>(Value, Value, ValueChangedEvent));
+            }
+
+            public static double Snap(double v, double step) => step > 0 ? Math.Round(Math.Round(v / step) * step, 6) : v;
+            public static double Stepped(double v, double step, double min, double max, int dir, bool shift) =>
+                Math.Max(min, Math.Min(max, Snap(v + dir * step * (shift ? 5 : 1), step)));
+            public static double? Parse(string text, double step, double min, double max, string unit = null, bool? thousands = null) =>
+                ParseNumber(text, unit, thousands) is double v ? Math.Max(min, Math.Min(max, Snap(v, step))) : (double?)null;
+
+            // typed text: the box's own unit may trail ("75 °C", "3000 rpm"); the number itself is read by the app's one
+            // parser (NumberText in ConfigStore, the rule Field.TryParse uses): "3,000" and "3 000" as thousands where the box
+            // allows them (Field.Thousands; default: any unit but °C), one comma with one digit after it as a decimal comma
+            // ("63,5"); anything else ("1e4", "4.5k", "63,55", "3,00", "abc") is not a number: null
+            public static double? ParseNumber(string text, string unit = null, bool? thousands = null)
+            {
+                var t = (text ?? "").Trim().Replace(' ', ' ').Replace(' ', ' ');
+                if (!string.IsNullOrEmpty(unit) && t.EndsWith(unit, StringComparison.OrdinalIgnoreCase)) t = t.Substring(0, t.Length - unit.Length).TrimEnd();
+                else if (unit == "°C" && t.Length > 1 && (t.EndsWith("C") || t.EndsWith("c"))) t = t.Substring(0, t.Length - 1).TrimEnd().TrimEnd('°').TrimEnd();
+                return NumberText.TryParse(t, thousands ?? (unit != "°C"), out var v) ? v : (double?)null;
+            }
+
+            protected override void OnValueChanged(double oldValue, double newValue)
+            {
+                base.OnValueChanged(oldValue, newValue);
+                box.Text = ConfigStore.FormatNumber(newValue);
+            }
+
+            public override void OnApplyTemplate()
+            {
+                base.OnApplyTemplate();
+                if (host != null) host.Content = null;
+                host = GetTemplateChild("PART_Host") as ContentPresenter;
+                if (host != null) host.Content = root;
+                var name = AutomationProperties.GetName(this);
+                if (!string.IsNullOrEmpty(name)) { AutomationProperties.SetName(box, name); AutomationProperties.SetName(up, "Increase " + name); AutomationProperties.SetName(down, "Decrease " + name); }
+                box.Text = ConfigStore.FormatNumber(Value);
+            }
+        }
+
+        // per cell checks: temps rise row by row, the fan never drops, every curve rpm inside min..max fan, every setting
+        // inside its Field range; a bad cell turns red with one short reason; returns the number of bad cells (Save stays off)
+        int MarkCells()
+        {
+            int bad = 0;
+            var c = ConfigStore.CurveOf(Current());
+            double a = SliderOr("$.minRpm", ConfigStore.HwMinRpm), b = SliderOr("$.maxRpm", ConfigStore.HwMaxRpm);
+            double lo = Math.Min(a, b), hi = Math.Max(a, b);
+            var cf = ConfigStore.CurveFields(c.Count, lo, hi);
+            string N(double v) => ConfigStore.FormatNumber(v);
+            for (int i = 0; i < c.Count; i++)
+            {
+                string te = i > 0 && c[i][0] <= c[i - 1][0] ? $"Must be above point {i} ({N(c[i - 1][0])} °C)" : "";
+                string re = c[i][1] < lo || c[i][1] > hi ? $"Outside min to max fan ({N(lo)} to {N(hi)} rpm)"
+                    : i > 0 && c[i][1] < c[i - 1][1] ? $"Lower than point {i} ({N(c[i - 1][1])} rpm)" : "";
+                // a cell counts when its box shows an error: the order/range reason, or typed text that is not a number
+                // (the box keeps that reason over the range check), so "4.5k" in a curve cell keeps Save off too
+                bool tBad = te.Length > 0, rBad = re.Length > 0;
+                if (sliders.TryGetValue(cf[2 * i].Path, out var ts) && ts is NumberBox tb) { tb.Error = te; tBad = tb.Error.Length > 0; }
+                if (sliders.TryGetValue(cf[2 * i + 1].Path, out var rs) && rs is NumberBox rb) { rb.Error = re; rBad = rb.Error.Length > 0; }
+                if (tBad) bad++;
+                if (rBad) bad++;
+            }
+            foreach (var kv in sliders.Where(x => !IsCurveKey(x.Key)))
+                if (kv.Value is NumberBox nb)
+                {
+                    var f = nb.Field;
+                    nb.Error = nb.Value < f.Min || nb.Value > f.Max ? $"Allowed {N(f.Min)} to {f.Format(f.Max)}" : "";
+                    if (nb.Error.Length > 0) bad++;
+                }
+            // the reactive boxes (rise boost, slow ramp-down, room floor) count too: a typed text that is not a number
+            // keeps its box red and Save off, so a Save never writes the old value behind a red box
+            foreach (var nb in reNum.Values)
+            {
+                var f = nb.Field;
+                nb.Error = nb.Value < f.Min || nb.Value > f.Max ? $"Allowed {N(f.Min)} to {f.Format(f.Max)}" : "";
+                if (nb.Error.Length > 0) bad++;
+            }
+            return bad;
+        }
+
+        // chart pixel -> curve point: the inverse of DrawChart's X and Y, snapped to the Field steps and held inside the
+        // plotted temp range and lo..hi rpm; map = { L, T, pw, ph, t0, t1, lo, hi }
+        public static double[] ChartToCurve(double x, double y, double[] map, double tStep, double rStep)
+        {
+            double L = map[0], T = map[1], pw = map[2], ph = map[3], t0 = map[4], t1 = map[5], lo = map[6], hi = map[7];
+            double t = t0 + (x - L) / pw * (t1 - t0), r = lo + (1 - (y - T) / ph) * (hi - lo);
+            return new[] { Math.Max(t0, Math.Min(t1, NumberBox.Snap(t, tStep))), Math.Max(lo, Math.Min(hi, NumberBox.Snap(r, rStep))) };
+        }
+
+        public static double[] CurveToChart(double t, double r, double[] map) =>
+            new[] { map[0] + (t - map[4]) / (map[5] - map[4]) * map[2], map[1] + (1 - (r - map[6]) / (map[7] - map[6])) * map[3] };
+
+        int NearestPoint(double x, double y, double radius)
+        {
+            if (chartMap == null) return -1;
+            var c = ConfigStore.CurveOf(Current());
+            int best = -1; double bd = radius * radius;
+            for (int i = 0; i < c.Count; i++)
+            {
+                var q = CurveToChart(c[i][0], c[i][1], chartMap);
+                double d = (q[0] - x) * (q[0] - x) + (q[1] - y) * (q[1] - y);
+                if (d <= bd) { bd = d; best = i; }
+            }
+            return best;
+        }
+
+        void ChartDown(object o, MouseButtonEventArgs e)
+        {
+            if (chartMap == null) return;
+            var p = e.GetPosition(chart);
+            if (e.ClickCount == 2) { AddPointAt(p.X, p.Y); e.Handled = true; return; }
+            dragIndex = NearestPoint(p.X, p.Y, 14);
+            if (dragIndex >= 0) { chart.CaptureMouse(); e.Handled = true; }
+        }
+
+        void ChartMove(object o, MouseEventArgs e)
+        {
+            if (dragIndex < 0) return;
+            var p = e.GetPosition(chart);
+            DragPointTo(dragIndex, p.X, p.Y);
+        }
+
+        void ChartUp(object o, MouseButtonEventArgs e)
+        {
+            if (dragIndex < 0) return;
+            dragIndex = -1; chart.ReleaseMouseCapture(); e.Handled = true;
+        }
+
+        void ChartRight(object o, MouseButtonEventArgs e)
+        {
+            var p = e.GetPosition(chart);
+            int i = NearestPoint(p.X, p.Y, 14);
+            if (i >= 0) { RemovePoint(i); e.Handled = true; }
+        }
+
+        // a drag sets the point's two number boxes (the table), which redraw the chart: one source for both
+        void DragPointTo(int i, double x, double y)
+        {
+            var c = ConfigStore.CurveOf(Current());
+            if (chartMap == null || i < 0 || i >= c.Count) return;
+            var cf = ConfigStore.CurveFields(c.Count, ConfigStore.HwMinRpm, ConfigStore.HwMaxRpm);
+            var v = ChartToCurve(x, y, chartMap, cf[2 * i].Step, cf[2 * i + 1].Step);
+            if (sliders.TryGetValue(cf[2 * i].Path, out var ts)) ts.Value = v[0];
+            if (sliders.TryGetValue(cf[2 * i + 1].Path, out var rs)) rs.Value = v[1];
+        }
+
+        void AddPointAt(double x, double y)
+        {
+            var c = ConfigStore.CurveOf(Current());
+            if (chartMap == null || c.Count >= ConfigStore.MaxPoints) return;
+            var cf = ConfigStore.CurveFields(Math.Max(c.Count, 1), ConfigStore.HwMinRpm, ConfigStore.HwMaxRpm);
+            var v = ChartToCurve(x, y, chartMap, cf[0].Step, cf[1].Step);
+            int at = c.FindIndex(q => q[0] > v[0]);
+            c.Insert(at < 0 ? c.Count : at, v);
+            BuildCurveRows(c);
+            Validate();
+        }
+
+        // the built-in presets, defined here only: temps in °C and each point's share between min fan (0) and max fan (1);
+        // the rpm is that share of the editor's min..max fan snapped to the rpm step, so a preset stays inside minRpm..maxRpm
+        // (which the Field table already holds inside the backend clamp), temps rise and the fan never drops (--validate)
+        public static readonly (string Name, string Note, double[] Temps, double[] Share)[] BuiltInPresets =
+        {
+            ("Quiet", "Fan stays low until the CPU is hot: quieter, runs warmer", new double[] { 55, 65, 72, 78, 83, 88 }, new[] { 0, 0.1, 0.25, 0.5, 0.75, 1.0 }),
+            ("Balanced", "The default shape: fan rises evenly from 50 to 86 °C", new double[] { 50, 60, 68, 75, 81, 86 }, new[] { 0, 0.2, 0.4, 0.6, 0.85, 1.0 }),
+            ("Cool", "Fan ramps early: cooler, louder", new double[] { 45, 55, 62, 70, 76, 82 }, new[] { 0.1, 0.3, 0.5, 0.7, 0.9, 1.0 }),
+        };
+
+        public static List<double[]> PresetCurve(int k, double minRpm, double maxRpm)
+        {
+            double lo = Math.Min(minRpm, maxRpm), hi = Math.Max(minRpm, maxRpm);
+            var p = BuiltInPresets[k];
+            var cf = ConfigStore.CurveFields(p.Temps.Length, lo, hi);
+            var res = new List<double[]>();
+            for (int i = 0; i < p.Temps.Length; i++)
+            {
+                double t = Math.Max(cf[2 * i].Min, Math.Min(cf[2 * i].Max, p.Temps[i]));
+                double r = Math.Max(lo, Math.Min(hi, NumberBox.Snap(lo + p.Share[i] * (hi - lo), cf[2 * i + 1].Step)));
+                res.Add(new[] { t, r });
+            }
+            return res;
+        }
+
+        void ApplyBuiltIn(int k)
+        {
+            BuildCurveRows(PresetCurve(k, SliderOr("$.minRpm", ConfigStore.HwMinRpm), SliderOr("$.maxRpm", ConfigStore.HwMaxRpm)));
+            Validate();
+            presetText.Text = $"{BuiltInPresets[k].Name} is in the editor. Fine-tune it, then Save (Revert discards it).";
+            presetSelected = k; MovePill(true);
+        }
+
+        // the CP-28 pill under the preset last put in the editor: slides from the old segment in MotionStateMs (K-20 band),
+        // jumps under reduced motion (K-4); the selected segment is also SemiBold and says "selected" (not colour alone)
+        // a selected preset stays selected only while the editor holds its curve: a manual edit, a limit change or a
+        // reload (Revert) clears the bold, the "selected" status and the pill
+        void SyncPresetSelection()
+        {
+            if (presetSelected < 0) return;
+            var want = PresetCurve(presetSelected, SliderOr("$.minRpm", ConfigStore.HwMinRpm), SliderOr("$.maxRpm", ConfigStore.HwMaxRpm));
+            if (!ConfigStore.SameCurve(ConfigStore.CurveOf(Current()), want)) ClearPresetSelection();
+        }
+        void ClearPresetSelection()
+        {
+            presetSelected = -1;
+            foreach (var s in presetSegments) { s.FontWeight = FontWeights.Normal; AutomationProperties.SetItemStatus(s, ""); }
+            if (presetPill != null) { ((TranslateTransform)presetPill.RenderTransform).BeginAnimation(TranslateTransform.XProperty, null); presetPill.Opacity = 0; }
+            if (presetText.Text.Contains(" is in the editor.")) presetText.Text = "";
+        }
+        void MovePill(bool animate)
+        {
+            if (presetPill == null || presetSelected < 0 || presetSelected >= presetSegments.Count) return;
+            for (int i = 0; i < presetSegments.Count; i++)
+            {
+                presetSegments[i].FontWeight = i == presetSelected ? FontWeights.SemiBold : FontWeights.Normal;
+                AutomationProperties.SetItemStatus(presetSegments[i], i == presetSelected ? "selected" : "");
+            }
+            presetPill.Opacity = 1;
+            var tt = (TranslateTransform)presetPill.RenderTransform;
+            double x = presetSegments[presetSelected].ActualWidth > 0 ? presetSegments[presetSelected].TranslatePoint(new Point(0, 0), presetSegments[0]).X : 0;
+            if (animate && !headless && SystemParameters.ClientAreaAnimation) tt.BeginAnimation(TranslateTransform.XProperty, Spline(x, Tokens.MotionStateMs));
+            else { tt.BeginAnimation(TranslateTransform.XProperty, null); tt.X = x; }
+        }
+
+        UIElement QuickPresetRow()
+        {
+            // CP-28 segmented control: Quiet / Balanced / Cool in one track with a sliding pill (MovePill); Left/Right move
+            // focus between the segments, Enter or Space applies one (a preset rewrites the curve, so focus alone never does);
+            // each segment keeps its "<name> preset" automation name; label above, so the track fits at 360 px
+            var row = new StackPanel { Margin = new Thickness(0, Tokens.S3, 0, 0) };
+            row.Children.Add(new TextBlock { Text = "Start from", Margin = new Thickness(0, 0, 0, Tokens.S1) });
+            var track = new Border { CornerRadius = new CornerRadius(Tokens.RadiusMd), Padding = new Thickness(Tokens.S0), BorderThickness = new Thickness(Tokens.Hairline), MaxWidth = Tokens.SegmentedMax, HorizontalAlignment = HorizontalAlignment.Left };
+            track.SetResourceReference(Border.BackgroundProperty, "SubtleFillColorSecondaryBrush");
+            track.SetResourceReference(Border.BorderBrushProperty, "ControlStrokeColorDefaultBrush");
+            var grid = new Grid();
+            AutomationProperties.SetName(grid, "Curve presets");
+            var pill = new Border { CornerRadius = new CornerRadius(Tokens.RadiusMd - Tokens.S0), Opacity = 0, RenderTransform = new TranslateTransform(), BorderThickness = new Thickness(Tokens.Hairline) };
+            pill.SetResourceReference(Border.BackgroundProperty, "ControlFillColorDefaultBrush");
+            pill.SetResourceReference(Border.BorderBrushProperty, "ControlStrokeColorDefaultBrush");
+            grid.Children.Add(pill);
+            presetPill = pill; presetSegments.Clear();
+            for (int k = 0; k < BuiltInPresets.Length; k++)
+            {
+                int kk = k;
+                grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+                var b = new Button { Content = BuiltInPresets[k].Name, MinHeight = Tokens.TargetMin, Padding = new Thickness(Tokens.S3, Tokens.S1, Tokens.S3, Tokens.S1), Background = Brushes.Transparent, BorderThickness = new Thickness(0), HorizontalAlignment = HorizontalAlignment.Stretch, ToolTip = BuiltInPresets[k].Note };
+                Grid.SetColumn(b, k);
+                AutomationProperties.SetName(b, BuiltInPresets[k].Name + " preset");
+                AutomationProperties.SetHelpText(b, BuiltInPresets[k].Note);
+                b.Click += (s, e) => ApplyBuiltIn(kk);
+                b.PreviewKeyDown += (s, e) =>
+                {
+                    int to = e.Key == Key.Right ? kk + 1 : e.Key == Key.Left ? kk - 1 : e.Key == Key.Home ? 0 : e.Key == Key.End ? presetSegments.Count - 1 : -2;
+                    if (to == -2) return;
+                    if (to >= 0 && to < presetSegments.Count) presetSegments[to].Focus();
+                    e.Handled = true;
+                };
+                grid.Children.Add(b); presetSegments.Add(b);
+            }
+            grid.SizeChanged += (s, e) => MovePill(false);
+            track.Child = grid; row.Children.Add(track);
+            return row;
+        }
+
+        // --render <png> --ui-probe <out.json> (tests only, on a --config copy): drives the editor headless and writes what each
+        // edit did: number box steps (keys, Shift, wheel, buttons), typing and clamps, cell errors and Save, chart drag snap
+        // and the chart dots, the built-in presets, Revert, the live marker; then saves one edit to the --config file
+        // the config the RazerFanCurve task runs with sits next to fan-curve.ps1 (the task's folder); a scratch copy does not,
+        // even when it is found next to a scratch build (Program.IsLiveConfig walks up from the exe, so it cannot tell them
+        // apart). The live config with any exe location is refused; an unreadable path is refused too
+        static bool TaskFolderConfig(string cfg)
+        {
+            try { return File.Exists(Path.Combine(Path.GetDirectoryName(Path.GetFullPath(cfg)), "fan-curve.ps1")); }
+            catch { return true; }
+        }
+
+        public static int UiProbe(string cfg, string outPath)
+        {
+            // it saves an edit at the end: never to the config the RazerFanCurve task runs with (Cli also needs --config)
+            if (TaskFolderConfig(cfg)) { Console.Error.WriteLine("--ui-probe refuses the live fan-curve.json: pass --config <a scratch copy>"); return 2; }
+            var o = new Dictionary<string, object>();
+            try
+            {
+                if (Application.Current == null) new Application { ShutdownMode = ShutdownMode.OnExplicitShutdown };
+                var w = new MainWindow(cfg, true, false);
+                var root = w.Content as FrameworkElement;
+                void Lay() { if (root != null) { root.Measure(new Size(640, 6000)); root.Arrange(new Rect(0, 0, 640, Math.Max(root.DesiredSize.Height, 100))); root.UpdateLayout(); } w.Validate(); }
+                void Reload() { w.LoadConfig(); Lay(); }
+                Lay();
+                var c = ConfigStore.CurveOf(w.Current()); int n = c.Count;
+                var cf = ConfigStore.CurveFields(n, ConfigStore.HwMinRpm, ConfigStore.HwMaxRpm);
+                NumberBox Box(int i, int k) => w.sliders[cf[2 * i + k].Path] as NumberBox;
+                List<List<double>> Dots() => w.chart.Children.OfType<System.Windows.Shapes.Ellipse>()
+                    .Select(e => new List<double> { Canvas.GetLeft(e) + e.Width / 2, Canvas.GetTop(e) + e.Height / 2 })
+                    .Where(p => !double.IsNaN(p[0]) && !double.IsNaN(p[1])).ToList();
+                object Seq(NumberBox b)
+                {
+                    var s = new List<double> { b.Value };
+                    b.OnKey(Key.Up, false); s.Add(b.Value); b.OnKey(Key.Up, true); s.Add(b.Value);
+                    b.OnKey(Key.Down, false); s.Add(b.Value); b.OnKey(Key.Down, true); s.Add(b.Value);
+                    b.Wheel(120, false); s.Add(b.Value); b.Wheel(-120, true); s.Add(b.Value);
+                    b.Click(1); s.Add(b.Value); b.Click(-1); s.Add(b.Value);
+                    return new { step = b.Field.Step, min = b.Minimum, max = b.Maximum, seq = s };
+                }
+                o["points"] = n;
+                o["temp"] = Seq(Box(1, 0)); Reload();
+                o["rpm"] = Seq(Box(1, 1)); Reload();
+                if (w.sliders.TryGetValue("$.hysteresisC", out var hs) && hs is NumberBox hb) { o["setting"] = Seq(hb); Reload(); }
+                var tt = Box(1, 0);
+                var typed = new List<object>();
+                foreach (var s in new[] { "1000", "-50", "abc", "63.4", "64 °C" }) { double before = tt.Value; tt.Type(s); typed.Add(new { text = s, before, after = tt.Value, shown = tt.Text }); }
+                tt.Type("1000"); tt.OnKey(Key.Up, true);
+                o["typed"] = new { step = tt.Field.Step, min = tt.Minimum, max = tt.Maximum, rows = typed, atMaxUp = tt.Value };
+                Reload();
+                o["clean"] = new { errors = w.sliders.Values.OfType<NumberBox>().Select(b => b.Error).Where(x => x.Length > 0).ToList(), save = w.saveBtn.IsEnabled };
+                // typed text: thousands and decimal commas read, "1e4" / "4.5k" not a number (red, text kept, Save off)
+                o["parse"] = new[] { "3,000", "3 000", "3000 rpm", "63,5", "75 °C", "1e4", "4.5k", "3,00", "abc", "" }
+                    .Select(t => new { text = t, value = NumberBox.ParseNumber(t, t.Contains("rpm") || t.Contains("000") ? "rpm" : "°C") }).ToList();
+                // one decimal digit only after a decimal comma, in a temp box and an rpm box alike (NumberText)
+                o["parseDecimal"] = new[] { ("63,55", "°C"), ("3,00", "rpm"), ("63,5", "°C") }
+                    .Select(p => new { text = p.Item1, unit = p.Item2, value = NumberBox.ParseNumber(p.Item1, p.Item2) }).ToList();
+                {
+                    var ib = Box(0, 1); double before = ib.Value;
+                    ib.Type("4.5k");
+                    o["typedInvalid"] = new { text = ib.Text, error = ib.Error, value = ib.Value, before, cells = w.MarkCells(), save = w.saveBtn.IsEnabled };
+                    ib.Type("3,000");
+                    o["typedThousands"] = new { text = ib.Text, error = ib.Error, value = ib.Value };
+                    Reload();
+                }
+                o["groups"] = w.settingsPanel.Children.OfType<TextBlock>().Where(t => t.FontWeight == FontWeights.SemiBold).Select(t => t.Text).ToList();
+                Box(n - 1, 0).OnKey(Key.Down, false);
+                o["validEdit"] = new { save = w.saveBtn.IsEnabled, cells = w.MarkCells() };
+                Reload();
+                Box(1, 0).Value = Box(0, 0).Value;
+                o["badTemp"] = new { error = Box(1, 0).Error, other = Box(0, 0).Error, save = w.saveBtn.IsEnabled, errors = w.errorCount };
+                Reload();
+                if (w.sliders.TryGetValue("$.maxRpm", out var mx)) mx.Value = Box(0, 1).Value;
+                o["badRpm"] = new { error = Box(n - 1, 1).Error, value = Box(n - 1, 1).Value, max = w.SliderOr("$.maxRpm", 0), save = w.saveBtn.IsEnabled };
+                Reload();
+                // the other two rpm branches of the cell check: a row under min fan (min fan raised above point 1) and a
+                // row lower than the row before it (point 1 raised above point 2); each must mark its cell and disable Save
+                if (w.sliders.TryGetValue("$.minRpm", out var mn)) mn.Value = Box(0, 1).Value + cf[1].Step;
+                o["lowRpm"] = new { error = Box(0, 1).Error, value = Box(0, 1).Value, min = w.SliderOr("$.minRpm", 0), save = w.saveBtn.IsEnabled };
+                Reload();
+                Box(0, 1).Value = Box(1, 1).Value + cf[1].Step;
+                o["dropRpm"] = new { error = Box(1, 1).Error, value = Box(1, 1).Value, prev = Box(0, 1).Value, other = Box(0, 1).Error, save = w.saveBtn.IsEnabled };
+                Reload();
+                var map = w.chartMap;
+                o["mapping"] = map == null ? null : new[] { new[] { 10.0, 10.0 }, new[] { 100.3, 50.7 }, new[] { 250.0, 120.0 }, new[] { 9999.0, -50.0 } }
+                    .Select(p => new { x = p[0], y = p[1], v = ChartToCurve(p[0], p[1], map, cf[0].Step, cf[1].Step) }).ToList();
+                if (map != null)
+                {
+                    var target = new[] { c[1][0] + 0.6, c[1][1] + 70 };
+                    var px = CurveToChart(target[0], target[1], map);
+                    w.DragPointTo(1, px[0], px[1]);
+                    o["drag"] = new { map, target, tStep = cf[2].Step, rStep = cf[3].Step, temp = Box(1, 0).Value, rpm = Box(1, 1).Value, dots = Dots() };
+                    Reload();
+                    Box(2, 1).OnKey(Key.Up, false);
+                    o["sync"] = new { map = w.chartMap, temp = Box(2, 0).Value, rpm = Box(2, 1).Value, dots = Dots() };
+                    Reload();
+                }
+                var pres = new List<object>();
+                for (int k = 0; k < BuiltInPresets.Length; k++)
+                {
+                    w.ApplyBuiltIn(k); var cur = w.Current();
+                    pres.Add(new { name = BuiltInPresets[k].Name, curve = ConfigStore.CurveOf(cur), errors = ConfigStore.Validate(cur), cells = w.MarkCells(),
+                        min = w.SliderOr("$.minRpm", ConfigStore.HwMinRpm), max = w.SliderOr("$.maxRpm", ConfigStore.HwMaxRpm), save = w.saveBtn.IsEnabled });
+                    Reload();
+                }
+                o["presets"] = pres;
+                var c0 = ConfigStore.CurveOf(w.Current());
+                w.ApplyBuiltIn(2); Box(0, 0).OnKey(Key.Up, false);
+                if (w.sliders.TryGetValue("$.hysteresisC", out var h2)) h2.Value = h2.Maximum;
+                int changedBefore = w.Changed().Count;
+                w.revertBtn.RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Primitives.ButtonBase.ClickEvent));
+                Lay();
+                o["revert"] = new { changedBefore, changedAfter = w.Changed().Count, same = ConfigStore.SameCurve(c0, ConfigStore.CurveOf(w.Current())), save = w.saveBtn.IsEnabled };
+                // the preset selection follows the curve: Revert and a manual edit both clear it
+                {
+                    Reload();
+                    Func<object> presetState = () => new { selected = w.presetSelected,
+                        bold = w.presetSegments.Count(s => s.FontWeight == FontWeights.SemiBold),
+                        status = w.presetSegments.Count(s => AutomationProperties.GetItemStatus(s) == "selected"),
+                        pill = w.presetPill?.Opacity ?? 0 };
+                    w.ApplyBuiltIn(0); Lay();
+                    var applied = presetState();
+                    w.revertBtn.RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Primitives.ButtonBase.ClickEvent)); Lay();
+                    var afterRevert = presetState();
+                    w.ApplyBuiltIn(1); Lay();
+                    Box(0, 1).OnKey(Key.Up, false); Lay();
+                    var afterEdit = presetState();
+                    Reload();
+                    o["presetSelection"] = new { applied, afterRevert, afterEdit };
+                }
+                // a reactive box with typed text that is not a number keeps Save off, also after another edit
+                if (w.reNum.ContainsKey("boostRpm"))
+                {
+                    Reload();
+                    var rb2 = w.reNum["boostRpm"]; double rb0 = rb2.Value;
+                    rb2.Type("4.5k");
+                    var okey = new[] { "$.hysteresisC", "$.intervalSec", "$.avgSamples" }.FirstOrDefault(k => w.sliders.ContainsKey(k));
+                    double? oto = null;
+                    if (okey != null) { var os = w.sliders[okey]; os.Value = os.Value + 1 <= os.Maximum ? os.Value + 1 : os.Value - 1; oto = os.Value; }
+                    Lay();
+                    o["reactiveTypedInvalid"] = new { key = "boostRpm", text = rb2.Text, error = rb2.Error, value = rb2.Value, before = rb0, other = okey, otherTo = oto, cells = w.MarkCells(), save = w.saveBtn.IsEnabled };
+                    rb2.Type(ConfigStore.FormatNumber(rb0));
+                    Reload();
+                }
+                // target mode with a target key the file lacks: a box at the script default, and the window's Save inserts it
+                if (TargetModeOn(cfg))
+                {
+                    Reload();
+                    var tkeys = ConfigStore.Settings.Where(x => GroupOf(x.Path) == TargetGroup).Select(x => x.Path).ToList();
+                    var fileKeys = ConfigStore.Load(cfg).Keys.ToList();
+                    var absentBefore = tkeys.Where(k => !fileKeys.Contains(k)).ToList();
+                    var boxesBefore = tkeys.Where(k => w.sliders.ContainsKey(k)).ToList();
+                    object ins = null;
+                    var absent = absentBefore.FirstOrDefault(k => w.sliders.ContainsKey(k));
+                    if (absent != null)
+                    {
+                        var tbx = w.sliders[absent]; double st = (tbx as NumberBox)?.Field.Step ?? 1;
+                        double to = tbx.Value + st <= tbx.Maximum ? tbx.Value + st : tbx.Value - st;
+                        tbx.Value = to; Lay();
+                        var sr = ConfigStore.Save(cfg, w.Changed());
+                        ins = new { key = absent, to, status = sr.Status, errors = sr.Errors, changed = sr.Changed,
+                            after = ConfigStore.Load(cfg).TryGetValue(absent, out var av) ? av : (double?)null };
+                        Reload();
+                    }
+                    o["target"] = new { absentBefore, boxes = boxesBefore, insert = ins };
+                }
+                // the tokens follow the window/app theme or Windows, never the window's own TextFillColorPrimaryBrush
+                // (ApplyThemeTokens overrides it): dark, then light, then dark again must each apply
+                try
+                {
+#pragma warning disable WPF0001
+                    var tmWas = w.ThemeMode;
+                    w.ThemeMode = ThemeMode.Dark; w.ApplyBands(); bool? td1 = w.tokensDark;
+                    w.ThemeMode = ThemeMode.Light; w.ApplyBands(); bool? td2 = w.tokensDark;
+                    var fgLight = (w.Resources["TextFillColorPrimaryBrush"] as System.Windows.Media.SolidColorBrush)?.Color.ToString();
+                    w.ThemeMode = ThemeMode.Dark; w.ApplyBands(); bool? td3 = w.tokensDark;
+                    w.ThemeMode = tmWas; w.tokensDark = null; w.ApplyBands();
+#pragma warning restore WPF0001
+                    o["themeSwitch"] = new { dark = td1, light = td2, darkAgain = td3, primaryLight = fgLight };
+                }
+                catch (Exception tex) { o["themeSwitch"] = new { error = tex.Message }; }
+                w.liveFixed = true; w.liveTemp = 70; w.liveRpm = 3500; Lay();
+                o["live"] = new { map = w.chartMap, temp = 70, rpm = 3500, dots = Dots() };
+                w.liveFixed = false; w.liveTemp = null; w.liveRpm = null; Reload();
+                var sb = w.sliders.TryGetValue("$.hysteresisC", out var hs3) ? hs3 as NumberBox : null;
+                // every number box tooltip (settings, curve and reactive), each reactive number's control, hint and group header,
+                // and a reactive box's Shift step (restored after)
+                o["tooltips"] = w.sliders.Where(kv => kv.Value is NumberBox).Select(kv => new KeyValuePair<string, NumberBox>(kv.Key, (NumberBox)kv.Value))
+                    .Concat(w.reNum.Select(kv => new KeyValuePair<string, NumberBox>("$." + kv.Key, kv.Value)))
+                    .GroupBy(kv => kv.Key).ToDictionary(g => g.Key, g => g.First().Value.Tip);
+                string GroupAbove(DependencyObject e)
+                {
+                    DependencyObject d = e, p;
+                    while ((p = LogicalTreeHelper.GetParent(d)) != null && p != w.settingsPanel) d = p;
+                    if (p == null) return null;
+                    string g = null;
+                    foreach (UIElement c in w.settingsPanel.Children) { if (c is TextBlock t && SettingGroups.Contains(t.Text)) g = t.Text; if (c == d) return g; }
+                    return null;
+                }
+                o["reactive"] = w.reNum.Select(kv => new { key = kv.Key, type = kv.Value.GetType().Name, group = GroupAbove(kv.Value), hint = kv.Value.Hint,
+                    step = kv.Value.Field.Step, min = kv.Value.Minimum, max = kv.Value.Maximum }).ToList();
+                if (w.reNum.TryGetValue("boostRpm", out var rbox))
+                {
+                    double b0 = rbox.Value; rbox.OnKey(Key.Up, false); double b1 = rbox.Value; rbox.OnKey(Key.Up, true); double b2 = rbox.Value;
+                    o["reactiveStep"] = new { key = "boostRpm", step = rbox.Field.Step, before = b0, up = b1, shiftUp = b2 };
+                    w.LoadReactiveUi();
+                }
+                var fromV = sb?.Value ?? 0;
+                sb?.OnKey(Key.Up, false);
+                var edit = w.Changed();
+                var res = ConfigStore.Save(cfg, edit);
+                o["save"] = new { changed = edit.Count, from = fromV, to = sb?.Value ?? 0, result = res?.ToString() };
+            }
+            catch (Exception ex) { o["error"] = ex.ToString(); }
+            File.WriteAllText(outPath, System.Text.Json.JsonSerializer.Serialize(o, new System.Text.Json.JsonSerializerOptions { WriteIndented = true }));
+            return o.ContainsKey("error") ? 1 : 0;
+        }
 
         // the editor's values: settings from their sliders, the curve from the point rows (its point count may differ from the file)
         Dictionary<string, double> Current()
@@ -675,7 +1506,8 @@ namespace FanCurveApp
 
         ConfigEdit Changed()
         {
-            var e = new ConfigEdit();
+            // InsertMissing: a target box shown for a key the file lacks adds that key once its value leaves the default
+            var e = new ConfigEdit { InsertMissing = true };
             foreach (var kv in sliders)
                 if (!IsCurveKey(kv.Key) && Math.Abs(kv.Value.Value - loaded[kv.Key]) > 1e-9) e.Numbers[kv.Key] = kv.Value.Value;
             var cur = ConfigStore.CurveOf(Current());
@@ -685,8 +1517,6 @@ namespace FanCurveApp
             if (cpuSourceBox.IsEnabled && cpuSourceBox.SelectedItem is ComboBoxItem ci && ci.Tag is string src &&
                 loadedTexts.TryGetValue("$.cpuSource", out var was) && !string.Equals(src, was.Trim(), StringComparison.OrdinalIgnoreCase))
                 e.Strings["$.cpuSource"] = src;
-            if (hwinfoBox.IsEnabled && loadedTexts.TryGetValue("$.hwinfoEnabled", out var hw) && (hwinfoBox.IsChecked == true) != (hw == "true"))
-                e.Bools["$.hwinfoEnabled"] = hwinfoBox.IsChecked == true;
             return e;
         }
 
@@ -713,14 +1543,14 @@ namespace FanCurveApp
                 var cells = new List<UIElement[]>();
                 for (int c = 0; c < heads.Length; c++)
                 {
-                    var hd = new TextBlock { Text = heads[c], FontSize = 12, Margin = new Thickness(c == 0 ? 0 : 8, 0, 0, 4) };
+                    var hd = new TextBlock { Text = heads[c], FontSize = Tokens.TextDense, Margin = new Thickness(c == 0 ? 0 : Tokens.S2, 0, 0, Tokens.S1) };
                     hd.SetResourceReference(TextBlock.ForegroundProperty, "TextFillColorSecondaryBrush");
                     Grid.SetColumn(hd, c); table.Children.Add(hd); hds[c] = hd;
                 }
                 for (int i = 0; i < pts.Count; i++)
                 {
                     int idx = i;
-                    var hairline = new Border { BorderThickness = new Thickness(0, 1, 0, 0), IsHitTestVisible = false };
+                    var hairline = new Border { BorderThickness = new Thickness(0, Tokens.Hairline, 0, 0), IsHitTestVisible = false };
                     hairline.SetResourceReference(Border.BorderBrushProperty, "DividerStrokeColorDefaultBrush");
                     Grid.SetColumnSpan(hairline, 4); table.Children.Add(hairline);
                     var num = new TextBlock { Text = (i + 1).ToString(CultureInfo.InvariantCulture), FontWeight = FontWeights.SemiBold, VerticalAlignment = VerticalAlignment.Center };
@@ -730,10 +1560,12 @@ namespace FanCurveApp
                     table.Children.Add(temp); table.Children.Add(fan);
                     var rm = new Button
                     {
-                        Content = "", FontFamily = new FontFamily("Segoe Fluent Icons, Segoe MDL2 Assets"), FontSize = 12, Width = 32, Height = 32,
-                        Padding = new Thickness(0), Margin = new Thickness(8, 4, 0, 4), IsEnabled = pts.Count > 2, ToolTip = $"Remove point {i + 1}"
+                        Content = "", FontFamily = new FontFamily("Segoe Fluent Icons, Segoe MDL2 Assets"), FontSize = Tokens.TextDense, Width = Tokens.TargetMin, Height = Tokens.TargetMin,
+                        Padding = new Thickness(0), Margin = new Thickness(Tokens.S2, Tokens.S1, 0, Tokens.S1), IsEnabled = pts.Count > 2, ToolTip = $"Remove point {i + 1}"
                     };
                     AutomationProperties.SetName(rm, $"Remove point {i + 1}");
+                    // its size and glyph size come from the tokens (target.min, text.dense)
+                    rm.Width = rm.Height = Tokens.TargetMin; rm.FontSize = Tokens.TextDense;
                     rm.Click += (s, e) => RemovePoint(idx);
                     Grid.SetColumn(rm, 3); table.Children.Add(rm);
                     cells.Add(new UIElement[] { hairline, num, temp, fan, rm });
@@ -810,21 +1642,22 @@ namespace FanCurveApp
             var sel = cpuSourceBox.Items.Cast<ComboBoxItem>().FirstOrDefault(x => (string)x.Tag == src);
             if (sel == null && hasSrc)
             {
-                sel = new ComboBoxItem { Content = src == "hwinfo" ? "Skip ThrottleStop: HWiNFO (when on), then LibreHardwareMonitor" : "Other: " + src, Tag = src };
+                // an older source an existing config names stays as it is (byte for byte) until LibreHardwareMonitor is picked
+                sel = new ComboBoxItem { Content = "Older CPU temp source from fan-curve.json (kept)", Tag = src };
                 cpuSourceBox.Items.Add(sel);
             }
             cpuSourceBox.SelectedItem = sel;
             cpuSourceBox.IsEnabled = hasSrc;
-            bool hasHw = loadedTexts.TryGetValue("$.hwinfoEnabled", out var hw);
-            hwinfoBox.IsChecked = hw == "true";
-            hwinfoBox.IsEnabled = hasHw;
+            // a config on LibreHardwareMonitor (the default) shows no source control: there is nothing to choose
+            var legacy = hasSrc && src.Length > 0 && src != "lhm" ? Visibility.Visible : Visibility.Collapsed;
+            if (srcBlockRef != null) { srcBlockRef.Visibility = legacy; srcNoteRef.Visibility = legacy; }
         }
 
         // ---- reactive + location (Settings) ----
         UIElement BuildReactiveUi()
         {
             // compact: one row per reactive switch (the switch, then its numbers), then two location rows (the page stays < 2400 px at 640)
-            var box = new StackPanel { Margin = new Thickness(0, 8, 0, 0) };
+            var box = new StackPanel { Margin = new Thickness(0, Tokens.S2, 0, 0) };
             RoutedEventHandler changed = (s, e) => { if (!building) { RefreshLocationText(); Validate(); } };
             foreach (var sw in ReactiveStore.Switches)
             {
@@ -835,24 +1668,32 @@ namespace FanCurveApp
                 reSwitch[sw.Key] = cb; row.Children.Add(cb);
                 foreach (var f in ReactiveStore.Fields.Where(x => x.Switch == sw.Key))
                 {
-                    string tip = $"{f.Tip} {ReactiveStore.F(f.Min)} to {ReactiveStore.F(f.Max)} {f.Unit}.";
-                    var tb = new TextBox { Width = 52, ToolTip = tip, VerticalContentAlignment = VerticalAlignment.Center };
+                    // a number box like the settings above (steppers, Shift by 5 steps, the range hint under it); min, max and
+                    // step come from this ReactiveStore field, the table the script's clamps match, never a second copy
+                    var nf = new Field("$." + f.Key, f.Label, f.Min, f.Max, f.Step, f.Unit);
+                    var tb = new NumberBox(nf, false)
+                    {
+                        Minimum = f.Min, Maximum = f.Max, TickFrequency = f.Step, IsSnapToTickEnabled = true,
+                        SmallChange = f.Step, LargeChange = f.Step * 5, VerticalAlignment = VerticalAlignment.Top, Margin = new Thickness(Tokens.S2, 0, 0, 0),
+                    };
+                    tb.Value = f.Default;
                     AutomationProperties.SetName(tb, f.Label);
-                    tb.TextChanged += (s, e) => { if (!building) Validate(); };
+                    tb.ValueChanged += (s, e) => { if (!building) Validate(); };
                     reNum[f.Key] = tb;
-                    var cell = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 1, 10, 1), ToolTip = tip };
-                    cell.Children.Add(new TextBlock { Text = f.Label, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 4, 0) });
+                    var cell = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, Tokens.S1, Tokens.S4, Tokens.S1), ToolTip = f.Tip };
+                    cell.Children.Add(new TextBlock { Text = f.Label, VerticalAlignment = VerticalAlignment.Top, Margin = new Thickness(0, Tokens.S1 + Tokens.S0, 0, 0) });
                     cell.Children.Add(tb);
-                    cell.Children.Add(new TextBlock { Text = f.Unit, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(4, 0, 0, 0) });
                     row.Children.Add(cell);
                 }
-                box.Children.Add(row);
+                var grp = GroupOf(sw.Key);
+                if (!reGroupRows.TryGetValue(grp, out var gl)) reGroupRows[grp] = gl = new List<UIElement>();
+                gl.Add(row);
             }
 
-            const string privacyTip = "Room temp + humidity are fetched for this place (Open-Meteo, outdoor). No IP lookup; only the place rounded to 2 decimals (about 1 km) leaves the PC. Room-temp floor off = nothing is fetched.";
+            const string privacyTip = "The outdoor temp is fetched for this place (Open-Meteo); it nudges the Room (est.) value. No IP lookup; only the place rounded to 2 decimals (about 1 km) leaves the PC. Room-temp floor off = nothing is fetched.";
             locModeBox.Items.Add(new ComboBoxItem { Content = "Auto (this PC)", Tag = ReactiveStore.ModeAuto });
             locModeBox.Items.Add(new ComboBoxItem { Content = "Manual", Tag = ReactiveStore.ModeManual });
-            locModeBox.MinWidth = 130; locModeBox.Margin = new Thickness(0, 0, 8, 0); AutomationProperties.SetName(locModeBox, "Location mode");
+            locModeBox.MinWidth = 130; locModeBox.Margin = new Thickness(0, 0, Tokens.S2, 0); AutomationProperties.SetName(locModeBox, "Location mode");
             locModeBox.ToolTip = "Auto: Windows location of this PC, only when Windows already allows it (never a prompt); else the manual city. Manual: the city searched below. " + privacyTip;
             locModeBox.SelectionChanged += (s, e) =>
             {
@@ -860,21 +1701,21 @@ namespace FanCurveApp
                 if (((locModeBox.SelectedItem as ComboBoxItem)?.Tag as string) == ReactiveStore.ModeAuto && uiAuto == null && !headless) _ = DetectLocation(false);
                 RefreshLocationText(); Validate();
             };
-            detectBtn.Content = "Detect now"; detectBtn.Padding = new Thickness(12, 6, 12, 6);
+            detectBtn.Content = "Detect now"; detectBtn.Padding = Tokens.PadButton;
             detectBtn.ToolTip = "Reads the Windows location now (only if already allowed; no prompt). Rounded to 2 decimals, about 1 km.";
             detectBtn.Click += async (s, e) => await DetectLocation(false);
-            detectBtn.Margin = new Thickness(0, 0, 12, 0);
-            var row1 = new WrapPanel { Margin = new Thickness(0, 6, 0, 0) };
-            row1.Children.Add(new TextBlock { Text = "Location", FontSize = 14, FontWeight = FontWeights.SemiBold, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 10, 0), ToolTip = privacyTip });
+            detectBtn.Margin = new Thickness(0, 0, Tokens.S3, 0);
+            var row1 = new WrapPanel { Margin = new Thickness(0, Tokens.S2, 0, 0) };
+            row1.Children.Add(new TextBlock { Text = "Location", FontSize = Tokens.TextBody, FontWeight = FontWeights.SemiBold, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, Tokens.S2 + Tokens.S0, 0), ToolTip = privacyTip });
             row1.Children.Add(locModeBox); row1.Children.Add(detectBtn);
 
-            citySearch.Width = 130; citySearch.Margin = new Thickness(0, 0, 8, 0); citySearch.VerticalContentAlignment = VerticalAlignment.Center;
+            citySearch.Width = 130; citySearch.Margin = new Thickness(0, 0, Tokens.S2, 0); citySearch.VerticalContentAlignment = VerticalAlignment.Center;
             citySearch.ToolTip = "Manual city (also the fallback when auto cannot locate): a name searched with the Open-Meteo geocoding API, then pick and Use"; AutomationProperties.SetName(citySearch, "City search");
             citySearch.KeyDown += async (s, e) => { if (e.Key == System.Windows.Input.Key.Enter) await SearchCity(); };
-            citySearchBtn.Content = "Search"; citySearchBtn.Padding = new Thickness(12, 6, 12, 6); citySearchBtn.Margin = new Thickness(0, 0, 8, 0);
+            citySearchBtn.Content = "Search"; citySearchBtn.Padding = new Thickness(Tokens.S3, Tokens.S1, Tokens.S3, Tokens.S1); citySearchBtn.Margin = new Thickness(0, 0, Tokens.S2, 0);
             citySearchBtn.Click += async (s, e) => await SearchCity();
-            cityResults.MinWidth = 170; cityResults.Margin = new Thickness(0, 0, 8, 0); AutomationProperties.SetName(cityResults, "City results");
-            cityUseBtn.Content = "Use"; cityUseBtn.Padding = new Thickness(12, 6, 12, 6); cityUseBtn.IsEnabled = false;
+            cityResults.MinWidth = 170; cityResults.Margin = new Thickness(0, 0, Tokens.S2, 0); AutomationProperties.SetName(cityResults, "City results");
+            cityUseBtn.Content = "Use"; cityUseBtn.Padding = new Thickness(Tokens.S3, Tokens.S1, Tokens.S3, Tokens.S1); cityUseBtn.IsEnabled = false;
             cityUseBtn.Click += (s, e) => UseCity();
             foreach (var (lbl, tb) in new[] { ("Lat", latBox), ("Lon", lonBox) })
             {
@@ -882,8 +1723,8 @@ namespace FanCurveApp
                 tb.Width = 76; tb.VerticalContentAlignment = VerticalAlignment.Center; AutomationProperties.SetName(tb, full);
                 tb.ToolTip = full + " of the manual city, editable";
                 tb.TextChanged += (s, e) => { if (!building) { RefreshLocationText(); Validate(); } };
-                var cell = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 2, 10, 2), ToolTip = tb.ToolTip };
-                cell.Children.Add(new TextBlock { Text = lbl, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 4, 0) });
+                var cell = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, Tokens.S0, Tokens.S3, Tokens.S0), ToolTip = tb.ToolTip };
+                cell.Children.Add(new TextBlock { Text = lbl, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, Tokens.S1, 0) });
                 cell.Children.Add(tb);
                 row1.Children.Add(cell);
             }
@@ -905,7 +1746,7 @@ namespace FanCurveApp
             try
             {
                 foreach (var kv in reSwitch) kv.Value.IsChecked = loadedReactive.On[kv.Key];
-                foreach (var kv in reNum) kv.Value.Text = ReactiveStore.F(loadedReactive.Num[kv.Key]);
+                foreach (var kv in reNum) kv.Value.Value = loadedReactive.Num[kv.Key];
                 locModeBox.SelectedIndex = loadedReactive.LocationMode == ReactiveStore.ModeManual ? 1 : 0;
                 uiManual = loadedReactive.Manual.Copy();
                 uiAuto = ReactiveStore.SourceOf(loadedReactive) == "auto" ? loadedReactive.Location.Copy() : null;
@@ -925,8 +1766,8 @@ namespace FanCurveApp
             foreach (var f in ReactiveStore.Fields)
             {
                 if (!reNum.TryGetValue(f.Key, out var tb)) continue;
-                if (double.TryParse(tb.Text.Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out var v)) s.Num[f.Key] = ReactiveStore.Clamp(f, v);
-                else errs?.Add($"{f.Label} ({f.Key}): a number from {ReactiveStore.F(f.Min)} to {ReactiveStore.F(f.Max)} {f.Unit}");
+                // the box holds a number already (typing is parsed, snapped and clamped by the box)
+                s.Num[f.Key] = ReactiveStore.Clamp(f, tb.Value);
             }
             s.LocationMode = (locModeBox.SelectedItem as ComboBoxItem)?.Tag as string ?? ReactiveStore.ModeAuto;
             var man = uiManual.Copy();
@@ -1001,18 +1842,56 @@ namespace FanCurveApp
         {
             var a = ReactiveStore.ReadAmbient(cfgPath, DateTimeOffset.Now);
             bool ok = a != null && !a.Stale;
-            SetStat(roomText, ok && a.TempC.HasValue ? a.TempC.Value.ToString("0.0", CultureInfo.InvariantCulture) : "-", "°C");
-            SetStat(humText, ok && a.Humidity.HasValue ? a.Humidity.Value.ToString("0", CultureInfo.InvariantCulture) : "-", "%");
-            // the indoor estimate as fan-curve.ps1 computes it: roomTempC + clamp((outdoor - roomTempC) * nudge, -max, +max)
+            // Room (est.): the indoor estimate as fan-curve.ps1 computes it (and logs it as ambient=indoor X C):
+            // roomTempC + clamp((outdoor - roomTempC) * nudge, -max, +max); the outdoor temp shows only in this detail caption
+            // Room-temp floor off: fan-curve.ps1 applies no room floor, so the card and its caption leave the header
+            // (they come back on the next refresh once the floor is switched on and saved)
+            if (!DriveParams(cfgPath).AmbientOn)
+            {
+                ambGroup.Visibility = Visibility.Collapsed;
+                SetStat(roomText, "-", ""); ambText.Text = "";
+                ApplyBands();
+                return;
+            }
+            ambGroup.Visibility = Visibility.Visible;
             var ip = IndoorParams(cfgPath);
             double? outC = ok && a.TempC.HasValue ? a.TempC : null;
             double nud = outC.HasValue ? Math.Max(-ip.NudgeMax, Math.Min(ip.NudgeMax, (outC.Value - ip.Room) * ip.Nudge)) : 0;
             var ic = CultureInfo.InvariantCulture;
-            string indoor = $"; indoor estimate {Math.Round(ip.Room + nud, 1).ToString("0.0", ic)} °C (your room temp {ip.Room.ToString("0.#", ic)} °C"
-                + (outC.HasValue ? $", outdoor nudge {nud.ToString("+0.0;-0.0;0.0", ic)} °C" : ", no outdoor nudge") + ") sets the fan floor";
-            ambText.Text = a == null ? "Outdoor temp: no reading yet (the script writes ambient.json next to the config)" + indoor
-                : a.Stale ? $"Outdoor temp: the last reading ({a.Name}, {a.At.ToLocalTime():HH:mm}) is over 2 h old" + indoor
-                : $"outdoor, {a.Name}, updated {a.At.ToLocalTime():HH:mm}{indoor}";
+            SetStat(roomText, Math.Round(ip.Room + nud, 1).ToString("0.0", ic), "°C");
+            string basis = $"Room (est.) sets the fan floor: your room temp {ip.Room.ToString("0.#", ic)} °C"
+                + (outC.HasValue ? $" with an outdoor nudge of {nud.ToString("+0.0;-0.0;0.0", ic)} °C" : ", no outdoor nudge");
+            ambText.Text = basis + (a == null ? " (no outdoor reading yet: the script writes ambient.json next to the config)"
+                : a.Stale ? $" (the last outdoor reading, {a.Name} {a.At.ToLocalTime():HH:mm}, is over 2 h old)"
+                : outC.HasValue ? $" (outdoor {outC.Value.ToString("0.0", ic)} °C, {a.Name}, updated {a.At.ToLocalTime():HH:mm})"
+                : $" (no outdoor temp in the last reading, {a.Name})");
+            ApplyBands();
+        }
+
+        // what drives the fan as fan-curve.ps1 reads it, read only: ambientEnabled (missing or null = on, else on only when
+        // true, as Get-CfgOn), mode "target" (trimmed, any case; else curve), cpuTargetC 75, gpuTargetC 70, targetMarginC 3 (at least 0)
+        public static (bool AmbientOn, bool Target, double CpuTarget, double GpuTarget, double Margin) DriveParams(string cfg)
+        {
+            bool amb = true, target = false; double cpu = 75, gpu = 70, margin = 3;
+            try
+            {
+                var b = File.ReadAllBytes(cfg);
+                int off = b.Length >= 3 && b[0] == 0xEF && b[1] == 0xBB && b[2] == 0xBF ? 3 : 0;
+                using (var d = System.Text.Json.JsonDocument.Parse(new ReadOnlyMemory<byte>(b, off, b.Length - off)))
+                {
+                    var r = d.RootElement;
+                    if (r.TryGetProperty("ambientEnabled", out var a) && a.ValueKind != System.Text.Json.JsonValueKind.Null)
+                        amb = a.ValueKind == System.Text.Json.JsonValueKind.True
+                            || (a.ValueKind == System.Text.Json.JsonValueKind.String && string.Equals(a.GetString().Trim(), "true", StringComparison.OrdinalIgnoreCase))
+                            || (a.ValueKind == System.Text.Json.JsonValueKind.Number && a.TryGetDouble(out var an) && an == 1);
+                    if (r.TryGetProperty("mode", out var m) && m.ValueKind == System.Text.Json.JsonValueKind.String)
+                        target = string.Equals(m.GetString().Trim(), "target", StringComparison.OrdinalIgnoreCase);
+                    double num(string k, double def) => r.TryGetProperty(k, out var v) && v.ValueKind == System.Text.Json.JsonValueKind.Number && v.TryGetDouble(out var x) ? x : def;
+                    cpu = num("cpuTargetC", 75); gpu = num("gpuTargetC", 70); margin = Math.Max(0, num("targetMarginC", 3));
+                }
+            }
+            catch { }
+            return (amb, target, cpu, gpu, margin);
         }
 
         // the indoor estimate inputs as fan-curve.ps1 reads them, read only: "roomTempC" (the older indoorSetpointC when it
@@ -1045,7 +1924,7 @@ namespace FanCurveApp
             {
                 foreach (var kv in ReactiveStore.WorkNumbers) if (sliders.TryGetValue(kv.Key, out var sl)) sl.Value = kv.Value;
                 foreach (var kv in reSwitch) kv.Value.IsChecked = true;
-                foreach (var f in ReactiveStore.Fields) if (reNum.TryGetValue(f.Key, out var tb)) tb.Text = ReactiveStore.F(f.Default);
+                foreach (var f in ReactiveStore.Fields) if (reNum.TryGetValue(f.Key, out var tb)) tb.Value = f.Default;
             }
             finally { building = was; }
             BuildCurveRows(ReactiveStore.WorkCurve.Select(p => new[] { p[0], p[1] }).ToList());
@@ -1098,6 +1977,7 @@ namespace FanCurveApp
         void Validate()
         {
             DrawChart();
+            SyncPresetSelection();
             if (loadError != null)
             {
                 errorText.Text = loadError; errorText.Visibility = Visibility.Visible; errorCount = 1;
@@ -1114,7 +1994,8 @@ namespace FanCurveApp
             int changed = Changed().Count;
             errorText.Text = string.Join("\n", errs);
             errorText.Visibility = errs.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
-            saveBtn.IsEnabled = errs.Count == 0 && changed > 0 && !actionBusy;
+            int cellErrors = MarkCells();
+            saveBtn.IsEnabled = errs.Count == 0 && cellErrors == 0 && changed > 0 && !actionBusy;
             revertBtn.IsEnabled = changed > 0 && !actionBusy;
             if (changed > 0) actionError = null;   // a new edit supersedes an old action error
             bool show = changed > 0 || errs.Count > 0 || actionError != null;
@@ -1144,12 +2025,12 @@ namespace FanCurveApp
             // fan-curve.ps1 reads the config once at start, so a running task is restarted to pick it up
             if (!task.Running) { saveText.Text = msg + " Fan control is off; the script reads the new values when turned on."; return; }
             saveText.Text = msg + " Restarting the task so the script reads them.";
-            await RunAction(() => TaskControl.Restart(), msg + " Task restarted, the script now uses them.");
+            await RunAction(() => TaskControl.Restart(), msg + " Task restarted, the script now uses them.", msg);
         }
 
         async Task SetTask(bool on) => await RunAction(on ? (Func<TaskState>)TaskControl.Start : TaskControl.Stop, null);
 
-        async Task RunAction(Func<TaskState> act, string doneMsg)
+        async Task RunAction(Func<TaskState> act, string doneMsg, string savedMsg = null)
         {
             if (actionBusy) return;
             actionBusy = true; stateSeq++;          // a state poll started before this action is now stale
@@ -1159,7 +2040,8 @@ namespace FanCurveApp
             catch (Exception ex) { st = new TaskState { State = "Error", Detail = ex.Message }; }
             actionBusy = false; stateSeq++;
             ApplyState(st);
-            if (doneMsg != null) saveText.Text = st.State == "Error" ? st.Detail : doneMsg;
+            // Save's message: the save itself stands, so keep it and add what the restart did when it did not come back
+            if (doneMsg != null) saveText.Text = st.State == "Error" || (!st.Running && st.Detail.Length > 0) ? (savedMsg != null ? savedMsg + " Restart: " : "") + st.Detail : doneMsg;
             else if (st.State == "Error") saveText.Text = st.Detail;
             actionError = st.State == "Error" ? st.Detail : null;
             Validate();
@@ -1222,6 +2104,7 @@ namespace FanCurveApp
             var r = v.Reading;
             SetStat(cpuText, r == null ? "" : r.Cpu, "°C");
             SetStat(gpuText, r == null ? "" : r.Gpu, "°C");
+            SetStat(avgText, r == null ? "" : r.Avg, "°C");
             SetStat(rpmText, r == null ? "" : r.Rpm, "rpm");
             UpdateAmbient();
             if (!liveFixed)
@@ -1242,18 +2125,22 @@ namespace FanCurveApp
             var cs = v.Source;
             // never a silent fall to GPU only: the source line says so, and a missing PawnIO driver shows its install step
             if (cs.Now == "gpu-only") sourceText.Text = "CPU temp not readable: the fan follows the GPU temp only. " + sourceText.Text;
+            // the driver note says GPU only only when the CPU temp would come from LibreHardwareMonitor: redraw it when that changes
+            if (driverState != null && !driverBusy && driverState.LhmCpu != LhmCpu()) ShowDriver();
             fanCtlText.Text = BackendLine(cs);
-            bool lhmCpu = cs.Now == "gpu-only" || (cs.Now.Length == 0 && cs.Pref != "throttlestop" && cs.Pref != "hwinfo");
-            driverText.Visibility = lhmCpu && !PawnIo.Installed() ? Visibility.Visible : Visibility.Collapsed;
+
             firstRunBox.Visibility = !loadedReactive.Location.IsSet && !loadedReactive.Manual.IsSet ? Visibility.Visible : Visibility.Collapsed;
-            lastText.Text = v.LastLine.Length == 0 ? "" : "Last log line: " + v.LastLine;
+            lastText.Text = v.LastLine.Length == 0 ? "" : "Last log line: " + NoHumidity(v.LastLine);
             watchBox.Text = v.Watch.Count == 0 ? "(no cpu watch entries)" : string.Join(Environment.NewLine, v.Watch);
         }
+
+        // the humidity strip and outdoor= relabel live in LogText (ConfigStore.cs), shared with the --tail CLI
+        internal static string NoHumidity(string line) => LogText.NoHumidity(line);
 
         // the curve as fan-curve.ps1 reads it: flat below the first point, straight lines between points, flat above the last
         void DrawChart()
         {
-            chart.Children.Clear();
+            chart.Children.Clear(); chartTexts.Clear(); chartMap = null;
             double w = chart.ActualWidth, h = chart.ActualHeight;
             if (w < 120 || h < 80) return;
             List<double[]> pts;
@@ -1268,6 +2155,7 @@ namespace FanCurveApp
             double pw = w - L - R, ph = h - T - B;
             Func<double, double> X = t => L + (t - t0) / (t1 - t0) * pw;
             Func<double, double> Y = r => T + (1 - (r - lo) / (hi - lo)) * ph;
+            chartMap = new double[] { L, T, pw, ph, t0, t1, lo, hi };
             double step = hi - lo > 3000 ? 1000 : 500;
             AddLabel("rpm", 0, 0, L - 8, TextAlignment.Right);
             for (double r = lo; r <= hi + 0.5; r += step)
@@ -1285,8 +2173,10 @@ namespace FanCurveApp
             if (liveTemp is double now && now >= t0 && now <= t1)
             {
                 AddLine(X(now), T, X(now), T + ph, "TextFillColorSecondaryBrush", true);
-                bool right = X(now) + 96 < L + pw;
-                AddLabel("now " + now.ToString("0", ci) + " °C", right ? X(now) + 4 : X(now) - 100, 0, 96, right ? TextAlignment.Left : TextAlignment.Right);
+                // "now N °C" in the top margin beside its line, never on a point number (a dot near the top has its number at y 0)
+                string nowText = "now " + now.ToString("0", ci) + " °C";
+                var nowBox = NowLabelBox(X(now), LabelWidth(nowText) + 2, L, pw, pts.Select(p => new Rect(X(p[0]) - 12, Math.Max(0, Y(p[1]) - 26), 24, LabelH)).ToList());
+                AddLabel(nowText, nowBox.Left, 0, nowBox.Width, TextAlignment.Left);
                 if (liveRpm is int fr && pts.Count > 0)
                 {
                     // the curve value at the live temp (as the script reads the curve) and the actual fan rpm, side by side
@@ -1300,41 +2190,25 @@ namespace FanCurveApp
                     var act = new SH.Ellipse { Width = 16, Height = 16, StrokeThickness = 3, Fill = System.Windows.Media.Brushes.Transparent };
                     act.SetResourceReference(SH.Shape.StrokeProperty, "SystemFillColorCautionBrush");
                     Canvas.SetLeft(act, X(now) - 8); Canvas.SetTop(act, ya - 8); chart.Children.Add(act);
-                    bool rt = X(now) + 132 < L + pw;
-                    double lx = rt ? X(now) + 12 : X(now) - 136;
-                    var ta = rt ? TextAlignment.Left : TextAlignment.Right;
                     bool same = Math.Abs(fr - cv) < 50;
-                    // label rows next to their markers, pushed apart (18 px a row) so none overlaps another, kept under the
-                    // "now" label when both sit on the same side, and kept inside the plot
-                    var rows = new List<(string Text, double Y)> { ("fan " + fr.ToString("0", ci) + " rpm (actual)", ya - 8) };
-                    if (!same) rows.Add(("curve " + cv.ToString("0", ci) + " rpm", yc - 8));
-                    rows.Sort((p, q) => p.Y.CompareTo(q.Y));
-                    double top = rt == right ? 20 : 0, bottom = Math.Max(top, T + ph - 16);
-                    for (int i = 0; i < rows.Count; i++) rows[i] = (rows[i].Text, Math.Max(i == 0 ? top : rows[i - 1].Y + 18, rows[i].Y));
-                    for (int i = rows.Count - 1; i >= 0; i--) rows[i] = (rows[i].Text, Math.Min(i == rows.Count - 1 ? bottom : rows[i + 1].Y - 18, rows[i].Y));
-                    for (int i = 0; i < rows.Count; i++) rows[i] = (rows[i].Text, Math.Max(i == 0 ? top : rows[i - 1].Y + 18, rows[i].Y));
-                    // keep each label clear of the curve dots and their number labels (box x-12..x+12, y-26..y+8):
-                    // a label that hits one moves just below it; one pushed past the plot bottom moves just above it
-                    for (int i = 0; i < rows.Count; i++)
-                    {
-                        for (int pass = 0; pass < pts.Count + 1; pass++)
-                        {
-                            bool moved = false;
-                            foreach (var p in pts)
-                            {
-                                double px = X(p[0]), py = Y(p[1]);
-                                bool hitX = lx < px + 14 && lx + 124 > px - 14, hitY = rows[i].Y < py + 8 && rows[i].Y + 18 > py - 26;
-                                if (!hitX || !hitY) continue;
-                                double down = py + 10, up = py - 46;
-                                rows[i] = (rows[i].Text, down + 18 <= T + ph ? down : Math.Max(0, up));
-                                moved = true; break;
-                            }
-                            if (!moved) break;
-                        }
-                        if (i > 0 && rows[i].Y < rows[i - 1].Y + 18 && rows[i].Y > rows[i - 1].Y - 18) rows[i] = (rows[i].Text, rows[i - 1].Y + 18);
-                    }
-                    foreach (var rw in rows) AddLabel(rw.Text, lx, rw.Y, 124, ta);
+                    string fanText = "fan " + fr.ToString("0", ci) + " rpm (actual)";
+                    // the fan line (current fan rpm) runs through the fan ring; its label is the fan marker's label, and the
+                    // line breaks around every label and point number it would cross
+                    var fanBoxes = PlaceMarkerLabels(X(now), nowBox, L, T, pw, ph, pts.Select(p => new Point(X(p[0]), Y(p[1]))).ToList(), same
+                        ? new List<(string, double, double)> { (fanText, ya, 8) }
+                        : new List<(string, double, double)> { (fanText, ya, 8), ("curve " + cv.ToString("0", ci) + " rpm", yc, 5) },
+                        "curve " + cv.ToString("0", ci) + " / fan " + fr.ToString("0", ci) + " rpm");
+                    DrawFanLine(ya, L, pw, fanBoxes.Concat(pts.Select(p => new Rect(X(p[0]) - 12, Math.Max(0, Y(p[1]) - 26), 24, LabelH))), fanBoxes.Count > 0 ? fanBoxes[0] : (Rect?)null);
                 }
+            }
+            // the current fan rpm (the final value of the last log line) as a dashed line across the whole plot, drawn
+            // whenever it is known; with no live temp on the chart it is labelled "fan N rpm" at a free end of the line
+            if (liveRpm is int fl && !(liveTemp is double ntx && ntx >= t0 && ntx <= t1 && pts.Count > 0))
+            {
+                double yl = Y(Math.Max(lo, Math.Min(hi, fl)));
+                var dl = pts.Select(p => new Point(X(p[0]), Y(p[1]))).ToList();
+                var lb = PlaceFanLineLabel("fan " + fl.ToString("0", ci) + " rpm", yl, L, T, pw, ph, dl);
+                DrawFanLine(yl, L, pw, dl.Select(d => new Rect(d.X - 12, Math.Max(0, d.Y - 26), 24, LabelH)).Concat(lb.IsEmpty ? new Rect[0] : new[] { lb }), lb.IsEmpty ? (Rect?)null : lb);
             }
             var line = new SH.Polyline { StrokeThickness = 2.5, StrokeLineJoin = PenLineJoin.Round };
             line.SetResourceReference(SH.Shape.StrokeProperty, "AccentFillColorDefaultBrush");
@@ -1352,6 +2226,19 @@ namespace FanCurveApp
                 chart.Children.Add(dot);
                 AddLabel((i + 1).ToString(ci), x - 12, Math.Max(0, y - 26), 24, TextAlignment.Center);
             }
+            // tests: every drawn text (axis labels, point numbers, "now", marker and fan-line labels) with its box, the
+            // plot and the curve dots, for the headless overlap probe
+            if (string.IsNullOrEmpty(LayoutDumpPath)) return;
+            try
+            {
+                File.WriteAllText(LayoutDumpPath + ".texts.json", System.Text.Json.JsonSerializer.Serialize(new
+                {
+                    plot = new[] { L, T, pw, ph },
+                    texts = chartTexts.Select(c => new { text = c.Text, box = new[] { c.Box.X, c.Box.Y, c.Box.Width, c.Box.Height } }).ToList(),
+                    dots = pts.Select(p => new[] { X(p[0]), Y(p[1]) }).ToList()
+                }));
+            }
+            catch { }
         }
 
         // the curve rpm at temp t exactly as fan-curve.ps1 Get-CurveRpm computes it: each point rounded to 100 (away from
@@ -1372,6 +2259,289 @@ namespace FanCurveApp
                     }
             r = valid(Math.Round(r / 100.0) * 100);
             return Math.Max(minRpm, Math.Min(maxRpm, r));
+        }
+
+        // the severity of each hero value: one scale for CPU, GPU and Avg from the saved curve (the one the script reads):
+        // Cool below curve point 1's temp, Warm from it up to the temp where the curve reaches max fan, Hot at or above that;
+        // Fan by its share of max rpm on the same bands (at or below point 1's rpm, the curve's floor where an idle fan sits,
+        // so Cool is reachable; above it up to max fan; at max fan); Room (est.) neutral
+        // unless above 30 °C (Warm). Each band is a colour (at least 4.5:1 on its theme's card) plus a word under the value.
+        public enum Band { None, Cool, Warm, Hot }
+        public const double RoomWarmC = 30;
+
+        // the lowest temp (0.1 °C steps) where CurveRpmAt reaches maxRpm; a curve that never reaches max fan tops out at its last point
+        public static double HotTempC(IList<double[]> pts, double minRpm, double maxRpm)
+        {
+            double last = pts[pts.Count - 1][0];
+            for (double t = pts[0][0]; t <= last + 1e-9; t = Math.Round(t + 0.1, 1))
+                if (CurveRpmAt(pts, t, minRpm, maxRpm) >= maxRpm) return t;
+            return last;
+        }
+
+        // the top band is tested first in both, so a curve whose point 1 already sits at max fan (point 1 rpm = maxRpm,
+        // point 1 temp = the max-fan temp) reads Hot at max fan, never Cool
+        public static Band TempBand(double c, double warmC, double hotC) => c >= hotC ? Band.Hot : c < warmC ? Band.Cool : Band.Warm;
+        public static Band FanBand(double rpm, double point1Rpm, double maxRpm) => rpm >= maxRpm ? Band.Hot : rpm <= point1Rpm ? Band.Cool : Band.Warm;
+
+        // owner 2026-12-10: Cool blue, Warm orange, Hot red. Dark: blue 60CDFF, orange FFA44F, red FF7B72; light: blue 005A9E,
+        // orange A04000, red A82317 (graphics: BandGraphic). Each stays 4.5:1 or more on its own card tint (BandTintDark / BandTintLight) and on the plain card
+        static System.Windows.Media.Color BandColor(Band b, bool dark) =>
+            b == Band.Cool ? (dark ? Tokens.CoolDark : Tokens.CoolLight)
+            : b == Band.Warm ? (dark ? Tokens.WarmDark : Tokens.WarmLight)
+            : (dark ? Tokens.HotDark : Tokens.HotLight);
+
+        static System.Windows.Media.Color BandGraphic(Band b, bool dark) => dark ? BandColor(b, true)
+            : b == Band.Cool ? Tokens.CoolGraphicLight : b == Band.Warm ? Tokens.WarmGraphicLight : Tokens.HotGraphicLight;
+
+        // design tokens, one place (app/DESIGN.md lists the same names and values): band colours, spacing, radii, motion
+        internal static class Tokens
+        {
+            public static readonly System.Windows.Media.Color CoolDark = Rgb(0x60, 0xCD, 0xFF), CoolLight = Rgb(0x00, 0x5A, 0x9E),
+                WarmDark = Rgb(0xFF, 0xA4, 0x4F), WarmLight = Rgb(0xA0, 0x40, 0x00), HotDark = Rgb(0xFF, 0x7B, 0x72), HotLight = Rgb(0xA8, 0x23, 0x17);
+            // a stat card is tinted with its band colour at this opacity (0..255) and edged with it (BandEdge px), so the state
+            // reads from the whole card; the band word under the dial keeps colour from being the only signal
+            public const byte BandTintDark = 31, BandTintLight = 20;
+            // light theme graphics (dial arc, card edge, tint) in a brighter tone than the band text (non-text 3:1 or more on
+            // the tinted card, C-10); the dark theme uses the text tone for both
+            public static readonly System.Windows.Media.Color CoolGraphicLight = Rgb(0x00, 0x78, 0xD4), WarmGraphicLight = Rgb(0xCA, 0x5D, 0x00), HotGraphicLight = Rgb(0xC4, 0x2B, 0x1C);
+            public const double BandEdge = 1, Hairline = 1, BoxMax = 240;
+            // text tiers and the error colour per theme, opaque so they measure as rendered (C-15): each is 4.5:1 or more on
+            // the page, card and subtle fills of its theme (ApplyThemeTokens puts them over the Fluent keys)
+            public static readonly System.Windows.Media.Color TextSecondaryDark = Rgb(0xD0, 0xD0, 0xD0), TextSecondaryLight = Rgb(0x5C, 0x5C, 0x5C),
+                TextTertiaryDark = Rgb(0xB8, 0xB8, 0xB8), TextTertiaryLight = Rgb(0x5C, 0x5C, 0x5C),
+                // primary text: every text with no tier of its own inherits it from the window (a headless render has no
+                // Fluent window style, so without it a title or a glyph would draw in the system default black)
+                TextPrimaryDark = Rgb(0xFF, 0xFF, 0xFF), TextPrimaryLight = Rgb(0x1A, 0x1A, 0x1A),
+                ErrorDark = Rgb(0xFF, 0x99, 0xA4), ErrorLight = Rgb(0xC4, 0x2B, 0x1C);
+            public const double S0 = 2, S1 = 4, S2 = 8, S3 = 12, S4 = 16, S5 = 20, S6 = 24;
+            public const double RadiusSm = 4, RadiusMd = 8, RadiusPill = 12;
+            public const double TextBody = 14, TextDense = 12, TextCue = 12, TextIcon = 16, TextStat = 20, TextHero = 28, TextTitle = 28, TextDisplay = 40;
+            public const double TargetMin = 32, SegmentedMax = 360;
+            // CP-31 dials: diameter of the primary and the other stat dials, arc width; room dial range (HOW-TO-TUNE roomTempC)
+            public const double DialHero = 128, DialStat = 96, DialStroke = 8, DialRoomMinC = 10, DialRoomMaxC = 40;
+            public const double PressScale = 0.97, IconRenderSize = 32;
+            // button padding: 12 across, 6 down (S3, S1 + S0), the Fluent button height kept at 32 (target.min)
+            public static readonly Thickness PadButton = new Thickness(S3, S1 + S0, S3, S1 + S0);
+            // page fill when the theme gives none (headless render fallback)
+            public static readonly System.Windows.Media.Color PageDark = Rgb(0x20, 0x20, 0x20), PageLight = Rgb(0xF3, 0xF3, 0xF3);
+            // motion (K-28 calm): feedback, state change (press release, the preset pill), panel, entrance and its stagger
+            public const int MotionFeedbackMs = 100, MotionStateMs = 150, MotionPanelMs = 200, MotionEntranceMs = 250, MotionStaggerMs = 40, EntranceRows = 8;
+            // number box step buttons (first repeat, then every) and the tray hint balloon
+            public const int RepeatDelayMs = 400, RepeatIntervalMs = 80, BalloonMs = 3000;
+        }
+
+        // the "Symptom it fixes" text has one copy in the app: ConfigStore.Symptoms (ConfigStore.SymptomOf)
+
+        // the Tokens text tiers and error colour over the Fluent keys of this window, per theme (every text 4.5:1, C-8)
+        void ApplyThemeTokens(bool dark)
+        {
+            if (tokensDark == dark) return;
+            tokensDark = dark;
+            Resources["TextFillColorSecondaryBrush"] = FrozenBrush(dark ? Tokens.TextSecondaryDark : Tokens.TextSecondaryLight);
+            Resources["TextFillColorTertiaryBrush"] = FrozenBrush(dark ? Tokens.TextTertiaryDark : Tokens.TextTertiaryLight);
+            Resources["SystemFillColorCriticalBrush"] = FrozenBrush(dark ? Tokens.ErrorDark : Tokens.ErrorLight);
+            var primary = FrozenBrush(dark ? Tokens.TextPrimaryDark : Tokens.TextPrimaryLight);
+            Resources["TextFillColorPrimaryBrush"] = primary;
+            Foreground = primary;
+            if (Content is FrameworkElement ce) System.Windows.Documents.TextElement.SetForeground(ce, primary);
+        }
+        static SolidColorBrush FrozenBrush(System.Windows.Media.Color c) { var b = new SolidColorBrush(c); b.Freeze(); return b; }
+
+        // CP-31: each dial's arc = its value's share of its range: temps over the curve temp range of the Field table, rpm
+        // over the hardware fan range, the room over DialRoomMinC..DialRoomMaxC; no reading = an empty arc
+        void UpdateDials()
+        {
+            var tf = ConfigStore.CurveFields(2, ConfigStore.HwMinRpm, ConfigStore.HwMaxRpm)[0];
+            foreach (var kv in statDials)
+            {
+                var txt = StatText(kv.Key) ?? "";
+                var name = statCards.FirstOrDefault(s => s.Value == kv.Key).Name ?? "";
+                bool rpm = txt.Contains("rpm"), room = name.StartsWith("Room", StringComparison.OrdinalIgnoreCase);
+                double lo = rpm ? ConfigStore.HwMinRpm : room ? Tokens.DialRoomMinC : tf.Min, hi = rpm ? ConfigStore.HwMaxRpm : room ? Tokens.DialRoomMaxC : tf.Max;
+                double f = StatNumber(kv.Key) is double v && hi > lo ? (v - lo) / (hi - lo) : 0;
+                kv.Value.Arc.Data = ArcGeometry(kv.Value.D, f);
+            }
+        }
+        // a 270 degree arc from the lower left, clockwise, share f (0..1) of it, inside a d x d box (stroke inside the box)
+        internal static Geometry ArcGeometry(double d, double f)
+        {
+            f = Math.Max(0, Math.Min(1, f));
+            double sweep = 270 * f;
+            if (sweep < 0.5) return Geometry.Empty;
+            double r = (d - Tokens.DialStroke) / 2, c = d / 2, a0 = 135 * Math.PI / 180, a1 = a0 + sweep * Math.PI / 180;
+            var fig = new PathFigure { StartPoint = new Point(c + r * Math.Cos(a0), c + r * Math.Sin(a0)), IsClosed = false, IsFilled = false };
+            fig.Segments.Add(new ArcSegment(new Point(c + r * Math.Cos(a1), c + r * Math.Sin(a1)), new Size(r, r), 0, sweep > 180, SweepDirection.Clockwise, true));
+            var g = new PathGeometry(); g.Figures.Add(fig); g.Freeze();
+            return g;
+        }
+
+        // WCAG contrast of every visible, enabled TextBlock (and each Run with its own colour) over the backdrop it sits on,
+        // as rendered (alpha and opacity composed): text, colours, ratio and its floor (4.5:1, 3:1 for large text)
+        static double Luminance(System.Windows.Media.Color c)
+        {
+            double L(byte v) { double x = v / 255.0; return x <= 0.03928 ? x / 12.92 : Math.Pow((x + 0.055) / 1.055, 2.4); }
+            return 0.2126 * L(c.R) + 0.7152 * L(c.G) + 0.0722 * L(c.B);
+        }
+        internal static double Contrast(System.Windows.Media.Color a, System.Windows.Media.Color b)
+        {
+            double x = Luminance(a) + 0.05, y = Luminance(b) + 0.05;
+            return Math.Max(x, y) / Math.Min(x, y);
+        }
+        static string Hex(System.Windows.Media.Color c) => $"#{c.R:X2}{c.G:X2}{c.B:X2}";
+        // measured on the drawn pixels (as lp.exe does): inside each text box the most frequent colour is the backdrop, the
+        // pixel of highest contrast against it is the ink; a box with one colour only (no ink drawn) is skipped
+        internal static List<Dictionary<string, object>> ContrastReport(FrameworkElement root, System.Windows.Media.Imaging.RenderTargetBitmap rtb)
+        {
+            var res = new List<Dictionary<string, object>>();
+            int W = rtb.PixelWidth, H = rtb.PixelHeight;
+            var px = new byte[W * H * 4]; rtb.CopyPixels(px, W * 4, 0);
+            double sx = W / Math.Max(1, root.ActualWidth), sy = H / Math.Max(1, root.ActualHeight);
+            System.Windows.Media.Color Key(int k) => Rgb((byte)(k >> 16), (byte)(k >> 8), (byte)k);
+            void Walk(DependencyObject d)
+            {
+                if (d is UIElement u && (u.Visibility != Visibility.Visible || !u.IsEnabled || u.Opacity <= 0)) return;
+                if (d is TextBlock tb && tb.ActualWidth > 0 && tb.ActualHeight > 0 && !string.IsNullOrWhiteSpace(tb.Text))
+                {
+                    Rect r;
+                    try { r = tb.TransformToAncestor(root).TransformBounds(new Rect(0, 0, tb.ActualWidth, tb.ActualHeight)); } catch { r = Rect.Empty; }
+                    if (!r.IsEmpty)
+                    {
+                        int x0 = Math.Max(0, (int)Math.Floor(r.X * sx)), y0 = Math.Max(0, (int)Math.Floor(r.Y * sy));
+                        int x1 = Math.Min(W, (int)Math.Ceiling(r.Right * sx)), y1 = Math.Min(H, (int)Math.Ceiling(r.Bottom * sy));
+                        var counts = new Dictionary<int, int>();
+                        for (int y = y0; y < y1; y++)
+                            for (int x = x0; x < x1; x++)
+                            {
+                                int i = (y * W + x) * 4, k = px[i + 2] << 16 | px[i + 1] << 8 | px[i];
+                                counts[k] = counts.TryGetValue(k, out var n) ? n + 1 : 1;
+                            }
+                        if (counts.Count > 1)
+                        {
+                            var bg = Key(counts.OrderByDescending(kv => kv.Value).First().Key);
+                            var fg = bg; double best = 1;
+                            foreach (var k in counts.Keys) { var c = Key(k); var cr = Contrast(c, bg); if (cr > best) { best = cr; fg = c; } }
+                            bool large = tb.FontSize >= 24 || (tb.FontSize >= 18.66 && tb.FontWeight.ToOpenTypeWeight() >= 700);
+                            double ratio = Math.Round(best, 2), floor = large ? 3 : 4.5;
+                            var text = tb.Text.Trim();
+                            res.Add(new Dictionary<string, object> { ["text"] = text.Length > 60 ? text.Substring(0, 60) : text, ["fg"] = Hex(fg), ["bg"] = Hex(bg), ["ratio"] = ratio, ["floor"] = floor, ["size"] = tb.FontSize, ["ok"] = ratio >= floor });
+                        }
+                    }
+                }
+                for (int i = 0; i < VisualTreeHelper.GetChildrenCount(d); i++) Walk(VisualTreeHelper.GetChild(d, i));
+            }
+            Walk(root);
+            return res;
+        }
+        static System.Windows.Media.Color Rgb(byte r, byte g, byte b) => System.Windows.Media.Color.FromRgb(r, g, b);
+
+        static double? StatNumber(TextBlock t)
+        {
+            var m = System.Text.RegularExpressions.Regex.Match(StatText(t), @"^-?\d+(?:\.\d+)?");
+            return m.Success && double.TryParse(m.Value, NumberStyles.Float, CultureInfo.InvariantCulture, out var v) ? v : (double?)null;
+        }
+
+        // the theme the window shows, read where it is set, never from this window's own brushes (ApplyThemeTokens overrides
+        // TextFillColorPrimaryBrush here, so reading it back keeps the first theme after a switch): the window's ThemeMode,
+        // else the app's, else the Windows app setting (AppsUseLightTheme 0 = dark)
+        bool WindowThemeDark()
+        {
+#pragma warning disable WPF0001
+            string tm = ThemeMode.Value;
+            if (string.IsNullOrEmpty(tm) || tm == "None" || tm == "System") tm = Application.Current?.ThemeMode.Value;
+#pragma warning restore WPF0001
+            if (tm == "Dark") return true;
+            if (tm == "Light") return false;
+            return SystemDark();
+        }
+
+        void ApplyBands()
+        {
+            bool dark = renderDark ?? WindowThemeDark();
+            // a headless render applies them after its window theme is set (Render), never before it
+            if (renderDark == null) ApplyThemeTokens(dark);
+            UpdateDials();
+            List<double[]> pts = null; double mn = ConfigStore.HwMinRpm, mx = ConfigStore.HwMaxRpm;
+            try
+            {
+                pts = ConfigStore.CurveOf(loaded);
+                if (loaded.TryGetValue("$.minRpm", out var a)) mn = a;
+                if (loaded.TryGetValue("$.maxRpm", out var b)) mx = b;
+            }
+            catch { pts = null; }
+            bool curve = pts != null && pts.Count > 0;
+            var ic = CultureInfo.InvariantCulture;
+            double warm = curve ? pts[0][0] : 0, hot = curve ? HotTempC(pts, mn, mx) : 0, rpm1 = curve ? CurveRpmAt(pts, warm, mn, mx) : 0;
+            string ws = warm.ToString("0.#", ic), hs = hot.ToString("0.#", ic);
+            var dp = DriveParams(cfgPath);
+            if (dp.Target)
+            {
+                // target mode: the fan follows the CPU and GPU temp targets (above a target it steps up, under target - margin
+                // it steps down, inside the margin it holds); the curve is only the floor, so Avg and Fan get no curve band
+                foreach (var (t, tgt) in new[] { (cpuText, dp.CpuTarget), (gpuText, dp.GpuTarget) })
+                {
+                    var v = StatNumber(t); double lo = tgt - dp.Margin;
+                    string ts = tgt.ToString("0.#", ic), ls = lo.ToString("0.#", ic);
+                    var band = !v.HasValue ? Band.None : v.Value > tgt ? Band.Hot : v.Value < lo ? Band.Cool : Band.Warm;
+                    SetBand(t, band, dark, band == Band.Cool ? $"Cool, under {ls} °C" : band == Band.Warm ? $"At target, {ls} to {ts} °C"
+                        : band == Band.Hot ? $"Hot, over {ts} °C target" : "No reading");
+                }
+                SetBand(avgText, Band.None, dark, StatNumber(avgText).HasValue ? "Target mode: floor only" : "No reading");
+                var tr = StatNumber(rpmText);
+                var tfb = tr.HasValue && tr.Value >= mx ? Band.Hot : Band.None;
+                SetBand(rpmText, tfb, dark, tfb == Band.Hot ? "Max fan" : tr.HasValue ? "Target mode: no curve band" : "No reading");
+                var trm = StatNumber(roomText);
+                var trb = trm.HasValue && trm.Value > RoomWarmC ? Band.Warm : Band.None;
+                SetBand(roomText, trb, dark, trb == Band.Warm ? "Warm, over 30 °C" : trm.HasValue ? "Normal, 30 °C or less" : "No reading");
+                return;
+            }
+            foreach (var t in new[] { cpuText, gpuText, avgText })
+            {
+                var v = StatNumber(t);
+                var band = v.HasValue && curve ? TempBand(v.Value, warm, hot) : Band.None;
+                SetBand(t, band, dark, band == Band.Cool ? $"Cool, under {ws} °C" : band == Band.Warm ? $"Warm, {ws} to {hs} °C"
+                    : band == Band.Hot ? $"Hot, {hs} °C or more" : v.HasValue ? "No curve to compare" : "No reading");
+            }
+            var r = StatNumber(rpmText);
+            var fb = r.HasValue && curve ? FanBand(r.Value, rpm1, mx) : Band.None;
+            string p1 = mx > 0 ? Math.Round(rpm1 * 100 / mx).ToString("0", ic) : "0";
+            SetBand(rpmText, fb, dark, fb == Band.Cool ? $"Low, {p1}% of max or under" : fb == Band.Warm ? $"Mid, over {p1}% of max"
+                : fb == Band.Hot ? "Max fan" : r.HasValue ? "No curve to compare" : "No reading");
+            var rm = StatNumber(roomText);
+            var rb = rm.HasValue && rm.Value > RoomWarmC ? Band.Warm : Band.None;
+            SetBand(roomText, rb, dark, rb == Band.Warm ? "Warm, over 30 °C" : rm.HasValue ? "Normal, 30 °C or less" : "No reading");
+        }
+
+        void SetBand(TextBlock value, Band band, bool dark, string cue)
+        {
+            statBands[value] = band;
+            statCues.TryGetValue(value, out var c);
+            var card = statCards.FirstOrDefault(s => s.Value == value).Card;
+            if (band == Band.None)
+            {
+                value.SetResourceReference(TextBlock.ForegroundProperty, "TextFillColorPrimaryBrush");
+                c?.SetResourceReference(TextBlock.ForegroundProperty, "TextFillColorSecondaryBrush");
+                if (statDials.TryGetValue(value, out var d0)) d0.Arc.SetBinding(SH.Shape.StrokeProperty, new System.Windows.Data.Binding("Foreground") { Source = value });
+                if (card != null)
+                {
+                    card.SetResourceReference(Border.BackgroundProperty, value.Tag is true ? "SubtleFillColorSecondaryBrush" : "SubtleFillColorTertiaryBrush");
+                    card.BorderBrush = null; card.BorderThickness = new Thickness(0);
+                }
+            }
+            else
+            {
+                var br = new System.Windows.Media.SolidColorBrush(BandColor(band, dark)); br.Freeze();
+                var g = BandGraphic(band, dark);
+                var gb = new System.Windows.Media.SolidColorBrush(g); gb.Freeze();
+                value.Foreground = br;
+                if (c != null) c.Foreground = br;
+                if (statDials.TryGetValue(value, out var dial)) dial.Arc.Stroke = gb;
+                if (card != null)
+                {
+                    var tint = new System.Windows.Media.SolidColorBrush(System.Windows.Media.Color.FromArgb(dark ? Tokens.BandTintDark : Tokens.BandTintLight, g.R, g.G, g.B)); tint.Freeze();
+                    card.Background = tint; card.BorderBrush = gb; card.BorderThickness = new Thickness(Tokens.BandEdge);
+                }
+            }
+            if (c != null) c.Text = cue;
         }
 
         // --render: the chart labels (text and box) and every button, header and stat card icon (glyph in the icon font,
@@ -1402,7 +2572,7 @@ namespace FanCurveApp
         // Icons or Segoe MDL2 Assets (not a fallback font's box)
         static (int Ink, bool InFont) GlyphCheck(string glyph, string file)
         {
-            var tb = new TextBlock { Text = glyph, FontFamily = IconFont, FontSize = 32, Foreground = System.Windows.Media.Brushes.Black };
+            var tb = new TextBlock { Text = glyph, FontFamily = IconFont, FontSize = Tokens.IconRenderSize, Foreground = System.Windows.Media.Brushes.Black };
             tb.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
             tb.Arrange(new Rect(tb.DesiredSize));
             int pw = Math.Max(1, (int)Math.Ceiling(tb.ActualWidth)), ph = Math.Max(1, (int)Math.Ceiling(tb.ActualHeight));
@@ -1422,6 +2592,275 @@ namespace FanCurveApp
             return (ink, inFont);
         }
 
+        // tests: env FANCURVE_CHART_LAYOUT=<json file> gets the plot box, the obstacles and every marker label as drawn
+        public static string LayoutDumpPath = Environment.GetEnvironmentVariable("FANCURVE_CHART_LAYOUT");
+        const double LabelH = 16, LabelNear = 24;
+
+        // true when segment a-b touches r or passes through it (Liang-Barsky clip on r grown 0.5 px on each side, so a
+        // leader that runs along an edge, or within 0.5 px of one as the sweeps round, counts as a crossing)
+        public static bool SegHitsRect(Point a, Point b, Rect r)
+        {
+            if (r.IsEmpty) return false;
+            r.Inflate(0.5, 0.5);
+            double t0 = 0, t1 = 1, dx = b.X - a.X, dy = b.Y - a.Y;
+            foreach (var (p, q) in new[] { (-dx, a.X - r.Left), (dx, r.Right - a.X), (-dy, a.Y - r.Top), (dy, r.Bottom - a.Y) })
+            {
+                if (p == 0) { if (q <= 0) return false; continue; }
+                double t = q / p;
+                if (p < 0) { if (t > t0) t0 = t; } else { if (t < t1) t1 = t; }
+                if (t0 >= t1) return false;
+            }
+            return true;
+        }
+
+        // the text width of a chart label as AddLabel draws it (12 px, tabular figures, the chart's font)
+        double LabelWidth(string s)
+        {
+            var t = new TextBlock { Text = s, FontSize = Tokens.TextDense };
+            System.Windows.Documents.Typography.SetNumeralAlignment(t, FontNumeralAlignment.Tabular);
+            t.FontFamily = (FontFamily)chart.GetValue(System.Windows.Documents.TextElement.FontFamilyProperty);
+            t.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
+            return Math.Ceiling(t.DesiredSize.Width) + 4;
+        }
+
+        // the labels of the live markers (actual fan ring, curve dot): each sized to its measured text and set beside its
+        // own marker; when that spot is taken (a curve dot or its number, the "now" label, the other label) it flips to the
+        // other side, then above or below the marker, before it moves; always inside the plot or its top margin. One that
+        // cannot sit within 24 px of its marker takes the nearest free box its marker reaches by a leader line that crosses
+        // no dot (but one under its own start), no text and no other marker. When the two labels cannot both be placed
+        // that way (in either order), one merged label ("curve N / fan N rpm") takes the nearest such box by either
+        // marker. Last, the same three tries again with a leader that, for the other marker only, counts from where it
+        // leaves its own marker (the ring and the curve dot overlap when the fan sits within a few hundred rpm of the
+        // curve) and is drawn from there; it still crosses no dot, no text and no label from the marker's centre. When
+        // even that finds nothing the markers stay unlabelled (the Fan card in the header still shows the rpm).
+        // A label never sits on a dot, a text, a marker or a leader.
+        List<Rect> PlaceMarkerLabels(double mx, Rect nowBox, double L, double T, double pw, double ph, List<Point> dots, List<(string Text, double My, double R)> marks, string merged)
+        {
+            Rect MarkBox(int k) => new Rect(mx - marks[k].R - 1, marks[k].My - marks[k].R - 1, 2 * marks[k].R + 2, 2 * marks[k].R + 2);
+            bool Hit(Rect a, Rect b) => a.Left < b.Right && b.Left < a.Right && a.Top < b.Bottom && b.Top < a.Bottom;
+            // a label box keeps off each dot with its number above it, the "now" label and every marker
+            var keepOff = new List<Rect>();
+            foreach (var d in dots) keepOff.Add(new Rect(d.X - 14, d.Y - 26, 28, 34));
+            // the "now" label grown 2 px down: a label is drawn 1 px above its box, so one right under "now" keeps clear of it
+            keepOff.Add(new Rect(nowBox.X, nowBox.Y, nowBox.Width, nowBox.Height + 2));
+            for (int k = 0; k < marks.Count; k++) keepOff.Add(MarkBox(k));
+            // a leader keeps off every text: the point numbers, "now" and the labels placed before it
+            var texts = new List<Rect> { nowBox };
+            foreach (var d in dots) texts.Add(new Rect(d.X - 12, Math.Max(0, d.Y - 26), 24, LabelH));
+            double Dist(Rect c, double my)
+            {
+                double dx = Math.Max(0, Math.Max(c.Left - mx, mx - c.Right)), dy = Math.Max(0, Math.Max(c.Top - my, my - c.Bottom));
+                return Math.Sqrt(dx * dx + dy * dy);
+            }
+            Point LeaderEnd(Rect c, double my) => new Point(Math.Max(c.Left, Math.Min(c.Right, mx)), Math.Max(c.Top, Math.Min(c.Bottom, my)));
+            // the leader from marker k to box c crosses no dot (one within 4 px of its start excepted), no text, no placed
+            // label and no other marker; a start inside another marker or a number text has no clear leader
+            // where the leader from marker k to e leaves the marker (its radius plus 1 px along the leader)
+            Point Rim(int k, Point e)
+            {
+                var a = new Point(mx, marks[k].My); double dx = e.X - a.X, dy = e.Y - a.Y, len = Math.Sqrt(dx * dx + dy * dy), r = marks[k].R + 1;
+                return len <= r ? e : new Point(a.X + dx * r / len, a.Y + dy * r / len);
+            }
+            bool LeaderOk(int k, Rect c, List<Rect> boxes, bool rim)
+            {
+                var a = new Point(mx, marks[k].My); var e = LeaderEnd(c, marks[k].My);
+                foreach (var d in dots)
+                {
+                    if (Math.Abs(d.X - a.X) <= 4 && Math.Abs(d.Y - a.Y) <= 4) continue;
+                    if (SegHitsRect(a, e, new Rect(d.X - 5, d.Y - 5, 10, 10))) return false;
+                }
+                foreach (var t in texts) if (SegHitsRect(a, e, t)) return false;
+                foreach (var p in boxes) if (SegHitsRect(a, e, p)) return false;
+                var s = rim ? Rim(k, e) : a;
+                for (int j = 0; j < marks.Count; j++) if (j != k && SegHitsRect(s, e, MarkBox(j))) return false;
+                return true;
+            }
+            // one plan: each item (text, the markers it may name) takes a free box within 24 px of one of its markers,
+            // else the nearest free box one of its markers reaches by a clear leader; null when an item finds neither
+            List<(string Text, Rect Box, int Of, double Dist, bool Leader)> Plan(List<(string Text, int[] Of)> items, bool rim = false)
+            {
+                var placed = new List<(string Text, Rect Box, int Of, double Dist, bool Leader)>();
+                var legs = new List<(Point A, Point B)>();
+                foreach (var it in items)
+                {
+                    double w = LabelWidth(it.Text);
+                    var boxes = placed.Select(p => p.Box).ToList();
+                    bool Free(Rect c)
+                    {
+                        if (c.Left < L || c.Right > L + pw || c.Top < 0 || c.Bottom > T + ph) return false;
+                        foreach (var o in keepOff) if (Hit(c, o)) return false;
+                        foreach (var b in boxes) { var gb = b; gb.Inflate(2, 1); if (Hit(c, gb)) return false; }
+                        foreach (var l in legs) if (SegHitsRect(l.A, l.B, c)) return false;
+                        return true;
+                    }
+                    Rect? best = null; int bestK = -1; double bestD = double.MaxValue;
+                    foreach (int k in it.Of)
+                    {
+                        if (best != null) break;
+                        var m = marks[k]; double g = m.R + 4;
+                        double xr = mx + g, xl = mx - g - w, xc = Math.Max(L, Math.Min(L + pw - w, mx - w / 2));
+                        bool rFirst = xr + w <= L + pw;
+                        var near = new List<Rect>();
+                        foreach (double dy in new[] { 0.0, -6, 6, -12, 12 })
+                        {
+                            near.Add(new Rect(rFirst ? xr : xl, m.My - LabelH / 2 + dy, w, LabelH));
+                            near.Add(new Rect(rFirst ? xl : xr, m.My - LabelH / 2 + dy, w, LabelH));
+                        }
+                        near.Add(new Rect(xc, m.My - m.R - 2 - LabelH, w, LabelH));
+                        near.Add(new Rect(xc, m.My + m.R + 2, w, LabelH));
+                        foreach (var c in near) if (Free(c) && Dist(c, m.My) <= LabelNear) { best = c; bestK = k; bestD = Dist(c, m.My); break; }
+                    }
+                    if (best == null)
+                        for (double y = 0; y + LabelH <= T + ph; y += 2)
+                            for (double x = L; x + w <= L + pw; x += 2)
+                            {
+                                var c = new Rect(x, y, w, LabelH);
+                                bool tested = false, free = false;
+                                foreach (int k in it.Of)
+                                {
+                                    double dk = Dist(c, marks[k].My);
+                                    if (dk >= bestD) continue;
+                                    if (!tested) { free = Free(c); tested = true; }
+                                    if (!free) break;
+                                    if (dk <= LabelNear || LeaderOk(k, c, boxes, rim)) { best = c; bestK = k; bestD = dk; }
+                                }
+                            }
+                    if (best == null) return null;
+                    bool leader = bestD > LabelNear;
+                    if (leader) legs.Add((new Point(mx, marks[bestK].My), LeaderEnd(best.Value, marks[bestK].My)));
+                    placed.Add((it.Text, best.Value, bestK, bestD, leader));
+                }
+                return placed;
+            }
+            var one = new List<(string Text, int[] Of)>();
+            for (int k = 0; k < marks.Count; k++) one.Add((marks[k].Text, new[] { k }));
+            var plan = Plan(one);
+            if (plan == null && marks.Count == 2) plan = Plan(new List<(string Text, int[] Of)> { one[1], one[0] });
+            if (plan == null && marks.Count == 2) plan = Plan(new List<(string Text, int[] Of)> { (merged, new[] { 0, 1 }) });
+            // nothing free with a clear leader: the same tries with the leader counted from the marker's rim for the other marker
+            bool rimPlan = false;
+            if (plan == null)
+            {
+                rimPlan = true;
+                plan = Plan(one, true);
+                if (plan == null && marks.Count == 2) plan = Plan(new List<(string Text, int[] Of)> { one[1], one[0] }, true);
+                if (plan == null && marks.Count == 2) plan = Plan(new List<(string Text, int[] Of)> { (merged, new[] { 0, 1 }) }, true);
+            }
+            // still nothing: no label at all rather than one on a dot, a number, "now" or a marker
+            if (plan == null) plan = new List<(string Text, Rect Box, int Of, double Dist, bool Leader)>();
+            foreach (var p in plan)
+            {
+                if (p.Leader)
+                {
+                    var e = LeaderEnd(p.Box, marks[p.Of].My);
+                    var s = rimPlan ? Rim(p.Of, e) : new Point(mx, marks[p.Of].My);
+                    AddLine(s.X, s.Y, e.X, e.Y, "TextFillColorSecondaryBrush", false);
+                }
+                AddLabel(p.Text, p.Box.Left, p.Box.Top - 1, p.Box.Width, TextAlignment.Left);
+            }
+            var drawn = plan.Select(p => p.Box).ToList();
+            if (string.IsNullOrEmpty(LayoutDumpPath)) return drawn;
+            // the dump: obstacles are the dots, the "now" label, then the marker each label names (one per label, in
+            // label order, as the sweeps read them); every drawn label with its box, marker y, distance and leader
+            var obst = dots.Select(d => new Rect(d.X - 14, d.Y - 26, 28, 34)).Concat(new[] { nowBox }).Concat(plan.Select(p => MarkBox(p.Of))).ToList();
+            try
+            {
+                var ic = System.Globalization.CultureInfo.InvariantCulture;
+                string R(Rect r) => string.Format(ic, "{{\"x\":{0:0.##},\"y\":{1:0.##},\"w\":{2:0.##},\"h\":{3:0.##}}}", r.X, r.Y, r.Width, r.Height);
+                string J(string s) => "\"" + s.Replace("\\", "\\\\").Replace("\"", "\\\"") + "\"";
+                var sb = new System.Text.StringBuilder();
+                sb.Append(string.Format(ic, "{{\"plot\":{{\"l\":{0:0.##},\"t\":{1:0.##},\"w\":{2:0.##},\"h\":{3:0.##}}},\"mx\":{4:0.##},\"obstacles\":[", L, T, pw, ph, mx));
+                sb.Append(string.Join(",", obst.Select(R)));
+                sb.Append("],\"labels\":[");
+                sb.Append(string.Join(",", plan.Select(p => string.Format(ic, "{{\"text\":{0},\"box\":{1},\"my\":{2:0.##},\"dist\":{3:0.##},\"leader\":{4}}}",
+                    J(p.Text), R(p.Box), marks[p.Of].My, p.Dist, p.Leader ? "true" : "false"))));
+                sb.Append("]}");
+                File.WriteAllText(LayoutDumpPath, sb.ToString());
+            }
+            catch { }
+            return drawn;
+        }
+
+        // the "now" label's box in the top margin (y 0): right of the now line (4 px gap) when it fits in the plot, else left
+        // of it; when that spot meets a point number it slides away from the line, both sides in turn, 2 px a step, to the
+        // nearest clear spot inside the plot's width (none clear: the first spot)
+        static Rect NowLabelBox(double x, double w, double L, double pw, List<Rect> nums)
+        {
+            bool rightFirst = x + 4 + w <= L + pw;
+            Rect? first = null;
+            for (double d = 0; d <= pw; d += 2)
+                foreach (bool right in rightFirst ? new[] { true, false } : new[] { false, true })
+                {
+                    double cx = right ? x + 4 + d : x - 4 - w - d;
+                    if (cx < L || cx + w > L + pw) continue;
+                    var c = new Rect(cx, 0, w, LabelH);
+                    first ??= c;
+                    if (!nums.Any(n => c.Left < n.Right + 2 && n.Left - 2 < c.Right && c.Top < n.Bottom && n.Top < c.Bottom)) return c;
+                }
+            return first ?? new Rect(Math.Max(L, Math.Min(L + pw - w, x + 4)), 0, w, LabelH);
+        }
+
+        // the fan line's own label when no live temp is on the chart: "fan N rpm" just above (else just below) the line at
+        // its right end, else its left end, else the first free spot along it, else the free spot nearest the line anywhere
+        // in the plot; never on a curve dot or a point number (none free: no label, Rect.Empty), and always inside the
+        // plot, so it never meets an axis label (they sit outside the plot)
+        Rect PlaceFanLineLabel(string text, double y, double L, double T, double pw, double ph, List<Point> dots)
+        {
+            double w = LabelWidth(text) + 2;
+            var keepOff = dots.Select(d => new Rect(d.X - 14, d.Y - 26, 28, 34)).ToList();
+            bool Hit(Rect a, Rect b) => a.Left < b.Right && b.Left < a.Right && a.Top < b.Bottom && b.Top < a.Bottom;
+            Rect Box(double x, double top) => new Rect(Math.Max(L, Math.Min(L + pw - w, x)), Math.Max(T, Math.Min(T + ph - LabelH, top)), w, LabelH);
+            var xs = new List<double> { L + pw - w - 4, L + 4 };
+            for (double x = L + pw - w - 12; x > L + 4; x -= 8) xs.Add(x);
+            Rect? box = null;
+            foreach (double x in xs)
+            {
+                foreach (double top in new[] { y - LabelH - 2, y + 2 })
+                {
+                    var c = Box(x, top);
+                    if (!keepOff.Any(k => Hit(c, k))) { box = c; break; }
+                }
+                if (box != null) break;
+            }
+            for (double dy = 4; dy <= ph && box == null; dy += 2)
+                foreach (double top in new[] { y - LabelH - 2 - dy, y + 2 + dy })
+                {
+                    if (top < T || top + LabelH > T + ph) continue;
+                    foreach (double x in xs) { var c = Box(x, top); if (!keepOff.Any(k => Hit(c, k))) { box = c; break; } }
+                    if (box != null) break;
+                }
+            if (box == null) return Rect.Empty;
+            var b = box.Value;
+            AddLabel(text, b.Left, b.Top - 1, b.Width, TextAlignment.Left);
+            return b;
+        }
+
+        // the fan line: dashed in the actual-fan colour from the plot's left edge to its right edge at y, broken around
+        // every text box it would cross (labels, point numbers). Tests: FANCURVE_CHART_LAYOUT + ".fanline.json" gets the
+        // line's y, its label box and the drawn segments
+        void DrawFanLine(double y, double L, double pw, IEnumerable<Rect> texts, Rect? label)
+        {
+            var cuts = texts.Where(r => y >= r.Top - 2 && y <= r.Bottom + 2).Select(r => (A: r.Left - 3, B: r.Right + 3)).OrderBy(c => c.A).ToList();
+            var segs = new List<(double A, double B)>();
+            double x = L;
+            foreach (var c in cuts)
+            {
+                if (c.A > x) segs.Add((x, Math.Min(c.A, L + pw)));
+                x = Math.Max(x, c.B);
+            }
+            if (x < L + pw) segs.Add((x, L + pw));
+            foreach (var s in segs.Where(s => s.B - s.A > 0.5)) AddLine(s.A, y, s.B, y, "SystemFillColorCautionBrush", true);
+            if (string.IsNullOrEmpty(LayoutDumpPath)) return;
+            var ic = CultureInfo.InvariantCulture;
+            string R(Rect r) => string.Format(ic, "[{0:0.##},{1:0.##},{2:0.##},{3:0.##}]", r.X, r.Y, r.Width, r.Height);
+            try
+            {
+                File.WriteAllText(LayoutDumpPath + ".fanline.json", string.Format(ic, "{{\"y\":{0:0.##},\"plotLeft\":{1:0.##},\"plotRight\":{2:0.##},\"label\":{3},\"segments\":[{4}]}}",
+                    y, L, L + pw, label is Rect lr ? R(lr) : "null", string.Join(",", segs.Select(s => string.Format(ic, "[{0:0.##},{1:0.##}]", s.A, s.B)))));
+            }
+            catch { }
+        }
+
         void AddLine(double x1, double y1, double x2, double y2, string brush, bool dashed)
         {
             var l = new SH.Line { X1 = x1, Y1 = y1, X2 = x2, Y2 = y2, StrokeThickness = 1, SnapsToDevicePixels = true };
@@ -1432,7 +2871,8 @@ namespace FanCurveApp
 
         void AddLabel(string text, double x, double y, double width, TextAlignment align)
         {
-            var t = new TextBlock { Text = text, FontSize = 12, Width = width, TextAlignment = align };
+            chartTexts.Add((text, new Rect(x, y, width, LabelH)));
+            var t = new TextBlock { Text = text, FontSize = Tokens.TextDense, Width = width, TextAlignment = align };
             System.Windows.Documents.Typography.SetNumeralAlignment(t, FontNumeralAlignment.Tabular);
             t.SetResourceReference(TextBlock.ForegroundProperty, "TextFillColorSecondaryBrush");
             Canvas.SetLeft(t, x); Canvas.SetTop(t, y);
@@ -1567,10 +3007,17 @@ namespace FanCurveApp
                     {
                         string png = Opt("--render"), theme = (Opt("--theme") ?? "system").ToLowerInvariant();
                         if (string.IsNullOrWhiteSpace(png) || (theme != "dark" && theme != "light" && theme != "system"))
-                        { Console.Error.WriteLine("usage: --render <png> [--config <json>] [--theme dark|light|system] [--width <px>]"); return 2; }
+                        { Console.Error.WriteLine("usage: --render <png> [--config <json>] [--theme dark|light|system] [--width <px>] [--live <C>:<rpm>] [--stats <cpu>,<gpu>,<avg>,<rpm>[,<room>]]"); return 2; }
                         int width = int.TryParse(Opt("--width"), out var wd) && wd >= 360 ? wd : 640;
                         RenderExpand = args.Any(a => a == "--expand");
                         RenderLive = Opt("--live");
+                        RenderStats = Opt("--stats");
+                        if (Opt("--ui-probe") is string uiOut)
+                        {
+                            // the probe saves an edit: only to a --config copy, never to the config found next to the app
+                            if (Opt("--config") == null) { Console.Error.WriteLine("--ui-probe needs --config <a scratch copy>; it never writes the live fan-curve.json"); return 2; }
+                            return UiProbe(cfg, uiOut);
+                        }
                         return Render(cfg, png, theme, width);
                     }
                 case "--startup":
@@ -1616,12 +3063,27 @@ namespace FanCurveApp
                 { w.liveFixed = true; w.liveTemp = lt0; w.liveRpm = lr0; }
             }
             bool dark = theme == "dark" || (theme == "system" && SystemDark());
+            w.renderDark = dark;
+            if (RenderStats != null)
+            {
+                // Room (est.) keeps the estimate from the config and ambient.json when the 5th value is absent
+                var sv = RenderStats.Split(',');
+                if (sv.Length == 4 || sv.Length == 5)
+                {
+                    SetStat(w.cpuText, sv[0], "°C"); SetStat(w.gpuText, sv[1], "°C"); SetStat(w.avgText, sv[2], "°C"); SetStat(w.rpmText, sv[3], "rpm");
+                    if (sv.Length == 5) SetStat(w.roomText, sv[4], "°C");
+                }
+            }
+            w.ApplyBands();
 #pragma warning disable WPF0001
-            if (theme == "dark") w.ThemeMode = ThemeMode.Dark;
-            else if (theme == "light") w.ThemeMode = ThemeMode.Light;
+            // the app-level theme too: a headless window is never shown, so its controls resolve the app's dictionaries
+            if (theme == "dark") { w.ThemeMode = ThemeMode.Dark; Application.Current.ThemeMode = ThemeMode.Dark; }
+            else if (theme == "light") { w.ThemeMode = ThemeMode.Light; Application.Current.ThemeMode = ThemeMode.Light; }
 #pragma warning restore WPF0001
+            w.ApplyThemeTokens(dark);
             var root = (FrameworkElement)w.Content;
-            var bg = w.TryFindResource("ApplicationBackgroundBrush") as Brush ?? new SolidColorBrush(dark ? Color.FromRgb(0x20, 0x20, 0x20) : Color.FromRgb(0xF3, 0xF3, 0xF3));
+            // the page fill of the asked theme from the Tokens (the app-level Fluent key follows the OS theme headless)
+            var bg = new SolidColorBrush(dark ? Tokens.PageDark : Tokens.PageLight);
             if (root is Panel panel) panel.Background = bg;
             for (int i = 0; i < 2; i++)
             {
@@ -1635,10 +3097,24 @@ namespace FanCurveApp
             root.UpdateLayout();
             w.WriteStatBounds(root, png + ".bounds.json", width);
             w.WriteRenderUi(png + ".ui.json");
+            // tests: the CPU temp driver line and button as drawn (states mocked with FANCURVE_PAWNIO_STUB/VERSION/FEED) and
+            // every text of the window (labels, combo items, buttons, names, tooltips), one per line
+            File.WriteAllText(png + ".driver.json", System.Text.Json.JsonSerializer.Serialize(new
+            {
+                note = w.driverText.Text,
+                button = w.driverBtn.Visibility == Visibility.Visible ? AutomationProperties.GetName(w.driverBtn) : "",
+                buttonVisible = w.driverBtn.Visibility == Visibility.Visible,
+                sourceVisible = w.srcBlockRef?.Visibility == Visibility.Visible,
+            }));
+            var allText = new List<string>(); CollectTexts(root, allText);
+            File.WriteAllLines(png + ".alltext.txt", allText);
+
             double h = Math.Ceiling(root.ActualHeight);
             const double dpi = 144;
             var rtb = new System.Windows.Media.Imaging.RenderTargetBitmap((int)Math.Ceiling(width * dpi / 96), (int)Math.Ceiling(h * dpi / 96), dpi, dpi, PixelFormats.Pbgra32);
             rtb.Render(root);
+            // every visible text's contrast as drawn in this theme (D2 probe input): <png>.contrast.json
+            File.WriteAllText(png + ".contrast.json", System.Text.Json.JsonSerializer.Serialize(ContrastReport(root, rtb)));
             var enc = new System.Windows.Media.Imaging.PngBitmapEncoder();
             enc.Frames.Add(System.Windows.Media.Imaging.BitmapFrame.Create(rtb));
             var full = Path.GetFullPath(png);
@@ -1655,7 +3131,10 @@ namespace FanCurveApp
                 catch { try { File.Delete(tmp); } catch { } throw; }
             }
             Console.WriteLine($"rendered {full} {rtb.PixelWidth}x{rtb.PixelHeight} theme={(dark ? "dark" : "light")} errors={w.ErrorCount}");
-            Console.WriteLine($"render-info height={Math.Round(rtb.PixelHeight * 96.0 / 144)} settings={(RenderExpand ? "open" : "closed")} room=\"{StatText(w.roomText)}\" humidity=\"{StatText(w.humText)}\"" +
+            string bandOf(TextBlock t) => w.statBands.TryGetValue(t, out var b) ? b.ToString().ToLowerInvariant() : "none";
+            Console.WriteLine($"render-info height={Math.Round(rtb.PixelHeight * 96.0 / 144)} settings={(RenderExpand ? "open" : "closed")} cpu=\"{StatText(w.cpuText)}\" gpu=\"{StatText(w.gpuText)}\"" +
+                $" avg=\"{StatText(w.avgText)}\" fan=\"{StatText(w.rpmText)}\" room=\"{StatText(w.roomText)}\"" +
+                $" bands=\"cpu:{bandOf(w.cpuText)} gpu:{bandOf(w.gpuText)} avg:{bandOf(w.avgText)} fan:{bandOf(w.rpmText)} room:{bandOf(w.roomText)}\"" +
                 $" ambient=\"{w.ambText.Text}\" switches={w.reSwitch.Count} numbers={w.reNum.Count} location=\"{w.locNameText.Text}\"");
             w.Close();
             return w.LoadFailed ? 1 : 0;
@@ -1743,9 +3222,24 @@ namespace FanCurveApp
             trayOff.Enabled = !actionBusy && task.Running;
         }
 
+        static void CollectTexts(DependencyObject d, List<string> o)
+        {
+            if (d is TextBlock tb && !string.IsNullOrEmpty(tb.Text)) o.Add(tb.Text);
+            if (d is TextBox tx && !string.IsNullOrEmpty(tx.Text)) o.Add(tx.Text);
+            if (d is ContentControl cc && cc.Content is string cs) o.Add(cs);
+            if (d is HeaderedContentControl hc && hc.Header is string hs) o.Add(hs);
+            if (d is FrameworkElement fe)
+            {
+                var n = AutomationProperties.GetName(fe); if (!string.IsNullOrEmpty(n)) o.Add(n);
+                if (fe.ToolTip is string tt) o.Add(tt);
+            }
+            foreach (var c in LogicalTreeHelper.GetChildren(d)) if (c is DependencyObject cd) CollectTexts(cd, o);
+        }
+
         static string SourceLine(SourceInfo s)
         {
-            string hw = s.HwInfo.Length == 0 ? "" : string.Equals(s.HwInfo, "true", StringComparison.OrdinalIgnoreCase) ? ", HWiNFO on" : ", HWiNFO off";
+            // an older config's extra source is named only when it is on; the default (off) adds nothing
+            string hw = string.Equals(s.HwInfo, "true", StringComparison.OrdinalIgnoreCase) ? ", older extra source on" : "";
             string pref = s.Pref.Length == 0 ? "" : $" (set to {LogTail.SourceLabel(s.Pref)}{hw})";
             if (s.Stopped) return "CPU source: none, the script has stopped" + pref;
             if (s.Now.Length == 0) return (s.StartedAt.Length > 0 ? "CPU source: starting" : "CPU source: not in the log yet") + pref;
@@ -1779,7 +3273,7 @@ namespace FanCurveApp
                 Hide();
                 if (!hintShown && tray != null)
                 {
-                    tray.ShowBalloonTip(3000, "Fan Curve", "Still running in the tray. Right-click the icon for on, off and exit.", WF.ToolTipIcon.None);
+                    tray.ShowBalloonTip(Tokens.BalloonMs, "Fan Curve", "Still running in the tray. Right-click the icon for on, off and exit.", WF.ToolTipIcon.None);
                     hintShown = true;
                 }
                 return;

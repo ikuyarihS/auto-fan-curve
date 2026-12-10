@@ -161,13 +161,14 @@ namespace FanCurveApp
             else if ((m = FanSetRx.Match(line)).Success && m.Groups["exit"].Success) s.Stopped = true;
         }
 
-        // readable name of a source id, for the window
+        // readable name of a source id, for the window; the older CPU sources an existing config may still name are shown
+        // neutrally (the window names no third-party tool), as the CPU temp source combo does
         public static string SourceLabel(string id)
         {
             switch ((id ?? "").ToLowerInvariant())
             {
-                case "throttlestop": return "ThrottleStop log";
-                case "hwinfo": return "HWiNFO";
+                case "throttlestop": return "older source (log file)";
+                case "hwinfo": return "older source (shared memory)";
                 case "lhm": return "LibreHardwareMonitor";
                 case "gpu-only": return "none, GPU temp only";
                 default: return id ?? "";

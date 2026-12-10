@@ -2,6 +2,7 @@ using System;
 using System.Diagnostics;
 using System.IO;
 using System.IO.Compression;
+using System.Linq;
 using System.Net.Http;
 using System.Text.Json;
 using System.Threading.Tasks;
@@ -99,6 +100,8 @@ namespace FanCurveApp
             using (var f = File.Create(zip)) await s.CopyToAsync(f);
             ZipFile.ExtractToDirectory(zip, stage, true);
             if (!File.Exists(Path.Combine(stage, "FanCurveApp.exe"))) return "the downloaded zip has no FanCurveApp.exe";
+            // _update keeps only this download: older zips and stage folders (earlier updates) go
+            PruneUpdateDir(work, stage, zip);
             var ps1 = Path.Combine(work, "swap.ps1");
             File.WriteAllText(ps1, SwapScript);
             var exe = Path.Combine(dir, "FanCurveApp.exe");
@@ -120,8 +123,36 @@ Add-Content -LiteralPath $log -Value ""robocopy exit $LASTEXITCODE""
 Start-Process -FilePath $Exe
 ";
 
+        // _update is the app's own temp area: every stage folder and zip but the kept ones is deleted (swap.ps1 and swap.log
+        // stay, both are rewritten on each update). keepStage/keepZip null = the newest stage folder / zip. Returns the count removed.
+        public static int PruneUpdateDir(string work, string keepStage, string keepZip)
+        {
+            // only the app's own _update folder is ever pruned: any other path is refused, nothing is deleted
+            var leaf = Path.GetFileName((work ?? "").TrimEnd('\\', '/'));
+            if (!string.Equals(leaf, "_update", StringComparison.OrdinalIgnoreCase))
+                throw new ArgumentException("refused: " + work + " is not an _update folder");
+            if (!Directory.Exists(work)) return 0;
+            var di = new DirectoryInfo(work);
+            keepStage = keepStage ?? di.GetDirectories().OrderByDescending(d => d.LastWriteTimeUtc).Select(d => d.FullName).FirstOrDefault();
+            keepZip = keepZip ?? di.GetFiles("*.zip").OrderByDescending(f => f.LastWriteTimeUtc).Select(f => f.FullName).FirstOrDefault();
+            int n = 0;
+            foreach (var d in di.GetDirectories())
+                if (!string.Equals(d.FullName.TrimEnd('\\'), (keepStage ?? "").TrimEnd('\\'), StringComparison.OrdinalIgnoreCase))
+                    try { d.Delete(true); n++; } catch { }
+            foreach (var f in di.GetFiles("*.zip"))
+                if (!string.Equals(f.FullName, keepZip ?? "", StringComparison.OrdinalIgnoreCase))
+                    try { f.Delete(); n++; } catch { }
+            return n;
+        }
+
         public static int Cli(string[] a)
         {
+            // --update prune <_update folder>: keep only the newest zip and stage folder (tests; the update does this itself)
+            if (a.Length > 2 && a[1] == "prune")
+            {
+                try { Console.WriteLine("pruned " + PruneUpdateDir(Path.GetFullPath(a[2]), null, null)); return 0; }
+                catch (Exception e) { Console.WriteLine("prune failed: " + e.Message); return 1; }
+            }
             try
             {
                 var r = CheckAsync().GetAwaiter().GetResult();

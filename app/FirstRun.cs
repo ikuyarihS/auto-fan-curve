@@ -6,7 +6,8 @@ namespace FanCurveApp
 {
     // First run: no fan-curve.json yet, so the app writes the generic defaults (the same as fan-curve.ps1's built-in ones):
     // backend auto (razer-cli, then LibreHardwareMonitor board fans, else monitor-only), CPU temp from LibreHardwareMonitor,
-    // no machine paths, no device id, no place (the hero then asks for a city; the room-temp floor stays off until one is set).
+    // no machine paths, no device id, no place (the hero then asks for a city; the room-temp floor stays off until one is set),
+    // and no ThrottleStop or HWiNFO key (those older CPU sources stay out of a new config).
     public static class FirstRun
     {
         public const string DefaultConfig = @"{
@@ -45,8 +46,7 @@ namespace FanCurveApp
                       5000
                   ]
               ],
-    ""cpuSource"":  ""lhm"",
-    ""hwinfoEnabled"":  false
+    ""cpuSource"":  ""lhm""
 }
 ";
 
@@ -63,19 +63,5 @@ namespace FanCurveApp
             catch { return false; }
         }
     }
-
-    // PawnIO: the kernel driver LibreHardwareMonitor needs to read the CPU temp. The app only checks for it (its service
-    // key) and links the official installer; it never installs a driver. env FANCURVE_PAWNIO_STUB=installed|missing for tests.
-    public static class PawnIo
-    {
-        public const string InstallUrl = "https://pawnio.eu/";
-
-        public static bool Installed()
-        {
-            var stub = Environment.GetEnvironmentVariable("FANCURVE_PAWNIO_STUB");
-            if (!string.IsNullOrEmpty(stub)) return stub == "installed";
-            try { using (var k = Microsoft.Win32.Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Services\PawnIO")) return k != null; }
-            catch { return false; }
-        }
-    }
+    // PawnIO (the CPU temp driver): see PawnIo.cs
 }

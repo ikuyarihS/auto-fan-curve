@@ -10,8 +10,9 @@ if ($Remove) {
     else { "no task $TaskName" }
     return
 }
-# a browser-downloaded zip marks every file (Mark-of-the-Web); clear it so the script and lhm\*.dll load
-Get-ChildItem -LiteralPath $PSScriptRoot -Recurse -File -Include '*.ps1', '*.dll', '*.exe' | Unblock-File
+# a browser-downloaded zip marks every file (Mark-of-the-Web); clear it on the .ps1, .dll and .exe files (this folder and
+# its subfolders, lhm\*.dll too) so they load. Filtered by extension: -Include does nothing with -LiteralPath in PS 5.1
+Get-ChildItem -LiteralPath $PSScriptRoot -Recurse -File | Where-Object { $_.Extension -in '.ps1', '.dll', '.exe' } | Unblock-File
 $script = Join-Path $PSScriptRoot 'fan-curve.ps1'
 $argLine = "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$script`""
 if ($Config) { $argLine += " -Config `"$((Resolve-Path -LiteralPath $Config).Path)`"" }

@@ -11,14 +11,16 @@
 # LibreHardwareMonitor; GPU temp only is the last resort. With hwinfoEnabled false HWiNFO64 is never started.
 # Usage: fan-curve.ps1 [-Once] [-DryRun]   (-Once/-DryRun never start, adopt or restart HWiNFO)
 #   -Config <path>   run on a config copy: the log and the ambient cache (ambient.json) go next to that copy
-#   -AmbientOnce     fetch room temp + humidity once (Open-Meteo), write the cache, log it and exit (0 ok, 1 failed)
+#   -AmbientOnce     fetch the outdoor temp once (Open-Meteo), write the cache, log the outdoor temp and exit (0 ok, 1 failed)
 #   -SimTemps "60,66,74"  test mode: simulated max(cpu,gpu) temp per poll, always dry-run, simulated clock (+SimStepSec
 #                    per poll, default intervalSec), no sleep, no sensors, no razer-cli, no network, no single-instance lock
-#   -SimAmbientC 32  test mode: simulated room temp (else the cached ambient.json next to the config is used, if any)
+#   -SimAmbientC 32  test mode: simulated outdoor temp (else the cached ambient.json next to the config is used, if any)
 #   -Generate        a starting curve from the fan backend's rpm range and the temp targets; with -DryRun printed only
 #   -Calibrate       steps the fan through its range and logs the steady temp per level; aborts past calibrateMaxC
+#                    or after calibrateNullMax (default 3) temp reads in a row with no temp (sensor loss)
+#   -RestoreAuto     puts the fan back in the backend's auto mode (the app runs it hidden after Turn off) and exits
 #   -Help            lists every switch and exits 0 (reads and writes nothing)
-param([switch]$Once, [switch]$DryRun, [string]$Config = '', [switch]$AmbientOnce, [string]$SimTemps = '', [int]$SimStepSec = 0, [string]$SimAmbientC = '', [switch]$Generate, [switch]$Calibrate, [switch]$Help)
+param([switch]$Once, [switch]$DryRun, [string]$Config = '', [switch]$AmbientOnce, [string]$SimTemps = '', [int]$SimStepSec = 0, [string]$SimAmbientC = '', [switch]$Generate, [switch]$Calibrate, [switch]$RestoreAuto, [switch]$Help)
 
 $ErrorActionPreference = 'Stop'
 if ($Help) {
@@ -29,13 +31,18 @@ Usage: powershell -NoProfile -ExecutionPolicy Bypass -File fan-curve.ps1 [switch
   -Once                  one poll, then exit (the fan is left as set)
   -DryRun                never write the fan; log what would be set
   -Config <path>         use this fan-curve.json; the log and ambient.json go next to it
-  -AmbientOnce           fetch outdoor temp + humidity once (Open-Meteo), write ambient.json, exit 0 ok / 1 failed
+  -AmbientOnce           fetch the outdoor temp once (Open-Meteo), write ambient.json, exit 0 ok / 1 failed
   -SimTemps "60,66,74"   test mode: simulated temps per poll ("cpu:gpu" pairs too, e.g. "80:72"), always dry-run
   -SimStepSec <s>        test mode: simulated seconds per poll (default intervalSec)
   -SimAmbientC <C>       test mode: simulated outdoor temp
   -Generate [-DryRun]    build a curve from the backend's rpm range and cpuTargetC/gpuTargetC; -DryRun prints it, writes nothing
   -Calibrate             step the fan from max to min rpm, hold each level (calibrateHoldSec), log the steady temp;
-                         aborts and restores auto when a temp reaches calibrateMaxC (default 90); exit 3 on abort
+                         aborts and restores auto when a temp reaches calibrateMaxC (default 90) or after
+                         calibrateNullMax (default 3) reads in a row with no temp (sensor loss); exit 3 on abort,
+                         exit 4 when another instance (the fan task) runs
+  -RestoreAuto           put the fan back in the backend's auto mode (onExit, as on a normal exit) and exit:
+                         0 done, 1 restore failed, 4 another fan-curve.ps1 holds the fan (the task, or a calibrate run)
+  -SimTemps "70,-"       a "-" token is a poll with no temp (sensor loss)
   -Help                  this list
 Config keys: app/README.md, section "Driving it from Claude Code / scripts".
 '@
@@ -125,8 +132,11 @@ function Write-Log([string]$msg) {
 $mutex = $null
 if (-not $Once -and -not $sim -and -not $AmbientOnce) {
     $created = $false
-    $mutex = New-Object System.Threading.Mutex($true, 'Global\RazerFanCurve', [ref]$created)
-    if (-not $created) { Write-Log 'another instance runs; exit'; exit 0 }
+    # env FANCURVE_TEST_MUTEX=<name>: tests use their own lock, never the live task's
+    $mutexName = if ($env:FANCURVE_TEST_MUTEX) { 'Global\FanCurveTest-' + $env:FANCURVE_TEST_MUTEX } else { 'Global\RazerFanCurve' }
+    $mutex = New-Object System.Threading.Mutex($true, $mutexName, [ref]$created)
+    # the loop (a second task start) exits 0; a one-shot -Calibrate or -RestoreAuto did not do its job: exit 4
+    if (-not $created) { Write-Log 'another instance runs; exit'; $mutex = $null; if ($Calibrate -or $RestoreAuto) { exit 4 }; exit 0 }
 }
 
 # ---- razer-cli (razer backend) ----
@@ -333,8 +343,34 @@ if (-not $sim -and -not $AmbientOnce) {
     } catch { Write-Log "LHM unavailable: $($_.Exception.Message)" }
     $script:pawnIo = Test-PawnIo
     if ($script:pawnIo) { Write-Log 'cpu driver: PawnIO installed' }
-    else { Write-Log 'cpu driver: PawnIO missing: LibreHardwareMonitor cannot read the CPU temp without it; install it from https://pawnio.eu (official installer), then restart the task' }
+    else { Write-Log 'cpu driver: PawnIO missing: LibreHardwareMonitor cannot read the CPU temp without it; click Install CPU temp driver in the app (official installer from https://pawnio.eu), then restart the task' }
     if (-not $razerOk) { Select-FanBackend -SkipRazer }
+}
+
+# -RestoreAuto: the app's Turn off stops the task (Stop-ScheduledTask ends the script, so its exit restore never runs),
+# then runs this hidden: the same Restore-FanOnExit the loop runs on exit (onExit "auto": the backend's auto mode)
+if ($RestoreAuto) {
+    $rc = 0
+    if ($DryRun) { Write-Log ("restore-auto: dry-run: would restore auto (fan backend {0})" -f $script:fan.name) }
+    else {
+        if ($script:fan.name -eq 'none' -and $backendPref -ne 'none') {
+            # the configured backend did not open (lhm needs admin, razer-cli missing): nothing was restored
+            if ($backendPref -eq 'auto') {
+                # auto found nothing writable from this process: a monitor-only PC has nothing to restore, but a task that
+                # drives the fan through LHM (admin) cannot be told apart from here, so report it unconfirmed
+                Write-Log 'restore-auto: restore failed: no fan control found from here (backend auto); a monitor-only PC has nothing to restore, LHM fan control needs admin'
+            }
+            else { Write-Log ("restore-auto: restore failed: fan backend {0} did not open (got none)" -f $backendPref) }
+            $rc = 1
+        }
+        else {
+            try { Restore-FanOnExit; Write-Log ("restore-auto: fan back to auto (fan backend {0})" -f $script:fan.name) }
+            catch { Write-Log "restore-auto: fan restore failed: $($_.Exception.Message)"; $rc = 1 }
+        }
+    }
+    if ($lhm) { try { $lhm.Close() } catch {} }
+    if ($mutex) { try { $mutex.ReleaseMutex() } catch {} }
+    exit $rc
 }
 
 # ---- CPU source selection ----
@@ -645,7 +681,7 @@ $rampOn = Get-CfgOn 'rampDownEnabled'
 $rampStep = [int]([math]::Max(100, [math]::Round((Get-CfgNum 'rampDownStep' 100) / 100.0, [MidpointRounding]::AwayFromZero) * 100))
 $rampEvery = [math]::Max(1, (Get-CfgNum 'rampDownEverySec' 15))
 # ambient floor: room above ambientBaseC raises minRpm by ambientRpmPerC per C (capped at maxRpm); unknown or older
-# than 2 h = no change. Humidity is logged and shown only: it never changes the fan.
+# than 2 h = no change. Humidity never changes the fan, so it is neither logged nor shown (ambient.json keeps the raw value).
 $ambOn = Get-CfgOn 'ambientEnabled'
 $ambBase = Get-CfgNum 'ambientBaseC' 25
 $ambPerC = [math]::Max(0, (Get-CfgNum 'ambientRpmPerC' 100))
@@ -698,7 +734,6 @@ $ambFetch = {
     $h = $null; if ($null -ne $r.current.relative_humidity_2m) { $h = [double]$r.current.relative_humidity_2m }
     [pscustomobject]@{ t = [double]$r.current.temperature_2m; h = $h }
 }
-function Format-Humidity($h) { if ($null -eq $h) { 'n/a' } else { '{0:N0}%' -f [double]$h } }
 function Set-AmbientFail([string]$msg) {
     # logged once until the next success; the next interval retries; a failure is never cached as a reading
     if (-not $script:ambFailed) { Write-Log "ambient fetch failed: $msg (retry every $ambEvery s; fan unchanged by ambient)" }
@@ -713,7 +748,8 @@ function Set-Ambient([double]$t, $h) {
         ($o | ConvertTo-Json) | Set-Content -LiteralPath $tmp -Encoding utf8
         Move-Item -LiteralPath $tmp -Destination $ambCachePath -Force
     } catch { Write-Log "ambient cache write failed: $($_.Exception.Message)" }
-    Write-Log ("ambient: room={0:N1} C humidity={1} (outdoor, {2}, {3},{4}; humidity does not change the fan)" -f $t, (Format-Humidity $h), $locName, $locLatQ.ToString($invC), $locLonQ.ToString($invC))
+    # the Open-Meteo OUTDOOR temp (it only nudges the Room (est.) estimate); humidity drives nothing, so it is not logged
+    Write-Log ("ambient: outdoor={0:N1} C (Open-Meteo, {1}, {2},{3})" -f $t, $locName, $locLatQ.ToString($invC), $locLonQ.ToString($invC))
 }
 function Read-AmbientCache {
     try {
@@ -798,11 +834,11 @@ $loopRpm = 0
 $hystHoldSec = [math]::Max(0.0, [math]::Min(600.0, [double](Get-CfgNum 'hysteresisHoldSec' 60)))
 $script:hystSince = $null
 $simList = @(); $simIdx = 0
-# a sim token is a cpu temp ("74") or a cpu:gpu pair ("74:68")
+# a sim token is a cpu temp ("74") or a cpu:gpu pair ("74:68"); "-" is a poll with no temp (sensor loss)
 if ($sim) {
     $simList = @($SimTemps -split '[,; ]+' | Where-Object { $_ } | ForEach-Object {
         $p = $_ -split ':'
-        @{ c = [double]::Parse($p[0], $invC); g = $(if ($p.Count -gt 1 -and $p[1] -ne '') { [double]::Parse($p[1], $invC) } else { $null }) }
+        @{ c = $(if ($p[0] -eq '-') { $null } else { [double]::Parse($p[0], $invC) }); g = $(if ($p.Count -gt 1 -and $p[1] -ne '' -and $p[1] -ne '-') { [double]::Parse($p[1], $invC) } else { $null }) }
     })
 }
 $simStep = if ($SimStepSec -gt 0) { $SimStepSec } else { [math]::Max(1, [int]$cfg.intervalSec) }
@@ -836,9 +872,11 @@ Write-Log ("mode: {0}{1}; ambient floor uses the indoor estimate (room {2} C, ou
 
 # -Calibrate: the fan from maxRpm down to minRpm of the backend in 5 levels, each held calibrateHoldSec (default 60 s),
 # the steady max(cpu, gpu) temp logged per level. A temp at or above calibrateMaxC (default 90) aborts at once; the fan
-# goes back to auto (onExit) on abort, on finish and on any error. Under -SimTemps one simulated temp per level.
+# goes back to auto (onExit) on abort, on finish and on any error. Sensor loss: calibrateNullMax (default 3) reads in a
+# row with no CPU and no GPU temp abort the same way (exit 3). Under -SimTemps one simulated temp per level ("-" = none).
 if ($Calibrate) {
     $capC = Get-CfgNum 'calibrateMaxC' 90
+    $nullMax = [math]::Max(1, [int](Get-CfgNum 'calibrateNullMax' 3)); $nullRun = 0
     $holdSec = [math]::Max(5, (Get-CfgNum 'calibrateHoldSec' 60))
     $levels = @(); for ($i = 0; $i -le 4; $i++) { $levels += Get-ValidRpm ($script:fanMax - ($script:fanMax - $script:fanMin) * $i / 4.0) }
     Write-Log ("calibrate: backend {0}, levels {1} rpm, hold {2} s, safety cap {3} C" -f $script:fan.name, ($levels -join ','), $holdSec, $capC)
@@ -849,19 +887,25 @@ if ($Calibrate) {
             Set-FanRpm $lv $true
             $end = (Get-Now).AddSeconds($holdSec); $last = $null
             do {
-                $tt = $null
+                $tt = $null; $read = $true
                 if ($sim) {
                     if ($calIdx -lt $simList.Count) { $s0 = $simList[$calIdx]; $tt = (@($s0.c, $s0.g) | Where-Object { $null -ne $_ } | Measure-Object -Maximum).Maximum; $calIdx++ }
+                    else { $read = $false }
                     $script:simNow = $script:simNow.AddSeconds($holdSec)
                 } else {
                     Start-Sleep -Seconds ([math]::Max(1, [int]$cfg.intervalSec))
                     $c1 = Get-CpuTemp; $g1 = if ($null -ne $script:gpuFromLog) { $script:gpuFromLog } else { Get-GpuTemp }
                     $tt = (@($c1, $g1) | Where-Object { $null -ne $_ } | Measure-Object -Maximum).Maximum
                 }
+                if ($read -and $null -eq $tt) {
+                    $nullRun++
+                    Write-Log ("calibrate: no temp at {0} rpm ({1} of {2} in a row)" -f $lv, $nullRun, $nullMax)
+                    if ($nullRun -ge $nullMax) { $abort = "sensor loss: no temp in $nullRun reads in a row at $lv rpm"; break }
+                } elseif ($null -ne $tt) { $nullRun = 0 }
                 if ($null -ne $tt -and [double]$tt -ge $capC) { $abort = "temp $tt C at $lv rpm reached the safety cap $capC C"; break }
                 if ($null -ne $tt) { $last = [double]$tt }
             } while (-not $sim -and (Get-Now) -lt $end)
-            if ($abort -or ($sim -and $null -eq $last)) { break }
+            if ($abort -or ($sim -and $calIdx -ge $simList.Count -and $null -eq $last)) { break }
             if ($null -ne $last) { $res += , @($lv, $last); Write-Log ("calibrate: {0} rpm -> steady {1:N1} C" -f $lv, $last) }
         }
     } catch { $abort = "error: $($_.Exception.Message)" }

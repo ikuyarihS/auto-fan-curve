@@ -12,6 +12,7 @@ namespace FanCurveApp
     //                                    saving never restarts the RazerFanCurve task)
     // FanCurveApp.exe --tray             start hidden in the tray, no window (the Start with Windows entry uses it)
     // A second launch shows the running window (signal on Local\FanCurveApp.Show) and exits.
+    // An unknown leading option (FanCurveApp.exe --bogus) prints a one-line usage error and exits 2: no window, no signal.
     //   --render <png> [--config <json>] [--theme dark|light|system] [--width <px>]   the window drawn offscreen, never shown
     //   --startup state|on|off [--exe <path>]   the Start with Windows entry (HKCU Run key, value FanCurveApp)
     //   --run-key <HKCU\Software\FanCurveAppTest\...>   tests only: use that key instead of the Run key
@@ -51,6 +52,10 @@ namespace FanCurveApp
                 if (File.Exists(Path.Combine(up.FullName, "fan-curve.ps1"))) return Path.Combine(up.FullName, "fan-curve.json");
             return Path.Combine(AppContext.BaseDirectory, "fan-curve.json");
         }
+
+        // the leading options the window path accepts
+        static bool WindowOption(string a) =>
+            a == "--config" || string.Equals(a, "--tray", StringComparison.OrdinalIgnoreCase) || a == "--run-key" || a.StartsWith("--run-key=", StringComparison.Ordinal);
 
         // the config the RazerFanCurve task runs with (the one found next to the app); a --config copy is not it
         public static bool IsLiveConfig(string cfg)
@@ -98,11 +103,17 @@ namespace FanCurveApp
                 case "--preset": return args.Length > 1 && args[1] == "apply" ? ReactiveCli.ApplyPreset(args) : CliPreset(args);
                 case "--location": return ReactiveCli.Location(args, cfg);
                 case "--tail": return CliTail(args.Length > 1 && !args[1].StartsWith("--") ? args[1] : cfg);
-                case "--task": return CliTask(args.Length > 1 ? args[1] : "state");
+                case "--task": return CliTask(args.Length > 1 ? args[1] : "state", cfg);
+                case "--driver": return PawnIo.Cli(args, cfg);
                 case "--smoke": return Smoke(cfg);
                 case "--render": NewApp(); return MainWindow.Cli(args, cfg);
                 case "--startup": return MainWindow.Cli(args, cfg);
             }
+            // the window path takes only --config <json>, --tray and the tests' --run-key: any other leading argument (an
+            // unknown option or a bare word / path; the app takes no positional argument) is a usage error (rc 2) that never
+            // opens the window and never signals the running copy
+            if (mode.Length > 0 && !WindowOption(mode))
+            { Console.Error.WriteLine("unknown option " + mode + ": usage FanCurveApp.exe [--config <json>] [--tray] | <command> (--help lists them)"); return 2; }
             if (!MainWindow.UseRunKeyArg(args)) { Console.Error.WriteLine(@"--run-key must name a key under HKCU\Software\FanCurveAppTest"); return 2; }
             using (var mutex = new Mutex(true, @"Local\FanCurveApp", out bool first))
             using (var show = new EventWaitHandle(false, EventResetMode.AutoReset, @"Local\FanCurveApp.Show"))
@@ -164,10 +175,13 @@ Test:
                                    draw offscreen, never shown (--live: chart temp and actual rpm for tests)
   --smoke [--config <json>]        build the window without showing it
 Run:
-  --task state|start|stop|restart  the fan-curve scheduled task
+  --task state|start|stop|restart  the fan-curve scheduled task (stop puts the fan back in auto)
+  --task restore-auto [--config <json>]   only the fan back to auto (fan-curve.ps1 -RestoreAuto, hidden)
   --startup state|on|off [--exe <path>]   the Start with Windows entry
   --update check|<...>             GitHub Releases update check
-Script (fan-curve.ps1 -Help lists its switches): -Once -DryRun -Config -AmbientOnce -SimTemps -Generate -Calibrate
+  --driver check|verify <file>|fetch   the CPU temp driver (PawnIO): installed/latest version and the button the window
+                                   shows; the installer's signature; download + signature check (never runs it)
+Script (fan-curve.ps1 -Help lists its switches): -Once -DryRun -Config -AmbientOnce -SimTemps -Generate -Calibrate -RestoreAuto
 Config keys: app/README.md, section ""Driving it from Claude Code / scripts"".";
 
         // a config path given right after the command, else the default config
@@ -323,22 +337,28 @@ Config keys: app/README.md, section ""Driving it from Claude Code / scripts"".";
             Console.WriteLine(r == null ? "reading none" : $"reading cpu={r.Cpu} gpu={r.Gpu} avg={r.Avg} rpm={r.Rpm} time={r.Time}" + (r.State.Length > 0 ? " state=" + r.State : ""));
             var s = v.Source;
             Console.WriteLine($"source now={s.Now} at={s.At} was={s.Was} pref={s.Pref} hwinfo={s.HwInfo} stopped={(s.Stopped ? "true" : "false")}");
-            Console.WriteLine("last " + v.LastLine);
+            Console.WriteLine("last " + LogText.NoHumidity(v.LastLine));
             Console.WriteLine("watchlog " + Path.GetFileName(v.WatchPath));
             foreach (var l in v.Watch) Console.WriteLine("watch " + l);
             return 0;
         }
 
-        static int CliTask(string verb)
+        static int CliTask(string verb, string cfg)
         {
             TaskState st;
             switch (verb)
             {
+                case "restore-auto":
+                    {
+                        var err = TaskControl.RestoreAuto(cfg);
+                        Console.WriteLine(err == null ? "restored auto" : "restore failed: " + err);
+                        return err == null ? 0 : 4;
+                    }
                 case "state": st = TaskControl.Query(); break;
                 case "start": st = TaskControl.Start(); break;
                 case "stop": st = TaskControl.Stop(); break;
                 case "restart": st = TaskControl.Restart(); break;
-                default: Console.Error.WriteLine("usage: --task state|start|stop|restart"); return 2;
+                default: Console.Error.WriteLine("usage: --task state|start|stop|restart|restore-auto"); return 2;
             }
             Console.WriteLine(st.State + (st.Detail.Length > 0 ? " " + st.Detail : ""));
             return st.State == "NotFound" ? 5 : st.State == "Error" || st.State == "Unknown" ? 4 : 0;
