@@ -76,8 +76,8 @@ namespace FanCurveApp
                     {
                         case "missing":
                             return (LhmCpu
-                                    ? "CPU temp driver (PawnIO): not installed. LibreHardwareMonitor needs it for the CPU temp; until then the fan follows the GPU temp only."
-                                    : "CPU temp driver (PawnIO): not installed. With it the app reads the CPU temp itself (LibreHardwareMonitor); until then the older CPU source in fan-curve.json is used.")
+                                    ? "CPU temp driver (PawnIO): not installed. Needed: your CPU temp comes from LibreHardwareMonitor (no ThrottleStop or HWiNFO source), so until it is installed the fan follows the GPU temp only."
+                                    : "CPU temp driver (PawnIO): not installed. Optional: your older CPU source (ThrottleStop or HWiNFO) gives the CPU temp, so the fan already works; the driver only lets the app read it itself (LibreHardwareMonitor).")
                                 + (Latest?.Version != null ? $" Latest {V(Latest.Version)}." : err);
                         case "older": return $"CPU temp driver (PawnIO) {V(InstalledVersion)} installed, {V(Latest.Version)} is out.";
                         case "current": return $"CPU temp driver {V(InstalledVersion)} (latest)";

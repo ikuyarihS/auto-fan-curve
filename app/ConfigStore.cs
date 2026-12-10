@@ -117,6 +117,7 @@ namespace FanCurveApp
         public static readonly ReactiveField[] Fields =
         {
             new ReactiveField("riseC", "boostEnabled", "Rise", "°C", 1, 10, 1, 2, "Temp jump between two polls that starts a boost."),
+            new ReactiveField("boostMinTempC", "boostEnabled", "Boost from", "°C", 40, 100, 1, 65, "The boost starts only when the averaged temp is at or above this."),
             new ReactiveField("boostRpm", "boostEnabled", "Boost", "rpm", 0, 3000, 100, 400, "Extra rpm on top of the curve while boosting."),
             new ReactiveField("boostHoldSec", "boostEnabled", "Hold", "s", 0, 120, 1, 15, "How long a boost lasts after the last jump."),
             new ReactiveField("rampDownStep", "rampDownEnabled", "Step", "rpm", 100, 1000, 100, 100, "Largest fan drop per step on the way down."),
@@ -649,6 +650,7 @@ namespace FanCurveApp
             ["hysteresisHoldSec"] = "fan stays high too long after load (lower)",
             ["verifyEveryLoops"] = "razer: another tool keeps taking the fan (lower); lhm: none, fix GCC's fan profile (section 2)",
             ["riseC"] = "boost fires too often (raise), load gets hot before the fan reacts (lower)",
+            ["boostMinTempC"] = "boost noise at idle or light load (raise), warm load gets hot before the fan reacts (lower)",
             ["boostRpm"] = "spikes reach the hot band (raise), boost too loud (lower)",
             ["boostHoldSec"] = "short bursts of noise (lower)",
             ["rampDownStep"] = "fan stays loud long after load (raise)",

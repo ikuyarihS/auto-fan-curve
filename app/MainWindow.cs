@@ -127,6 +127,24 @@ namespace FanCurveApp
         bool startDetected;
         // --render --expand: the Settings section drawn open (tests and screenshots only)
         public static bool RenderExpand;
+        // --render without --expand draws the dashboard view; with it, the Settings side panel open (app/DESIGN.md, Layout)
+        public static bool RenderDashboard;
+        // the two views of the window and their buttons; the update Install button, the running update check and (for
+        // --update-ui) the trail of every update status text
+        ScrollViewer dashView, settingsView; bool settingsShown;
+        readonly Button settingsBtn = new Button(), backBtn = new Button(), installBtn = new Button();
+        Task<UpdateService.Release> updateCheck;
+        List<string> updateTrail;
+        // the Settings panel (app/DESIGN.md, Layout): a right side panel beside (push) or over (overlay) the dashboard, its
+        // slide, the scrim under it when it overlays, the width it added to the window (taken back on close), and its sections
+        Border panelBorder, scrim; Grid viewsGrid; readonly TranslateTransform panelSlide = new TranslateTransform();
+        bool panelPush; double widened;
+        readonly List<StackPanel> sections = new List<StackPanel>(); readonly List<Button> sectionBtns = new List<Button>();
+        static readonly string[] SectionNames = { "Curve", "Fan task", "Tuning", "Driver", "About" }, SectionKeys = { "curve", "task", "tuning", "driver", "about" };
+        // Segoe Fluent Icons: AreaChart, PowerButton, Equalizer, Component, Info
+        static readonly string[] SectionGlyphs = { "", "", "", "", "" };
+        // --render --section <key>: only that Settings section drawn; --render --width: the page width the panel sizes from
+        public static string RenderSection; public static double RenderWidth;
         // the curve chart, the task state dot and the Start with Windows checkbox (HKCU Run key)
         readonly Canvas chart = new Canvas { ClipToBounds = true, Height = 240 };
         // the ACTUAL fan rpm (last log reading) drawn as its own marker next to the curve value at the live temp, and the
@@ -134,10 +152,14 @@ namespace FanCurveApp
         int? liveRpm;
         readonly TextBlock whyText = new TextBlock { TextWrapping = TextWrapping.Wrap, FontSize = Tokens.TextBody, Margin = new Thickness(0, Tokens.S2, 0, 0), Visibility = Visibility.Collapsed };
         readonly SH.Ellipse stateDot = new SH.Ellipse { Width = 10, Height = 10 };
-        // the state pill around the dot: one friendly word per task state (On, Off, Queued, Not installed, Error, Unknown),
-        // never the raw TaskState name, on a tint of the state colour (PillWord)
+        // the state word store (On, Off, Queued, Not installed, Error, Unknown; PillWord): the dashboard shows the state as the
+        // round power toggle, these stay for the tray and the Settings task line
         readonly Border pill = new Border();
         readonly TextBlock pillText = new TextBlock();
+        // the dashboard power toggle parts (toggleBtn's content): ring, glyph and the accent glow shown when on
+        readonly SH.Ellipse powerRing = new SH.Ellipse();
+        readonly TextBlock powerGlyph = new TextBlock();
+        readonly System.Windows.Media.Effects.DropShadowEffect powerGlow = new System.Windows.Media.Effects.DropShadowEffect();
         readonly CheckBox startupBox = new CheckBox();
         readonly TextBlock startupText = Small();
         FrameworkElement page;
@@ -180,6 +202,12 @@ namespace FanCurveApp
             Title = "Fan Curve"; try { using (var ic = MakeIcon()) Icon = System.Windows.Interop.Imaging.CreateBitmapSourceFromHIcon(ic.Handle, System.Windows.Int32Rect.Empty, System.Windows.Media.Imaging.BitmapSizeOptions.FromEmptyOptions()); } catch { } Width = 620; Height = 860; MinWidth = 480; MinHeight = 400;
             FontFamily = new FontFamily("Segoe UI Variable Text, Segoe UI");
             Content = BuildUi();
+            // the headless checks (--ui-probe, --smoke) drive the Settings controls, so headless starts in Settings, except a
+            // --render without --expand (the dashboard); the window opens on the dashboard
+            ShowSection(RenderSection != null ? Math.Max(0, Array.IndexOf(SectionKeys, RenderSection)) : headless ? -1 : 0);
+            ShowView(headless && !RenderDashboard);
+            SourceInitialized += (s, e) => UseMica();
+            PreviewKeyDown += (s, e) => { if (e.Key == Key.Escape && settingsShown) { ShowView(false); e.Handled = true; } };
             LoadConfig();
             RefreshLogs();
             SyncStartup();
@@ -342,7 +370,8 @@ namespace FanCurveApp
             // CP-31 arc gauge: a 270 degree track, the value arc over it (its share of the value's range, UpdateDials) in the
             // band colour (bound to the number's colour, so the band, its colour and its cue word keep one source), the number
             // and its unit in the centre, the label and the cue word under the dial; the dial shrinks, never clips (DownOnly)
-            double dd = primary ? Tokens.DialHero : Tokens.DialStat;
+            // one dial size (dial.stat) for all five cards, Room included
+            double dd = Tokens.DialStat;
             var vb = new Viewbox { Child = value, Stretch = Stretch.Uniform, StretchDirection = StretchDirection.DownOnly, HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(Tokens.DialStroke + Tokens.S2) };
             var track = new SH.Path { Data = ArcGeometry(dd, 1), StrokeThickness = Tokens.DialStroke, StrokeStartLineCap = PenLineCap.Round, StrokeEndLineCap = PenLineCap.Round };
             track.SetResourceReference(SH.Shape.StrokeProperty, "ControlStrokeColorDefaultBrush");
@@ -369,7 +398,7 @@ namespace FanCurveApp
         // equal cards that wrap: as many equal columns (8 px gaps) as fit at StatMinCard px each, the rest wrap to the next
         // row (8 px apart), so no card and no value meets another at any window width (each value also scales down inside
         // its own card, StatCard)
-        const double StatMinCard = 150;
+        const double StatMinCard = Tokens.CardMin;
         static Panel StatRow(params Border[] cards)
         {
             var g = new StatGrid();
@@ -380,16 +409,24 @@ namespace FanCurveApp
         sealed class StatGrid : Panel
         {
             const double Gap = 8;
+            // only the shown cards take a slot (Room (est.) hides with the Room-temp floor off, leaving no gap)
+            List<UIElement> Shown() => InternalChildren.Cast<UIElement>().Where(e => e.Visibility != Visibility.Collapsed).ToList();
+            // even wrap: as many columns as fit at card.min, then the fewest rows those need, then the fewest columns that
+            // still hold every card in those rows (5 fit: one row; 3 or 4 fit: 3+2; 2 fit: 2+2+1), every card one width
             int Cols(double w)
             {
-                int n = InternalChildren.Count;
+                int n = Shown().Count;
                 if (n == 0 || double.IsInfinity(w)) return Math.Max(1, n);
-                return Math.Max(1, Math.Min(n, (int)Math.Floor((w + Gap) / (StatMinCard + Gap))));
+                int fit = Math.Max(1, Math.Min(n, (int)Math.Floor((w + Gap) / (StatMinCard + Gap))));
+                int rows = (n + fit - 1) / fit;
+                return (n + rows - 1) / rows;
             }
             double[] RowHeights(int c)
             {
-                int n = InternalChildren.Count; var h = new double[(n + c - 1) / c];
-                for (int i = 0; i < n; i++) h[i / c] = Math.Max(h[i / c], InternalChildren[i].DesiredSize.Height);
+                // one height for every row (the tallest card), so a wrapped card is never shorter than the others
+                var s = Shown(); int n = s.Count; var h = new double[Math.Max(1, (n + c - 1) / c)];
+                double tall = s.Count > 0 ? s.Max(e => e.DesiredSize.Height) : 0;
+                for (int i = 0; i < h.Length; i++) h[i] = tall;
                 return h;
             }
             protected override Size MeasureOverride(Size avail)
@@ -403,7 +440,9 @@ namespace FanCurveApp
             }
             protected override Size ArrangeOverride(Size final)
             {
-                int n = InternalChildren.Count; if (n == 0) return final;
+                var s = Shown(); int n = s.Count;
+                foreach (UIElement e in InternalChildren) if (e.Visibility == Visibility.Collapsed) e.Arrange(new Rect(0, 0, 0, 0));
+                if (n == 0) return final;
                 int c = Cols(final.Width);
                 double cw = Math.Max(0, (final.Width - Gap * (c - 1)) / c), y = 0;
                 var rows = RowHeights(c);
@@ -411,7 +450,10 @@ namespace FanCurveApp
                 {
                     int r = i / c, k = i % c;
                     if (k == 0 && r > 0) y += rows[r - 1] + Gap;
-                    InternalChildren[i].Arrange(new Rect(k * (cw + Gap), y, cw, rows[r]));
+                    // a short last row is centred, so its cards never sit beside empty space on one side
+                    int inRow = Math.Min(c, n - r * c);
+                    double x0 = (c - inRow) * (cw + Gap) / 2;
+                    s[i].Arrange(new Rect(x0 + k * (cw + Gap), y, cw, rows[r]));
                 }
                 return final;
             }
@@ -452,18 +494,59 @@ namespace FanCurveApp
             }
         }
 
+        // --render: every shown settings and reactive number box (its x, its row's height, its label, the steppers inside it,
+        // the range hint shown or not), each reactive switch, the panel (push or overlay) and which section shows, into
+        // <png>.form.json for the form-grid and panel probes (app/DESIGN.md, Layout)
+        void WriteFormBounds(FrameworkElement root, string path)
+        {
+            bool Shown(DependencyObject e)
+            {
+                if (!(e is Visual v) || !v.IsDescendantOf(root)) return false;
+                for (var p = e; p != null; p = VisualTreeHelper.GetParent(p))
+                    if (p is UIElement u && u.Visibility != Visibility.Visible) return false;
+                return true;
+            }
+            double[] R(FrameworkElement e)
+            {
+                if (e == null || !Shown(e)) return null;
+                var r = e.TransformToAncestor(root).TransformBounds(new Rect(0, 0, e.ActualWidth, e.ActualHeight));
+                return new[] { Math.Round(r.X, 2), Math.Round(r.Y, 2), Math.Round(r.Width, 2), Math.Round(r.Height, 2) };
+            }
+            var all = sliders.Where(kv => kv.Value is NumberBox nb && !nb.Compact).Select(kv => (Key: kv.Key, Box: (NumberBox)kv.Value, Sub: false))
+                .Concat(reNum.Select(kv => (Key: "$." + kv.Key, Box: kv.Value, Sub: true)))
+                .Where(t => Shown(t.Box)).ToList();
+            var boxes = all.Select(t =>
+            {
+                var row = VisualTreeHelper.GetParent(t.Box) as FrameworkElement;
+                var lab = (row as Panel)?.Children.OfType<TextBlock>().FirstOrDefault();
+                return new { key = t.Key, sub = t.Sub, box = R(t.Box), row = R(row), label = R(lab), spin = R(t.Box.SpinHost), hint = t.Box.HintShown, enabled = t.Box.IsEnabled };
+            }).ToList();
+            var o = new
+            {
+                open = settingsShown, mode = panelPush ? "push" : "overlay", panel = R(panelBorder), dash = R(dashView),
+                sections = sections.Select((s, i) => new { key = SectionKeys[i], shown = Shown(s) }).ToArray(),
+                srcNote = (srcNoteRef as TextBlock)?.Text ?? "",
+                boxes,
+                switches = reSwitch.Where(kv => Shown(kv.Value)).Select(kv => new { key = kv.Key, box = R(kv.Value) }).ToList(),
+            };
+            File.WriteAllText(path, System.Text.Json.JsonSerializer.Serialize(o));
+        }
+
         // --render: the bounds of every stat card, its label and its value (after any scale-down), relative to the page,
         // for the overlap probe; also the room group's caption
         void WriteStatBounds(FrameworkElement root, string path, int width)
         {
             double[] R(FrameworkElement e)
             {
+                // an element of the view not drawn (the dashboard under --expand, Settings without it) is not under root
+                if (!e.IsDescendantOf(root)) return new double[] { 0, 0, 0, 0 };
                 var r = e.TransformToAncestor(root).TransformBounds(new Rect(0, 0, e.ActualWidth, e.ActualHeight));
                 return new[] { Math.Round(r.X, 2), Math.Round(r.Y, 2), Math.Round(r.Width, 2), Math.Round(r.Height, 2) };
             }
             // a hidden card (Room (est.) while the Room-temp floor is off) is not on the page, so it is not listed
             bool shown(DependencyObject e)
             {
+                if (e is Visual ve && !ve.IsDescendantOf(root)) return false;
                 for (var p = e; p != null; p = VisualTreeHelper.GetParent(p))
                     if (p is UIElement u && u.Visibility != Visibility.Visible) return false;
                 return true;
@@ -547,37 +630,154 @@ namespace FanCurveApp
 
         // updates (GitHub Releases, the RecBox flow): UpdateService reads releases/latest at start and on the button; a newer release shows its version
         // and Update now (download, swap the folder, restart); a build from source opens the release page instead
+        // v1.0.0 "dead button": the start check set the button disabled and wrote nothing until it ended, and it used the
+        // download's HttpClient (5 minute timeout), so a slow or stalled releases/latest request left a greyed button next
+        // to the plain "Version 1.0.0" line and a click did nothing. Now no check disables the button, every check writes
+        // "Checking..." at once, a click during a running check joins it, the check times out after
+        // UpdateService.CheckTimeoutSec, and every outcome writes one line: "Up to date (v)", "Update available: v" with
+        // the Install button, or "Could not check: <reason>".
         async Task CheckUpdates(bool manual)
         {
-            updateBtn.IsEnabled = false;
-            if (manual) updateText.Text = "Checking GitHub Releases...";
+            UpdStatus("Checking...");
             try
             {
-                var r = await UpdateService.CheckAsync();
+                if (updateCheck == null || updateCheck.IsCompleted) updateCheck = UpdateService.CheckAsync();
+                var r = await updateCheck;
+                if (r.Version == null) throw new InvalidDataException("the latest release names no version (tag " + (r.Tag.Length > 0 ? r.Tag : "none") + ")");
                 if (UpdateService.IsNewer(r))
                 {
                     pendingUpdate = r;
-                    updateText.Text = $"Version {r.Version} is out (you have {UpdateService.Current}).";
-                    SetIconContent(updateBtn, GlyphDownload, UpdateService.InstallDir() != null ? "Update now" : "Open release page");
+                    installBtn.Visibility = Visibility.Visible;
+                    installBtn.ToolTip = UpdateService.InstallDir() != null ? "Download the release zip, swap the install folder and restart the app"
+                        : "This copy was built from source: Install opens the release page";
+                    AutomationProperties.SetName(installBtn, "Install " + r.Version);
+                    UpdStatus($"Update available: {r.Version}");
                 }
-                else updateText.Text = $"Version {UpdateService.Current}, up to date (checked {DateTime.Now:HH:mm}).";
+                else
+                {
+                    pendingUpdate = null; installBtn.Visibility = Visibility.Collapsed;
+                    UpdStatus($"Up to date ({UpdateService.Current})");
+                }
             }
-            catch (Exception e) { updateText.Text = $"Version {UpdateService.Current}. Update check failed: {e.Message}"; }
-            finally { updateBtn.IsEnabled = true; }
+            catch (Exception e) { UpdStatus("Could not check: " + UpdateService.Reason(e)); }
         }
 
-        async Task UpdateClick()
+        // the update status line (and, for --update-ui, the trail of every text it showed)
+        void UpdStatus(string s) { updateText.Text = s; updateTrail?.Add(s); }
+
+        // the Settings panel (app/DESIGN.md, Layout; Z-22, K-1, A-8): false = closed, true = open on the right. The dashboard
+        // always stays visible: the panel pushes it when the page keeps dash.min beside the panel (the window first widens by
+        // the panel when the work area has room), else it overlays the dashboard over a scrim; it slides in over motion.panel
+        void ShowView(bool settings)
+        {
+            settingsShown = settings;
+            if (dashView == null || settingsView == null || panelBorder == null) return;
+            if (headless && RenderWidth <= 0)
+            {
+                // headless checks with no render width (--ui-probe, --smoke, --update-ui) drive the Settings controls at the
+                // page width: the panel spans the page over the dashboard
+                Grid.SetColumn(panelBorder, 0); Grid.SetColumnSpan(panelBorder, 2); panelBorder.Width = double.NaN;
+                panelBorder.HorizontalAlignment = HorizontalAlignment.Stretch; panelBorder.BorderThickness = new Thickness(0);
+                panelBorder.Visibility = settings ? Visibility.Visible : Visibility.Collapsed;
+                PaintPanel(renderDark ?? WindowThemeDark());
+                return;
+            }
+            if (settings)
+            {
+                if (!headless && IsLoaded && WindowState == WindowState.Normal && widened == 0)
+                {
+                    double w = viewsGrid.ActualWidth, p0 = PanelWidth(w), add = PanelWidth(w + p0);
+                    if (w - p0 < Tokens.DashMin && Left + ActualWidth + add <= SystemParameters.WorkArea.Right) { widened = add; Width = ActualWidth + add; }
+                }
+                LayoutPanel();
+                panelBorder.Visibility = Visibility.Visible;
+                if (!headless && IsLoaded) Slide(true);
+                if (IsLoaded) backBtn.Focus();
+            }
+            else
+            {
+                if (widened > 0) { Width = Math.Max(MinWidth, ActualWidth - widened); widened = 0; }
+                if (!headless && IsLoaded) Slide(false);
+                else { panelBorder.Visibility = Visibility.Collapsed; scrim.Visibility = Visibility.Collapsed; }
+                if (IsLoaded) settingsBtn.Focus();
+            }
+        }
+
+        // panel width (Z-22): 40% of the page, never under panel.min or over panel.max
+        static double PanelWidth(double w) => Math.Max(Tokens.PanelMin, Math.Min(Tokens.PanelMax, Math.Round(w * Tokens.PanelShare)));
+
+        // push when the dashboard keeps dash.min beside the panel, else overlay (scrim and elevation, A-8: on the overlay only)
+        void LayoutPanel()
+        {
+            if (panelBorder == null || (headless && RenderWidth <= 0)) return;
+            double w = headless ? RenderWidth : viewsGrid.ActualWidth;
+            if (w <= 0) w = Width;
+            double p = PanelWidth(w);
+            panelPush = w - p >= Tokens.DashMin;
+            panelBorder.Width = p; panelBorder.HorizontalAlignment = HorizontalAlignment.Right;
+            panelBorder.BorderThickness = new Thickness(1, 0, 0, 0);
+            Grid.SetColumn(panelBorder, panelPush ? 1 : 0); Grid.SetColumnSpan(panelBorder, panelPush ? 1 : 2);
+            panelBorder.Effect = panelPush ? null : new System.Windows.Media.Effects.DropShadowEffect { BlurRadius = Tokens.S6, ShadowDepth = 0, Opacity = 0.3 };
+            scrim.Visibility = settingsShown && !panelPush && !headless ? Visibility.Visible : Visibility.Collapsed;
+            PaintPanel(renderDark ?? WindowThemeDark());
+        }
+
+        // the panel fill, one layer above the page (Tokens.PanelDark / PanelLight); --render calls it after its theme is set
+        public void PaintPanel(bool dark)
+        {
+            if (panelBorder != null) panelBorder.Background = new SolidColorBrush(dark ? Tokens.PanelDark : Tokens.PanelLight);
+        }
+
+        // K-1: slide in from the right over motion.panel, ease-out; reduced motion (Windows animations off): fade only
+        void Slide(bool open)
+        {
+            double p = panelBorder.Width > 0 ? panelBorder.Width : Tokens.PanelMin;
+            var ms = TimeSpan.FromMilliseconds(Tokens.MotionPanelMs);
+            var ease = new System.Windows.Media.Animation.CubicEase { EasingMode = System.Windows.Media.Animation.EasingMode.EaseOut };
+            if (SystemParameters.ClientAreaAnimation)
+                panelSlide.BeginAnimation(TranslateTransform.XProperty, new System.Windows.Media.Animation.DoubleAnimation(open ? p : 0, open ? 0 : p, ms) { EasingFunction = ease });
+            else { panelSlide.BeginAnimation(TranslateTransform.XProperty, null); panelSlide.X = 0; }
+            var fade = new System.Windows.Media.Animation.DoubleAnimation(open ? 0 : 1, open ? 1 : 0, ms) { EasingFunction = ease };
+            if (!open) fade.Completed += (s, e) => { if (!settingsShown) { panelBorder.Visibility = Visibility.Collapsed; scrim.Visibility = Visibility.Collapsed; } };
+            panelBorder.BeginAnimation(OpacityProperty, fade);
+        }
+
+        // one section of the panel at a time (segmented header); -1 = every section (headless checks with no --section)
+        void ShowSection(int i)
+        {
+            for (int k = 0; k < sections.Count && k < sectionBtns.Count; k++)
+            {
+                sections[k].Visibility = i < 0 || k == i ? Visibility.Visible : Visibility.Collapsed;
+                var b = sectionBtns[k];
+                if (k == i) { b.SetResourceReference(Control.BorderBrushProperty, "TextFillColorPrimaryBrush"); b.SetResourceReference(Control.BackgroundProperty, "SubtleFillColorSecondaryBrush"); }
+                else { b.BorderBrush = System.Windows.Media.Brushes.Transparent; b.Background = System.Windows.Media.Brushes.Transparent; }
+            }
+        }
+
+        // Mica backdrop (Windows 11 22H2 and later: DWMWA_SYSTEMBACKDROP_TYPE 38 = 2) on the frame and title bar; the page keeps
+        // its opaque theme fill so every text stays at 4.5:1; older Windows ignores it
+        [System.Runtime.InteropServices.DllImport("dwmapi.dll", EntryPoint = "DwmSetWindowAttribute")]
+        static extern int DwmSetAttr(IntPtr hwnd, int attr, ref int value, int size);
+        void UseMica()
+        {
+            try { int v = 2; DwmSetAttr(new System.Windows.Interop.WindowInteropHelper(this).Handle, 38, ref v, sizeof(int)); } catch { }
+        }
+
+        // Check for updates: always a fresh check (the Install button acts on a found release)
+        Task UpdateClick() => CheckUpdates(true);
+
+        async Task InstallClick()
         {
             if (pendingUpdate == null) { await CheckUpdates(true); return; }
-            if (UpdateService.InstallDir() == null) { OpenLink(pendingUpdate.Page); return; }
-            updateBtn.IsEnabled = false;
+            if (UpdateService.InstallDir() == null) { OpenLink(pendingUpdate.Page); UpdStatus($"Update available: {pendingUpdate.Version} (opened the release page)"); return; }
+            installBtn.IsEnabled = false;
             try
             {
-                var err = await UpdateService.DownloadAndSwapAsync(pendingUpdate, new Progress<string>(m => updateText.Text = m));
-                if (err != null) { updateText.Text = "Update failed: " + err; updateBtn.IsEnabled = true; return; }
+                var err = await UpdateService.DownloadAndSwapAsync(pendingUpdate, new Progress<string>(m => UpdStatus(m)));
+                if (err != null) { UpdStatus("Update failed: " + err); installBtn.IsEnabled = true; return; }
                 Application.Current.Shutdown();
             }
-            catch (Exception e) { updateText.Text = "Update failed: " + e.Message; updateBtn.IsEnabled = true; }
+            catch (Exception e) { UpdStatus("Update failed: " + UpdateService.Reason(e)); installBtn.IsEnabled = true; }
         }
 
         // one column, read top to bottom: the live status hero, the curve card (chart, a compact point table, presets
@@ -587,12 +787,34 @@ namespace FanCurveApp
         // there is an unsaved change, a validation error or a task action error (see Validate), collapsed otherwise
         UIElement BuildUi()
         {
-            var root = new StackPanel { Margin = new Thickness(Tokens.S6, Tokens.S5, Tokens.S6, Tokens.S6) };
-            root.Children.Add(new TextBlock { Text = "Fan curve", FontSize = Tokens.TextTitle, FontWeight = FontWeights.SemiBold, Margin = new Thickness(0, 0, 0, Tokens.S1) });
-            var lede = Small(); lede.Text = "The fan script follows the curve below. Edit it, then Save."; lede.Margin = new Thickness(0, 0, 0, Tokens.S4);
+            // dashboard plus a Settings side panel (app/DESIGN.md, Layout): dash = the stat cards and the curve chart only, plus
+            // the round power toggle; root = the panel with every other control, one section at a time. Settings opens it, Back or Esc closes it.
+            var dash = new StackPanel { Margin = new Thickness(Tokens.S6, Tokens.S5, Tokens.S6, Tokens.S6) };
+            var dashHead = new Grid { Margin = new Thickness(0, 0, 0, Tokens.S4) };
+            dashHead.ColumnDefinitions.Add(new ColumnDefinition());
+            dashHead.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            dashHead.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            dashHead.Children.Add(new TextBlock { Text = "Fan curve", FontSize = Tokens.TextTitle, FontWeight = FontWeights.SemiBold, VerticalAlignment = VerticalAlignment.Center, TextTrimming = TextTrimming.CharacterEllipsis });
+            SetIconContent(settingsBtn, Tokens.GlyphSettings, "Settings"); settingsBtn.Padding = Tokens.PadButton; settingsBtn.VerticalAlignment = VerticalAlignment.Center;
+            settingsBtn.ToolTip = "Task on/off, curve points and presets, settings, CPU temp driver, location, updates and logs";
+            settingsBtn.Click += (s, e) => ShowView(!settingsShown);
+            Grid.SetColumn(settingsBtn, 2);
+            dashHead.Children.Add(settingsBtn);
+            dash.Children.Add(dashHead);
+
+            // the panel is compact (G-3): 16 px page margin against the dashboard's 24
+            var root = new StackPanel { Margin = new Thickness(Tokens.S4, Tokens.S4, Tokens.S4, Tokens.S4) };
+            var setHead = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 0, 0, Tokens.S1) };
+            SetIconContent(backBtn, Tokens.GlyphBack, "Back"); backBtn.Padding = Tokens.PadButton; backBtn.VerticalAlignment = VerticalAlignment.Center; backBtn.Margin = new Thickness(0, 0, Tokens.S3, 0);
+            backBtn.ToolTip = "Back to the dashboard (Esc)";
+            backBtn.Click += (s, e) => ShowView(false);
+            setHead.Children.Add(backBtn);
+            setHead.Children.Add(new TextBlock { Text = "Settings", FontSize = Tokens.TextTitle, FontWeight = FontWeights.SemiBold, VerticalAlignment = VerticalAlignment.Center });
+            root.Children.Add(setHead);
+            var lede = Small(); lede.Text = "The fan script follows the curve on the dashboard. Edit it here, then Save."; lede.Margin = new Thickness(0, 0, 0, Tokens.S4);
             root.Children.Add(lede);
 
-            // live status, the hero: a state pill (dot plus one word, tinted by state), the task line and its toggle,
+            // live status: the task line (the toggle itself sits on the dashboard header as the round power button),
             // then CPU, GPU and fan as the largest numbers on the page, and the CPU source
             var head = new Grid { Margin = new Thickness(0, 0, 0, Tokens.S4) };
             head.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
@@ -610,12 +832,28 @@ namespace FanCurveApp
             stateText.FontSize = Tokens.TextBody; stateText.Text = "Reading task state"; stateText.TextWrapping = TextWrapping.Wrap;
             stateText.VerticalAlignment = VerticalAlignment.Center; stateText.Margin = new Thickness(0, 0, Tokens.S4, 0);
             Grid.SetColumn(stateText, 1);
-            head.Children.Add(pill); head.Children.Add(stateText);
-            SetIconContent(toggleBtn, GlyphPower, "Turn on"); toggleBtn.MinWidth = 120; toggleBtn.Padding = new Thickness(Tokens.S4, Tokens.S2, Tokens.S4, Tokens.S2);
+            // owner steer 2026-12-10: one round icon-only power toggle on the dashboard header replaces Turn on / Turn off,
+            // the On pill and the state sentence (SLEEK-PLAYBOOK SL-1, SL-5; the tooltip and name carry the state, I-10).
+            // On: accent ring and glow; off: neutral outline; Tokens.MotionStateMs (150 ms) on the change. stateText still
+            // holds the full state for the tooltip and the tray; pill is no longer drawn.
+            toggleBtn.Template = (ControlTemplate)System.Windows.Markup.XamlReader.Parse(
+                "<ControlTemplate xmlns='http://schemas.microsoft.com/winfx/2006/xaml/presentation' TargetType='Button'><ContentPresenter/></ControlTemplate>");
+            var pwGrid = new Grid { Width = Tokens.PowerSize, Height = Tokens.PowerSize, Background = System.Windows.Media.Brushes.Transparent };
+            powerRing.StrokeThickness = Tokens.PowerRing;
+            powerRing.SetResourceReference(SH.Shape.StrokeProperty, "ControlStrongStrokeColorDefaultBrush");
+            powerRing.SetResourceReference(SH.Shape.FillProperty, "SubtleFillColorTransparentBrush");
+            powerGlyph.Text = GlyphPower; powerGlyph.FontFamily = IconFont; powerGlyph.FontSize = Tokens.PowerGlyph;
+            powerGlyph.HorizontalAlignment = HorizontalAlignment.Center; powerGlyph.VerticalAlignment = VerticalAlignment.Center;
+            powerGlyph.SetResourceReference(TextBlock.ForegroundProperty, "TextFillColorSecondaryBrush");
+            powerGlow.BlurRadius = Tokens.S5; powerGlow.ShadowDepth = 0; powerGlow.Opacity = 0; powerRing.Effect = powerGlow;
+            pwGrid.Children.Add(powerRing); pwGrid.Children.Add(powerGlyph);
+            toggleBtn.Content = pwGrid; toggleBtn.Cursor = Cursors.Hand; toggleBtn.Focusable = true;
+            toggleBtn.ToolTip = "Fan task: reading state"; AutomationProperties.SetName(toggleBtn, "Fan task: reading state");
             toggleBtn.VerticalAlignment = VerticalAlignment.Center; toggleBtn.IsEnabled = false;
+            toggleBtn.Margin = new Thickness(Tokens.S3, 0, Tokens.S3, 0);
             toggleBtn.Click += async (s, e) => await SetTask(!task.Running);
-            Grid.SetColumn(toggleBtn, 2);
-            head.Children.Add(toggleBtn);
+            Grid.SetColumn(toggleBtn, 1);
+            dashHead.Children.Add(toggleBtn);
 
             // first run (no location yet): one question, the city for the room-temp floor; the fan backend is detected
             var frText = new TextBlock { Text = "First run: the script detects the fan backend and the sensors itself. Pick your city so the outdoor temp can nudge your room-temp estimate, or skip it (the floor then uses your room temp alone).", TextWrapping = TextWrapping.Wrap, FontSize = Tokens.TextBody };
@@ -632,13 +870,16 @@ namespace FanCurveApp
             var avgM = StatCard("Avg", GlyphAvg, avgText, true);
             ToolTipService.SetToolTip(avgM, "The value the curve reads: the hotter of CPU and GPU, averaged over the last readings (avgSamples).");
             var fanM = StatCard("Fan", GlyphFan, rpmText, true);
-            var primary = StatRow(cpuM, gpuM, avgM, fanM);
-            primary.Margin = new Thickness(0, 0, 0, Tokens.S3);
             var roomM = StatCard("Room (est.)", GlyphRoom, roomText, false);
+            // all five in one even grid (StatGrid): Room is the same card and dial size as the others and hides with
+            // ambGroup (the Room-temp floor off) without leaving a gap; its detail caption (ambGroup) is in Settings
+            roomM.SetBinding(VisibilityProperty, new System.Windows.Data.Binding("Visibility") { Source = ambGroup });
+            var primary = StatRow(cpuM, gpuM, avgM, fanM, roomM);
+            primary.Margin = new Thickness(0, 0, 0, Tokens.S4);
             ToolTipService.SetToolTip(roomM, "Room (est.): the indoor estimate the Room-temp floor uses (the script logs it as ambient=indoor X C): your room temp (roomTempC, default 26 °C) nudged at most outdoorNudgeMaxC (default 1.5 °C) by the Open-Meteo outdoor temp. Orange above 30 °C.");
             ambText.SetResourceReference(TextBlock.ForegroundProperty, "TextFillColorSecondaryBrush");
             ambText.Margin = new Thickness(0, Tokens.S1, 0, 0);
-            ambGroup.Children.Add(StatRow(roomM)); ambGroup.Children.Add(ambText);
+            ambGroup.Children.Add(ambText);
             SetStat(cpuText, "-", ""); SetStat(gpuText, "-", ""); SetStat(avgText, "-", ""); SetStat(rpmText, "-", ""); SetStat(roomText, "-", "");
 
             // the fan backend (or monitor-only) and, under the CPU source line, the CPU temp driver (PawnIO): its state and,
@@ -652,11 +893,12 @@ namespace FanCurveApp
             driverBox.Children.Add(driverText); driverBox.Children.Add(driverBtn);
             fanCtlText.Margin = new Thickness(0, Tokens.S2, 0, 0);
             var liveBox = new StackPanel();
-            liveBox.Children.Add(head); liveBox.Children.Add(firstRunBox); liveBox.Children.Add(primary); liveBox.Children.Add(ambGroup);
+            liveBox.Children.Add(firstRunBox); liveBox.Children.Add(ambGroup);
             liveBox.Children.Add(fanCtlText); liveBox.Children.Add(sourceText); liveBox.Children.Add(driverBox); liveBox.Children.Add(metaText); liveBox.Children.Add(lastText);
             var hero = Card("Now", liveBox, "From fan-curve.log and ambient.json, refreshed every 3 seconds. The script logs when it changes the fan.");
             hero.Padding = new Thickness(Tokens.S5);
             root.Children.Add(hero);
+            dash.Children.Add(primary);
 
             // the curve editor, the centrepiece: temp against fan speed drawn from the points below, the live temp marked
             chart.Margin = new Thickness(0, 0, 0, Tokens.S4); chart.Height = 260;
@@ -669,10 +911,16 @@ namespace FanCurveApp
             chart.MouseLeftButtonDown += ChartDown; chart.MouseMove += ChartMove; chart.MouseLeftButtonUp += ChartUp;
             chart.LostMouseCapture += (o, e) => dragIndex = -1;
             chart.MouseRightButtonUp += ChartRight;
-            var curveBox = new StackPanel();
-            curveBox.Children.Add(chart);
+            // the chart and its why line are the dashboard's; the point table, Add point and presets are in Settings
+            var chartBox = new StackPanel();
+            chartBox.Children.Add(chart);
             AutomationProperties.SetName(whyText, "Why the fan differs from the curve");
-            curveBox.Children.Add(whyText);
+            chartBox.Children.Add(whyText);
+            // few words on the dashboard (D-1, owner): no note under the chart; the editing hint is the card's tooltip
+            var chartCardEl = Card("Curve chart", chartBox);
+            ToolTipService.SetToolTip(chartCardEl, "Drag a point to move it, double-click to add a point, right-click to remove it; Save keeps the change.");
+            dash.Children.Add(chartCardEl);
+            var curveBox = new StackPanel();
             curveBox.Children.Add(curvePanel);
             SetIconContent(addPointBtn, GlyphAdd, "Add point"); addPointBtn.Padding = Tokens.PadButton; addPointBtn.Margin = new Thickness(0, Tokens.S2, 0, 0);
             addPointBtn.HorizontalAlignment = HorizontalAlignment.Left;
@@ -710,12 +958,14 @@ namespace FanCurveApp
                 HorizontalContentAlignment = HorizontalAlignment.Stretch, Margin = new Thickness(0, Tokens.S3, 0, 0)
             };
             curveBox.Children.Add(QuickPresetRow()); curveBox.Children.Add(presetsEx); curveBox.Children.Add(presetText);
-            root.Children.Add(Card("Curve", curveBox, "Fan speed by temperature (the hotter of CPU and GPU, averaged). 2 to 16 points; each point needs a higher temp than the one before, the fan never drops as temp rises and stays inside min to max fan."));
+            var curveCardEl = Card("Curve", curveBox, "Fan speed by temperature (the hotter of CPU and GPU, averaged). 2 to 16 points; each point needs a higher temp than the one before, the fan never drops as temp rises and stays inside min to max fan.");
+            root.Children.Add(curveCardEl);
 
             var settingsBox = new StackPanel();
             // CPU temp source: label above a full-width combo with short item labels, so the closed combo shows its whole text at 480 px
             // shown only when fan-curve.json names an older CPU source: LibreHardwareMonitor is the one choice the window offers
-            var srcNote = Small(); srcNote.Text = "LibreHardwareMonitor is built in and reads the CPU temp once the CPU temp driver (PawnIO) is installed. The older source stays until you pick LibreHardwareMonitor and save."; srcNote.Margin = new Thickness(0, Tokens.S1, 0, Tokens.S3);
+            // one short line (owner): the built-in source is the recommended one and needs the driver
+            var srcNote = Small(); srcNote.Text = "Recommended: LibreHardwareMonitor (built in), needs the CPU temp driver."; srcNote.Margin = new Thickness(0, Tokens.S1, 0, Tokens.S3);
             cpuSourceBox.HorizontalAlignment = HorizontalAlignment.Stretch; AutomationProperties.SetName(cpuSourceBox, "CPU temp source");
             cpuSourceBox.SelectionChanged += (s, e) => { if (!building) Validate(); };
             var srcBlock = Labelled("CPU temp source", cpuSourceBox, cpuSourceBox); srcBlock.Margin = new Thickness(0);
@@ -742,23 +992,74 @@ namespace FanCurveApp
             // updates: the installed version, Check for updates / Update now (GitHub Releases of auto-fan-curve)
             SetIconContent(updateBtn, GlyphSync, "Check for updates"); updateBtn.Padding = Tokens.PadButton; updateBtn.Margin = new Thickness(0, 0, Tokens.S4, 0);
             updateBtn.Click += async (s, e) => await UpdateClick();
+            SetIconContent(installBtn, GlyphDownload, "Install"); installBtn.Padding = Tokens.PadButton; installBtn.Margin = new Thickness(Tokens.S4, 0, 0, 0);
+            installBtn.Visibility = Visibility.Collapsed; installBtn.Click += async (s, e) => await InstallClick();
             updateText.Text = "Version " + UpdateService.Current; updateText.VerticalAlignment = VerticalAlignment.Center; updateText.Margin = new Thickness(0);
+            // a live region: a screen reader reads Checking... and the outcome too
+            AutomationProperties.SetLiveSetting(updateText, AutomationLiveSetting.Polite);
             var updRow = new DockPanel { Margin = new Thickness(0, 0, 0, Tokens.S4) };
-            DockPanel.SetDock(updateBtn, Dock.Left); updRow.Children.Add(updateBtn); updRow.Children.Add(updateText);
+            DockPanel.SetDock(updateBtn, Dock.Left); DockPanel.SetDock(installBtn, Dock.Right);
+            updRow.Children.Add(updateBtn); updRow.Children.Add(installBtn); updRow.Children.Add(updateText);
             root.Children.Add(updRow);
             var appRow = new Grid();
             appRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
             appRow.ColumnDefinitions.Add(new ColumnDefinition());
             Grid.SetColumn(startupText, 1);
             appRow.Children.Add(startupBox); appRow.Children.Add(startupText);
-            root.Children.Add(Card(null, appRow));
+            var appCardEl = Card(null, appRow);
+            root.Children.Add(appCardEl);
 
             watchBox.IsReadOnly = true; watchBox.Height = 150; watchBox.FontFamily = new FontFamily("Cascadia Mono, Consolas");
             watchBox.FontSize = Tokens.TextDense; watchBox.TextWrapping = TextWrapping.NoWrap;
             watchBox.HorizontalScrollBarVisibility = ScrollBarVisibility.Auto; watchBox.VerticalScrollBarVisibility = ScrollBarVisibility.Auto;
-            root.Children.Add(Section("CPU watch log", watchBox, "Top processes, logged when the CPU is hot or busy."));
+            var watchSecEl = Section("CPU watch log", watchBox, "Top processes, logged when the CPU is hot or busy.");
+            root.Children.Add(watchSecEl);
             pathText.Text = "Config: " + Path.GetFullPath(cfgPath);
             root.Children.Add(pathText);
+
+            // the panel shows one section at a time (app/DESIGN.md, Layout): a segmented header picks Curve, Fan task, Tuning,
+            // Driver or About; every block built above is sorted into one of them, none dropped
+            liveBox.Children.Remove(fanCtlText); liveBox.Children.Remove(sourceText); liveBox.Children.Remove(driverBox);
+            settingsBox.Children.Remove(srcBlock); settingsBox.Children.Remove(srcNote);
+            var drvBody = new StackPanel();
+            drvBody.Children.Add(fanCtlText); drvBody.Children.Add(sourceText); drvBody.Children.Add(driverBox);
+            drvBody.Children.Add(srcBlock); drvBody.Children.Add(srcNote);
+            var drvCard = Card(null, drvBody);
+            root.Children.Clear();
+            root.Children.Add(setHead);
+            var secHead = new System.Windows.Controls.Primitives.UniformGrid { Columns = SectionNames.Length, Margin = new Thickness(0, Tokens.S2, 0, Tokens.S4) };
+            AutomationProperties.SetName(secHead, "Settings sections");
+            root.Children.Add(secHead);
+            var secBlocks = new[]
+            {
+                new UIElement[] { lede, curveCardEl },
+                new UIElement[] { hero, appCardEl, watchSecEl },
+                new UIElement[] { settingsEx },
+                new UIElement[] { drvCard },
+                new UIElement[] { updRow, pathText },
+            };
+            for (int si = 0; si < secBlocks.Length; si++)
+            {
+                var secPanel = new StackPanel();
+                foreach (var el in secBlocks[si]) secPanel.Children.Add(el);
+                AutomationProperties.SetName(secPanel, SectionNames[si]);
+                sections.Add(secPanel); root.Children.Add(secPanel);
+                var secStack = new StackPanel();
+                var secIcon = new TextBlock { Text = SectionGlyphs[si], FontFamily = IconFont, FontSize = Tokens.TextIcon, HorizontalAlignment = HorizontalAlignment.Center };
+                var secWord = new TextBlock { Text = SectionNames[si], FontSize = Tokens.TextDense, HorizontalAlignment = HorizontalAlignment.Center, TextTrimming = TextTrimming.CharacterEllipsis };
+                secStack.Children.Add(secIcon); secStack.Children.Add(secWord);
+                var secBtn = new Button
+                {
+                    Content = secStack, ToolTip = SectionNames[si], Padding = new Thickness(Tokens.S1, Tokens.S2, Tokens.S1, Tokens.S2),
+                    Margin = new Thickness(0, 0, si < secBlocks.Length - 1 ? Tokens.S1 : 0, 0), HorizontalAlignment = HorizontalAlignment.Stretch,
+                    HorizontalContentAlignment = HorizontalAlignment.Center, BorderThickness = new Thickness(0, 0, 0, Tokens.S0),
+                };
+                AutomationProperties.SetName(secBtn, SectionNames[si] + " section");
+                int secIdx = si; secBtn.Click += (s, e) => ShowSection(secIdx);
+                sectionBtns.Add(secBtn); secHead.Children.Add(secBtn);
+            }
+            // in the window the Tuning groups show open (no wall of closed expanders); headless keeps --expand's choice
+            if (!headless) settingsEx.IsExpanded = true;
 
             errorText.SetResourceReference(TextBlock.ForegroundProperty, "SystemFillColorCriticalBrush"); errorText.TextWrapping = TextWrapping.Wrap; errorText.Margin = new Thickness(0, 0, 0, Tokens.S2);
             var buttons = new StackPanel { Orientation = Orientation.Horizontal };
@@ -774,21 +1075,38 @@ namespace FanCurveApp
             footer.SetResourceReference(Border.BorderBrushProperty, "CardStrokeColorDefaultBrush");
             footer.SetResourceReference(Border.BackgroundProperty, "CardBackgroundFillColorDefaultBrush");
             DockPanel.SetDock(footer, Dock.Bottom);
-            page = root;
+            page = dash;
+            dashView = new ScrollViewer { Content = dash, VerticalScrollBarVisibility = ScrollBarVisibility.Auto };
+            settingsView = new ScrollViewer { Content = root, VerticalScrollBarVisibility = ScrollBarVisibility.Auto };
+            AutomationProperties.SetName(dashView, "Dashboard"); AutomationProperties.SetName(settingsView, "Settings");
+            // the dashboard (column 0) and the Settings panel: column 1 when it pushes, over column 0 when it overlays
+            var views = new Grid(); viewsGrid = views;
+            views.ColumnDefinitions.Add(new ColumnDefinition());
+            views.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            scrim = new Border { Background = new SolidColorBrush(System.Windows.Media.Color.FromArgb(0x4D, 0, 0, 0)), Visibility = Visibility.Collapsed };
+            Grid.SetColumnSpan(scrim, 2);
+            scrim.MouseLeftButtonDown += (s, e) => ShowView(false);
+            panelBorder = new Border { Child = settingsView, RenderTransform = panelSlide, Visibility = Visibility.Collapsed, BorderThickness = new Thickness(1, 0, 0, 0) };
+            panelBorder.SetResourceReference(Border.BorderBrushProperty, "ControlStrokeColorDefaultBrush");
+            AutomationProperties.SetName(panelBorder, "Settings panel");
+            views.Children.Add(dashView); views.Children.Add(scrim); views.Children.Add(panelBorder);
+            views.SizeChanged += (s, e) => { if (settingsShown && !headless) LayoutPanel(); };
             var dock = new DockPanel { LastChildFill = true };
             dock.Children.Add(footer);
-            dock.Children.Add(new ScrollViewer { Content = root, VerticalScrollBarVisibility = ScrollBarVisibility.Auto });
+            dock.Children.Add(views);
             return dock;
         }
 
         // compact: a cell of the point table (no label column, the column header names it, a narrower value)
         UIElement SliderRow(Field f, double v, bool gapAbove, bool compact = false)
         {
-            var g = new Grid { Margin = new Thickness(0, gapAbove ? Tokens.S3 : Tokens.S0, 0, Tokens.S0) };
-            g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(compact ? 0 : 170) });
+            // the form grid (T-3): a 40 px row, the label column form.label wide, the box in the shared control column after it
+            var g = new Grid { Margin = new Thickness(0, gapAbove ? Tokens.S3 : Tokens.S0, 0, Tokens.S0), MinHeight = compact ? 0 : Tokens.RowForm };
+            g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(compact ? 0 : Tokens.FormLabel) });
             g.ColumnDefinitions.Add(new ColumnDefinition());
-            g.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });   // the box shows its own value and unit
-            var label = new TextBlock { Text = f.Label, VerticalAlignment = VerticalAlignment.Center, Visibility = compact ? Visibility.Collapsed : Visibility.Visible };
+            g.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });   // the box shows its value; the unit is in the label
+            // the unit sits in the label, "Name (unit)" (owner r23): the box row never needs room for a unit beside it
+            var label = new TextBlock { Text = NumberBox.WithUnit(f.Label, f.Unit), VerticalAlignment = VerticalAlignment.Center, TextWrapping = TextWrapping.Wrap, ToolTip = NumberBox.WithUnit(f.Label, f.Unit), Visibility = compact ? Visibility.Collapsed : Visibility.Visible };
             // bounds widen to hold an out-of-range value already in the file, so loading never rewrites it; validation flags it
             var s = new NumberBox(f, compact)
             {
@@ -812,7 +1130,7 @@ namespace FanCurveApp
                 g.SizeChanged += (o, e) =>
                 {
                     bool narrow = e.NewSize.Width < NarrowRow;
-                    g.ColumnDefinitions[0].Width = new GridLength(narrow ? 0 : 170);
+                    g.ColumnDefinitions[0].Width = new GridLength(narrow ? 0 : Tokens.FormLabel);
                     Grid.SetColumnSpan(label, narrow ? 3 : 1);
                     Grid.SetRow(s, narrow ? 1 : 0); Grid.SetRow(val, narrow ? 1 : 0);
                 };
@@ -847,7 +1165,7 @@ namespace FanCurveApp
                     var added = missing.Where(x => x.Insertable).ToList();
                     foreach (var mf in added) loaded[mf.Path] = mf.Default;
                     if (setFields.Count == 0 && (reRows == null || reRows.Count == 0) && missing.Count == 0) continue;
-                    var gh = new TextBlock { Text = setGroup, FontWeight = FontWeights.SemiBold, FontSize = Tokens.TextBody, Margin = new Thickness(0, settingsPanel.Children.Count > 0 ? Tokens.S5 : 0, 0, Tokens.S1) };
+                    var gh = new TextBlock { Text = setGroup, FontWeight = FontWeights.SemiBold, FontSize = Tokens.TextBody, Margin = new Thickness(0, settingsPanel.Children.Count > 0 ? Math.Max(0, Tokens.S6 - ((settingsPanel.Children[settingsPanel.Children.Count - 1] as FrameworkElement)?.Margin.Bottom ?? 0)) : 0, 0, Tokens.S1) };   // 24 px seen: minus the row above's own bottom margin (gate r23 B2)
                     AutomationProperties.SetName(gh, setGroup);
                     settingsPanel.Children.Add(gh);
                     if (added.Count > 0)
@@ -917,7 +1235,6 @@ namespace FanCurveApp
             public readonly Field Field;
             readonly bool compact;
             readonly TextBox box = new TextBox { MinWidth = 64, MinHeight = Tokens.TargetMin, TextAlignment = TextAlignment.Right, VerticalContentAlignment = VerticalAlignment.Center };
-            readonly TextBlock unit = new TextBlock { VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(Tokens.S1, 0, Tokens.S0, 0) };
             readonly TextBlock hint = Small();
             readonly System.Windows.Controls.Primitives.RepeatButton up = new System.Windows.Controls.Primitives.RepeatButton(), down = new System.Windows.Controls.Primitives.RepeatButton();
             readonly StackPanel root = new StackPanel();
@@ -929,14 +1246,11 @@ namespace FanCurveApp
                 Field = f; this.compact = compact;
                 Focusable = false; IsTabStop = false;
                 Template = new ControlTemplate(typeof(NumberBox)) { VisualTree = new FrameworkElementFactory(typeof(ContentPresenter), "PART_Host") };
-                unit.Text = f.Unit ?? "";
-                // the unit label takes the primary text token of the theme (never the slider's own foreground, which is
-                // a near-white fill in the light theme)
-                unit.SetResourceReference(TextBlock.ForegroundProperty, "TextFillColorPrimaryBrush");
-                unit.Visibility = string.IsNullOrEmpty(f.Unit) ? Visibility.Collapsed : Visibility.Visible;
                 foreach (var (b, glyph, dir) in new[] { (down, "", -1), (up, "", 1) })
                 {
-                    b.Content = glyph; b.FontFamily = IconFont; b.FontSize = Tokens.TextDense; b.Width = Tokens.TargetMin; b.Height = Tokens.TargetMin; b.Margin = new Thickness(Tokens.S1, 0, 0, 0);
+                    // - and + from one icon font at one size, centred in the same box, so both glyphs share a baseline
+                    b.Content = dir < 0 ? Tokens.GlyphStepDown : Tokens.GlyphStepUp; b.FontFamily = IconFont; b.FontSize = Tokens.TextIcon; b.Width = Tokens.TargetMin; b.Height = Tokens.TargetMin; b.Margin = new Thickness(Tokens.S1, 0, 0, 0);
+                    b.Padding = new Thickness(0); b.HorizontalContentAlignment = HorizontalAlignment.Center; b.VerticalContentAlignment = VerticalAlignment.Center;
                     b.IsTabStop = false; b.Delay = Tokens.RepeatDelayMs; b.Interval = Tokens.RepeatIntervalMs;
                     int d = dir; b.Click += (o, e) => StepBy(d, Shift());
                 }
@@ -944,17 +1258,38 @@ namespace FanCurveApp
                 box.PreviewMouseWheel += (o, e) => { if (!box.IsKeyboardFocusWithin) return; Wheel(e.Delta, Shift()); e.Handled = true; };
                 box.LostKeyboardFocus += (o, e) => Commit();
                 hint.TextWrapping = TextWrapping.Wrap; hint.Margin = new Thickness(0, Tokens.S0, 0, 0);
-                var row = new DockPanel { LastChildFill = true };
-                DockPanel.SetDock(up, Dock.Right); DockPanel.SetDock(down, Dock.Right); DockPanel.SetDock(unit, Dock.Right);
-                row.Children.Add(up); row.Children.Add(down); row.Children.Add(unit); row.Children.Add(box);
-                root.Children.Add(row); root.Children.Add(hint);
+                // one control, Fluent NumberBox style: - and + sit inside the box's right edge (stepper.inline); the unit is in the
+                // row's label (WithUnit); arrow keys and the wheel step too
+                foreach (var rb in new[] { down, up })
+                {
+                    rb.Width = Tokens.StepInline; rb.Height = Tokens.StepInline; rb.MinWidth = 0; rb.MinHeight = 0;
+                    rb.Padding = new Thickness(0); rb.BorderThickness = new Thickness(0); rb.Background = System.Windows.Media.Brushes.Transparent;
+                }
+                box.MinWidth = Tokens.BoxText + 2 * Tokens.StepInline + Tokens.S1;
+                box.Padding = new Thickness(Tokens.S2, Tokens.S1, 2 * Tokens.StepInline + Tokens.S1, Tokens.S1);
+                var spinHost = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, Tokens.S0, 0) };
+                spinHost.Children.Add(down); spinHost.Children.Add(up);
+                SpinHost = spinHost;
+                var boxHost = new Grid();
+                boxHost.Children.Add(box); boxHost.Children.Add(spinHost);
+                // the box keeps its full width (value plus both steppers) at every panel width (gate r23 B1: the minus covered
+                // the value at 330-390 px); no unit beside it, so every form row stays 40 px and nothing is cut
+                boxHost.MinWidth = box.MinWidth;
+                root.Children.Add(boxHost); root.Children.Add(hint);
                 ShowHint();
             }
+
+            // a row label with its unit: "Min fan (rpm)", "Poll every (s)"; no unit = the label alone
+            public static string WithUnit(string label, string unit) => string.IsNullOrEmpty(unit) ? label : $"{label} ({unit})";
 
             static bool Shift() => (Keyboard.Modifiers & ModifierKeys.Shift) != 0;
             public string Text => box.Text;
             public string Tip => box.ToolTip as string ?? "";
             public string Hint => hint.Text;
+            // --render's form file: the cell flag, the steppers inside the box, the hint line shown (only for a bad value)
+            public bool Compact => compact;
+            internal FrameworkElement SpinHost;
+            public bool HintShown => hint.Visibility == Visibility.Visible;
             // typed text that is not a number ("1e4", "4.5k"): its reason wins over the range check and stays until the text
             // is fixed, stepped or Escape puts the value back; MarkCells counts it (Save stays off)
             string typedError = "";
@@ -965,7 +1300,8 @@ namespace FanCurveApp
             void ShowHint()
             {
                 bool bad = Error.Length > 0;
-                hint.Text = bad ? Error : (compact ? "" : Range);
+                // the range shows only with a bad value (its reason names it), never a second line under every valid box
+                hint.Text = bad ? Error : "";
                 hint.Visibility = hint.Text.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
                 hint.SetResourceReference(TextBlock.ForegroundProperty, bad ? "SystemFillColorCriticalBrush" : "TextFillColorSecondaryBrush");
                 if (bad) { box.SetResourceReference(Control.BorderBrushProperty, "SystemFillColorCriticalBrush"); box.BorderThickness = new Thickness(Tokens.S0); }
@@ -1521,7 +1857,8 @@ namespace FanCurveApp
         }
 
         // below these widths the point table stacks temp above fan and a settings row puts its label above the slider
-        const double NarrowTable = 440, NarrowRow = 440;
+        // (NarrowRow: the form grid fits form.label plus a box in the 40% side panel, so it stacks only under 280 px)
+        const double NarrowTable = 440, NarrowRow = 280;
 
         // the point table: one row per curve point (number, temp slider, fan slider, remove), keys $.curve.i.0 / $.curve.i.1
         void BuildCurveRows(List<double[]> pts)
@@ -1538,7 +1875,7 @@ namespace FanCurveApp
                 var fanCol = new ColumnDefinition();
                 table.ColumnDefinitions.Add(fanCol);
                 table.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-                string[] heads = { "#", "Temp", "Fan" };
+                string[] heads = { "#", NumberBox.WithUnit("Temp", cf.Count > 0 ? cf[0].Unit : null), NumberBox.WithUnit("Fan", cf.Count > 1 ? cf[1].Unit : null) };
                 var hds = new TextBlock[heads.Length];
                 var cells = new List<UIElement[]>();
                 for (int c = 0; c < heads.Length; c++)
@@ -1564,8 +1901,10 @@ namespace FanCurveApp
                         Padding = new Thickness(0), Margin = new Thickness(Tokens.S2, Tokens.S1, 0, Tokens.S1), IsEnabled = pts.Count > 2, ToolTip = $"Remove point {i + 1}"
                     };
                     AutomationProperties.SetName(rm, $"Remove point {i + 1}");
-                    // its size and glyph size come from the tokens (target.min, text.dense)
-                    rm.Width = rm.Height = Tokens.TargetMin; rm.FontSize = Tokens.TextDense;
+                    // a trash glyph (glyph.delete), never an unexplained cross, in the steppers' icon font at text.icon, size
+                    // target.min; tooltip and accessible name "Remove point N"
+                    rm.Width = rm.Height = Tokens.TargetMin; rm.Content = Tokens.GlyphTrash; rm.FontFamily = IconFont; rm.FontSize = Tokens.TextIcon;
+                    rm.HorizontalContentAlignment = HorizontalAlignment.Center; rm.VerticalContentAlignment = VerticalAlignment.Center;
                     rm.Click += (s, e) => RemovePoint(idx);
                     Grid.SetColumn(rm, 3); table.Children.Add(rm);
                     cells.Add(new UIElement[] { hairline, num, temp, fan, rm });
@@ -1578,7 +1917,8 @@ namespace FanCurveApp
                     if (narrowNow == narrow) return;
                     narrowNow = narrow;
                     fanCol.Width = narrow ? new GridLength(0) : new GridLength(1, GridUnitType.Star);
-                    hds[1].Text = narrow ? "Temp and fan" : "Temp";
+                    // narrow: one header names both units, "Temp (°C) and fan (rpm)"; wide: each column header has its own
+                    hds[1].Text = narrow ? heads[1] + " and " + char.ToLowerInvariant(heads[2][0]) + heads[2].Substring(1) : heads[1];
                     hds[2].Visibility = narrow ? Visibility.Collapsed : Visibility.Visible;
                     table.RowDefinitions.Clear();
                     table.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
@@ -1643,7 +1983,8 @@ namespace FanCurveApp
             if (sel == null && hasSrc)
             {
                 // an older source an existing config names stays as it is (byte for byte) until LibreHardwareMonitor is picked
-                sel = new ComboBoxItem { Content = "Older CPU temp source from fan-curve.json (kept)", Tag = src };
+                // short text so the closed box (about 200 px wide at 480) shows it whole; the tooltip says where it comes from
+                sel = new ComboBoxItem { Content = "Older source (kept)", ToolTip = "Older CPU temp source from fan-curve.json (kept)", Tag = src };
                 cpuSourceBox.Items.Add(sel);
             }
             cpuSourceBox.SelectedItem = sel;
@@ -1666,9 +2007,10 @@ namespace FanCurveApp
                 AutomationProperties.SetName(cb, sw.Label);
                 cb.Checked += changed; cb.Unchecked += changed;
                 reSwitch[sw.Key] = cb; row.Children.Add(cb);
+                var subs = new List<UIElement>();
                 foreach (var f in ReactiveStore.Fields.Where(x => x.Switch == sw.Key))
                 {
-                    // a number box like the settings above (steppers, Shift by 5 steps, the range hint under it); min, max and
+                    // a number box like the settings above (steppers inside it, Shift by 5 steps, the range only when bad); min, max and
                     // step come from this ReactiveStore field, the table the script's clamps match, never a second copy
                     var nf = new Field("$." + f.Key, f.Label, f.Min, f.Max, f.Step, f.Unit);
                     var tb = new NumberBox(nf, false)
@@ -1680,14 +2022,28 @@ namespace FanCurveApp
                     AutomationProperties.SetName(tb, f.Label);
                     tb.ValueChanged += (s, e) => { if (!building) Validate(); };
                     reNum[f.Key] = tb;
-                    var cell = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, Tokens.S1, Tokens.S4, Tokens.S1), ToolTip = f.Tip };
-                    cell.Children.Add(new TextBlock { Text = f.Label, VerticalAlignment = VerticalAlignment.Top, Margin = new Thickness(0, Tokens.S1 + Tokens.S0, 0, 0) });
+                    // a sub-option row of the form grid: its label indented 24 px under its switch, its box in the shared
+                    // control column, off while the switch is off
+                    var cell = new Grid { MinHeight = Tokens.RowForm, ToolTip = f.Tip };
+                    cell.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(Tokens.FormLabel) });
+                    cell.ColumnDefinitions.Add(new ColumnDefinition());
+                    // "Name (unit)"; the unit is one unbreakable piece, so a wrapped label never splits "(°C)" across lines
+                    var subLabel = new TextBlock { VerticalAlignment = VerticalAlignment.Center, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(Tokens.S6, 0, Tokens.S2, 0) };
+                    subLabel.Inlines.Add(new System.Windows.Documents.Run(f.Label));
+                    if (!string.IsNullOrEmpty(f.Unit))
+                    {
+                        subLabel.Inlines.Add(new System.Windows.Documents.Run(" "));
+                        subLabel.Inlines.Add(new System.Windows.Documents.InlineUIContainer(new TextBlock { Text = $"({f.Unit})" }) { BaselineAlignment = BaselineAlignment.Baseline });
+                    }
+                    cell.Children.Add(subLabel);
+                    Grid.SetColumn(tb, 1); tb.VerticalAlignment = VerticalAlignment.Center; tb.HorizontalAlignment = HorizontalAlignment.Left; tb.MaxWidth = Tokens.BoxMax;
+                    tb.SetBinding(IsEnabledProperty, new System.Windows.Data.Binding("IsChecked") { Source = cb });
                     cell.Children.Add(tb);
-                    row.Children.Add(cell);
+                    subs.Add(cell);
                 }
                 var grp = GroupOf(sw.Key);
                 if (!reGroupRows.TryGetValue(grp, out var gl)) reGroupRows[grp] = gl = new List<UIElement>();
-                gl.Add(row);
+                gl.Add(row); gl.AddRange(subs);
             }
 
             const string privacyTip = "The outdoor temp is fetched for this place (Open-Meteo); it nudges the Room (est.) value. No IP lookup; only the place rounded to 2 decimals (about 1 km) leaves the PC. Room-temp floor off = nothing is fetched.";
@@ -2034,7 +2390,7 @@ namespace FanCurveApp
         {
             if (actionBusy) return;
             actionBusy = true; stateSeq++;          // a state poll started before this action is now stale
-            toggleBtn.IsEnabled = false; Validate(); UpdateTray();
+            toggleBtn.IsEnabled = false; toggleBtn.Opacity = 0.5; Validate(); UpdateTray();
             TaskState st;
             try { st = await Task.Run(act); }
             catch (Exception ex) { st = new TaskState { State = "Error", Detail = ex.Message }; }
@@ -2073,12 +2429,31 @@ namespace FanCurveApp
                 case "NotFound": stateText.Text = "Not installed" + detail; break;
                 default: stateText.Text = "Task state " + st.State + detail; break;
             }
-            SetIconContent(toggleBtn, GlyphPower, st.Running ? "Turn off" : "Turn on");
+            string tip = st.Running ? "Fan task: on - click to turn off" : st.State == "Ready" ? "Fan task: off - click to turn on" : "Fan task: " + stateText.Text;
+            toggleBtn.ToolTip = tip; AutomationProperties.SetName(toggleBtn, tip);
             toggleBtn.IsEnabled = st.CanToggle && !actionBusy;
+            // ring and glyph colours ease to the new state in MotionStateMs, like the glow (gate r23 B3); the off ring uses the
+            // strong stroke so the outline meets 3:1 (C-9); disabled or busy dims the whole toggle
+            FadeBrush(b => powerRing.Stroke = b, powerRing.Stroke, st.Running ? "AccentFillColorDefaultBrush" : st.State == "Error" ? "SystemFillColorCriticalBrush" : "ControlStrongStrokeColorDefaultBrush");
+            FadeBrush(b => powerGlyph.Foreground = b, powerGlyph.Foreground, st.Running ? "AccentFillColorDefaultBrush" : "TextFillColorSecondaryBrush");
+            toggleBtn.Opacity = toggleBtn.IsEnabled ? 1 : 0.5;
+            if (TryFindResource("AccentFillColorDefaultBrush") is System.Windows.Media.SolidColorBrush acc) powerGlow.Color = acc.Color;
+            powerGlow.BeginAnimation(System.Windows.Media.Effects.DropShadowEffect.OpacityProperty,
+                new DoubleAnimation(st.Running ? 0.6 : 0, TimeSpan.FromMilliseconds(Tokens.MotionStateMs)) { EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut } });
             UpdateTray();
             stateDot.SetResourceReference(SH.Shape.FillProperty, st.Running ? "SystemFillColorSuccessBrush" : st.State == "Error" ? "SystemFillColorCriticalBrush" : "ControlStrongFillColorDefaultBrush");
             pillText.Text = PillWord(st.State);
             pill.SetResourceReference(Border.BackgroundProperty, st.Running ? "SystemFillColorSuccessBackgroundBrush" : st.State == "Error" ? "SystemFillColorCriticalBackgroundBrush" : "SubtleFillColorSecondaryBrush");
+        }
+
+        // set a fresh brush that animates from the current colour to the theme resource's colour over MotionStateMs
+        void FadeBrush(Action<System.Windows.Media.Brush> set, System.Windows.Media.Brush cur, string key)
+        {
+            if (!(TryFindResource(key) is System.Windows.Media.SolidColorBrush to)) return;
+            var from = cur is System.Windows.Media.SolidColorBrush cb ? cb.Color : to.Color;
+            var b = new System.Windows.Media.SolidColorBrush(from); set(b);
+            b.BeginAnimation(System.Windows.Media.SolidColorBrush.ColorProperty,
+                new ColorAnimation(to.Color, TimeSpan.FromMilliseconds(Tokens.MotionStateMs)) { EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut } });
         }
 
         // the pill word for every TaskState (Running | Ready | Queued | Disabled | NotFound | Error | Unknown, or anything else)
@@ -2318,13 +2693,26 @@ namespace FanCurveApp
             public const double TextBody = 14, TextDense = 12, TextCue = 12, TextIcon = 16, TextStat = 20, TextHero = 28, TextTitle = 28, TextDisplay = 40;
             public const double TargetMin = 32, SegmentedMax = 360;
             // CP-31 dials: diameter of the primary and the other stat dials, arc width; room dial range (HOW-TO-TUNE roomTempC)
-            public const double DialHero = 128, DialStat = 96, DialStroke = 8, DialRoomMinC = 10, DialRoomMaxC = 40;
+            public const double DialStat = 72, DialStroke = 6, DialRoomMinC = 10, DialRoomMaxC = 40;
+            // card.min: the narrowest stat card; StatGrid picks its even column count from it (app/DESIGN.md, Layout)
+            public const double CardMin = 140;
+            // the Settings panel (Z-22): 40% of the page, never under 320 or over 440; the dashboard keeps dash.min beside a
+            // pushed panel, else the panel overlays it; the panel fill is one layer above the page
+            public const double PanelMin = 320, PanelMax = 440, PanelShare = 0.4, DashMin = 560;
+            public static readonly System.Windows.Media.Color PanelDark = Rgb(0x2B, 0x2B, 0x2B), PanelLight = Rgb(0xFB, 0xFB, 0xFB);
+            // the form grid (T-3): 40 px rows, a 128 px label column, the shared control column after it; a sub-option label
+            // sits 24 px (S6) in; the steppers inside the box at 24 px; the box's text area 64 px
+            public const double RowForm = 40, FormLabel = 128, StepInline = 24, BoxText = 64;
+            // Segoe Fluent Icons (Segoe MDL2 Assets on Windows 10, same code points): the steppers - and + (one family, size
+            // and baseline), the remove-point trash, the Settings and Back buttons
+            public const string GlyphStepDown = "", GlyphStepUp = "", GlyphTrash = "", GlyphSettings = "", GlyphBack = "";
             public const double PressScale = 0.97, IconRenderSize = 32;
             // button padding: 12 across, 6 down (S3, S1 + S0), the Fluent button height kept at 32 (target.min)
             public static readonly Thickness PadButton = new Thickness(S3, S1 + S0, S3, S1 + S0);
             // page fill when the theme gives none (headless render fallback)
             public static readonly System.Windows.Media.Color PageDark = Rgb(0x20, 0x20, 0x20), PageLight = Rgb(0xF3, 0xF3, 0xF3);
             // motion (K-28 calm): feedback, state change (press release, the preset pill), panel, entrance and its stagger
+            public const double PowerSize = 64, PowerGlyph = 28, PowerRing = 2;
             public const int MotionFeedbackMs = 100, MotionStateMs = 150, MotionPanelMs = 200, MotionEntranceMs = 250, MotionStaggerMs = 40, EntranceRows = 8;
             // number box step buttons (first repeat, then every) and the tray hint balloon
             public const int RepeatDelayMs = 400, RepeatIntervalMs = 80, BalloonMs = 3000;
@@ -2344,6 +2732,8 @@ namespace FanCurveApp
             Resources["TextFillColorPrimaryBrush"] = primary;
             Foreground = primary;
             if (Content is FrameworkElement ce) System.Windows.Documents.TextElement.SetForeground(ce, primary);
+            // re-colour the power ring and glyph for the new theme now, not at the next state poll (gate r23 NOTE 11)
+            if (task != null) ApplyState(task);
         }
         static SolidColorBrush FrozenBrush(System.Windows.Media.Color c) { var b = new SolidColorBrush(c); b.Freeze(); return b; }
 
@@ -3003,6 +3393,34 @@ namespace FanCurveApp
             if (!UseRunKeyArg(args)) { Console.Error.WriteLine(@"--run-key must name a key under HKCU\Software\FanCurveAppTest"); return 2; }
             switch (args.Length > 0 ? args[0] : "")
             {
+                case "--update-ui":
+                    {
+                        // tests: Check for updates clicked headless (feed stubbed by FANCURVE_UPDATE_FEED, never the network in
+                        // tests); --with-start-check first starts the window's start check, then clicks while it runs (v1.0.0 cause)
+                        if (Application.Current == null) new Application { ShutdownMode = ShutdownMode.OnExplicitShutdown };
+                        var disp = System.Windows.Threading.Dispatcher.CurrentDispatcher;
+                        System.Threading.SynchronizationContext.SetSynchronizationContext(new System.Windows.Threading.DispatcherSynchronizationContext(disp));
+                        var w = new MainWindow(cfg, true, false) { updateTrail = new List<string>() };
+                        void Pump()
+                        {
+                            var f = new System.Windows.Threading.DispatcherFrame();
+                            disp.BeginInvoke(System.Windows.Threading.DispatcherPriority.Background, new Action(() => f.Continue = false));
+                            System.Windows.Threading.Dispatcher.PushFrame(f);
+                        }
+                        bool startRunning = false;
+                        if (args.Contains("--with-start-check")) { _ = w.CheckUpdates(false); startRunning = w.updateCheck != null && !w.updateCheck.IsCompleted; }
+                        bool enabledAtClick = w.updateBtn.IsEnabled;
+                        w.updateBtn.RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Primitives.ButtonBase.ClickEvent));
+                        var sw = System.Diagnostics.Stopwatch.StartNew();
+                        while (sw.ElapsedMilliseconds < 40000 && (w.updateCheck == null || !w.updateCheck.IsCompleted || w.updateTrail.Count == 0 || w.updateTrail[w.updateTrail.Count - 1] == "Checking..."))
+                        { Pump(); System.Threading.Thread.Sleep(10); }
+                        Pump();
+                        foreach (var t in w.updateTrail) Console.WriteLine("status " + t);
+                        Console.WriteLine($"button enabled-at-click={(enabledAtClick ? "true" : "false")} start-check-running={(startRunning ? "true" : "false")} install={(w.installBtn.Visibility == Visibility.Visible ? "shown" : "hidden")} install-name=\"{AutomationProperties.GetName(w.installBtn)}\"");
+                        var last = w.updateTrail.Count > 0 ? w.updateTrail[w.updateTrail.Count - 1] : "";
+                        w.Close();
+                        return last.Length > 0 && last != "Checking..." ? 0 : 1;
+                    }
                 case "--render":
                     {
                         string png = Opt("--render"), theme = (Opt("--theme") ?? "system").ToLowerInvariant();
@@ -3010,6 +3428,11 @@ namespace FanCurveApp
                         { Console.Error.WriteLine("usage: --render <png> [--config <json>] [--theme dark|light|system] [--width <px>] [--live <C>:<rpm>] [--stats <cpu>,<gpu>,<avg>,<rpm>[,<room>]]"); return 2; }
                         int width = int.TryParse(Opt("--width"), out var wd) && wd >= 360 ? wd : 640;
                         RenderExpand = args.Any(a => a == "--expand");
+                        // --section draws one Settings section; the render width sizes the panel (not under --ui-probe, which
+                        // drives the Settings controls at the page width)
+                        RenderSection = Opt("--section")?.ToLowerInvariant();
+                        RenderWidth = Opt("--ui-probe") == null ? width : 0;
+                        RenderDashboard = !RenderExpand;
                         RenderLive = Opt("--live");
                         RenderStats = Opt("--stats");
                         if (Opt("--ui-probe") is string uiOut)
@@ -3085,6 +3508,7 @@ namespace FanCurveApp
             // the page fill of the asked theme from the Tokens (the app-level Fluent key follows the OS theme headless)
             var bg = new SolidColorBrush(dark ? Tokens.PageDark : Tokens.PageLight);
             if (root is Panel panel) panel.Background = bg;
+            w.PaintPanel(dark);
             for (int i = 0; i < 2; i++)
             {
                 root.Measure(new Size(width, double.PositiveInfinity));
@@ -3096,6 +3520,7 @@ namespace FanCurveApp
             root.Arrange(new Rect(0, 0, width, root.DesiredSize.Height));
             root.UpdateLayout();
             w.WriteStatBounds(root, png + ".bounds.json", width);
+            w.WriteFormBounds(root, png + ".form.json");
             w.WriteRenderUi(png + ".ui.json");
             // tests: the CPU temp driver line and button as drawn (states mocked with FANCURVE_PAWNIO_STUB/VERSION/FEED) and
             // every text of the window (labels, combo items, buttons, names, tooltips), one per line

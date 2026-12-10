@@ -36,12 +36,15 @@ jobs:
           echo "VER=${TAG#v}" >> "$GITHUB_ENV"
 
       # The app, the script and its helpers in one folder: the exe sits next to fan-curve.ps1 (the updater swaps that folder).
+      # README.md and HOW-TO-TUNE.md ship side by side in the zip.
       - name: Build
         shell: bash
         run: |
           dotnet publish app/FanCurveApp.csproj -c Release -r win-x64 --self-contained false -p:Version="$VER" -o dist/pkg
           cp fan-curve.ps1 install-task.ps1 fan-curve.example.json LICENSE dist/pkg/
           cp app/README.md dist/pkg/README.md
+          cp HOW-TO-TUNE.md dist/pkg/HOW-TO-TUNE.md
+          test -f dist/pkg/HOW-TO-TUNE.md || { echo "::error::HOW-TO-TUNE.md is not in dist/pkg."; exit 1; }
 
       # LibreHardwareMonitor (CPU, GPU and board sensors, board fan controls) ships in lhm\ next to the script.
       - name: LibreHardwareMonitor

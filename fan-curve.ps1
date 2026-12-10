@@ -378,7 +378,19 @@ if ($RestoreAuto) {
 $cpuSourcePref = if ($cfg.cpuSource) { ([string]$cfg.cpuSource).Trim().ToLower() } elseif ($cfg.throttleStopIni) { 'throttlestop' } else { 'lhm' }
 $hwinfoOn = ($cfg.hwinfoEnabled -eq $true)
 $script:cpuSource = $null; $script:cpuSourceNow = $null; $script:cpuLoad = $null; $script:gpuFromLog = $null
+# the LHM CPU temp sensor in use (CPU Package, else Core Max as a fallback): Get-CpuTemp sets it, Write-CpuSensor logs a change
+$script:cpuSensor = $null; $script:cpuSensorNow = $null
 function Set-CpuSource([string]$name) { $script:cpuSourceNow = $name }   # no output here: Get-CpuTemp returns a value
+function Write-CpuSensor {
+    # v1.0.1: which LHM CPU temp sensor the fan follows, logged once per change (never every poll). CPU Package first;
+    # Core Max only as a fallback (the two can differ by 5-15 C on laptops, so a fallback is never silent)
+    $n = $script:cpuSensorNow
+    if (-not $n -or $n -eq $script:cpuSensor) { return }
+    if ($n -eq 'Core Max') { Write-Log ('cpu sensor: Core Max (fallback: CPU Package missing or unreadable){0}' -f $(if ($script:cpuSensor) { " (was $($script:cpuSensor))" } else { '' })) }
+    elseif ($script:cpuSensor) { Write-Log "cpu sensor: $n (was $($script:cpuSensor))" }
+    else { Write-Log "cpu sensor: $n" }
+    $script:cpuSensor = $n
+}
 function Write-CpuSource {
     # logged on start (first reading) and on every change; the app reads the last 'cpu source:' line
     $name = $script:cpuSourceNow
@@ -617,9 +629,14 @@ function Get-CpuTemp {
     if ($cpuHw) {
         try {
             $cpuHw.Update()
-            $s = $cpuHw.Sensors | Where-Object { $_.SensorType -eq 'Temperature' -and $_.Name -eq 'CPU Package' } | Select-Object -First 1
-            if (-not $s) { $s = $cpuHw.Sensors | Where-Object { $_.SensorType -eq 'Temperature' -and $_.Name -eq 'Core Max' } | Select-Object -First 1 }
-            if ($s -and $null -ne $s.Value -and $s.Value -gt 0 -and $s.Value -lt 120) { Set-CpuSource 'lhm'; return [double]$s.Value }
+            # v1.0.1: the CPU Total load under LHM too, so the cpu-watch busy trigger (cpuWatch.loadPct) works on lhm
+            $ld = $cpuHw.Sensors | Where-Object { $_.SensorType -eq 'Load' -and $_.Name -eq 'CPU Total' } | Select-Object -First 1
+            if ($ld -and $null -ne $ld.Value -and $ld.Value -ge 0 -and $ld.Value -le 100) { $script:cpuLoad = [double]$ld.Value }
+            # CPU Package first; Core Max only when Package is missing or unreadable (Write-CpuSensor logs which one)
+            foreach ($sn in @('CPU Package', 'Core Max')) {
+                $s = $cpuHw.Sensors | Where-Object { $_.SensorType -eq 'Temperature' -and $_.Name -eq $sn } | Select-Object -First 1
+                if ($s -and $null -ne $s.Value -and $s.Value -gt 0 -and $s.Value -lt 120) { $script:cpuSensorNow = $sn; Set-CpuSource 'lhm'; return [double]$s.Value }
+            }
         } catch {}
     }
     Set-CpuSource 'gpu-only'
@@ -671,9 +688,15 @@ function Get-CurveRpm([double]$t) {
 # ---- reactive parts (each with an on/off switch in fan-curve.json, default on) ----
 function Get-CfgNum([string]$name, [double]$def) { $v = $cfg.$name; if ($null -eq $v) { return $def }; try { return [double]$v } catch { return $def } }
 function Get-CfgOn([string]$name) { $v = $cfg.$name; if ($null -eq $v) { return $true }; return ($v -eq $true) }
-# rise boost: raw max temp up >= riseC since the previous poll -> +boostRpm on the curve target for boostHoldSec
+# rise boost: raw max temp up >= riseC since the previous poll -> +boostRpm on the curve target for boostHoldSec.
+# v1.0.1: the rise must hold for 2 consecutive polls (a one-poll jitter never boosts) and the averaged temp must be at
+# least boostMinTempC (default 65 C: a cool CPU gets no boost). A boost shorter than $boostShortSec drops at once when it
+# ends (no slow ramp-down after it, so a short boost leaves no sawtooth)
 $boostOn = Get-CfgOn 'boostEnabled'
 $riseC = Get-CfgNum 'riseC' 2
+# config key boostMinTempC (HOW-TO-TUNE.md); app: Rise boost > Boost from
+$boostMinC = [math]::Max(0.0, [math]::Min(100.0, [double](Get-CfgNum 'boostMinTempC' 65)))
+$boostShortSec = 20
 $boostRpm = [int]([math]::Max(0, [math]::Min(3000, [math]::Round((Get-CfgNum 'boostRpm' 400) / 100.0, [MidpointRounding]::AwayFromZero) * 100)))
 $boostHoldSec = [math]::Max(0, (Get-CfgNum 'boostHoldSec' 15))
 # slow ramp-down: at most rampDownStep rpm per rampDownEverySec on the way down; ramp-up stays immediate
@@ -828,6 +851,7 @@ if ($AmbientOnce) {
 $samples = New-Object System.Collections.Generic.List[double]
 $current = 0; $loop = 0; $failStreak = 0; $warnedCpu = $false
 $curveT = 0; $prevRaw = $null; $boostUntil = [datetime]::MinValue; $lastChangeAt = [datetime]::MinValue; $lastSig = ''
+$prevRaw2 = $null; $boostFrom = [datetime]::MinValue; $prevBoost = 0; $boostDrop = 0
 $loopRpm = 0
 # hysteresisHoldSec (0..600, default 60): the hysteresis band holds the last curve step at most this long, then the
 # curve value at the temp is followed, so a steady temp below always reaches the curve (README: ramp-down bound)
@@ -846,10 +870,10 @@ Write-Log ("start pid={0} admin={1} cpu={2} dryRun={3} cpuSource={4} hwinfo={5}"
     ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator),
     [bool]$cpuHw, [bool]$DryRun, $cpuSourcePref, $hwinfoOn)
 Write-Log ("fan backend: {0} ({1})" -f $script:fan.name, $script:fan.why)
-Write-Log ("reactive: rpm {0}-{1} fallback {2}; boost={3} (rise >= {4} C, +{5} rpm, {6} s); rampDown={7} ({8} rpm / {9} s); ambient={10} (base {11} C, +{12} rpm/C, every {13} s, {14} {15},{16}){17}" -f
+Write-Log ("reactive: rpm {0}-{1} fallback {2}; boost={3} (rise >= {4} C, +{5} rpm, {6} s); rampDown={7} ({8} rpm / {9} s); ambient={10} (base {11} C, +{12} rpm/C, every {13} s, {14} {15},{16}); boost gate: avg >= {18} C, rise held 2 polls, a boost under {19} s drops at once{17}" -f
     $minRpm, $maxRpm, $fallbackRpm, $(if ($boostOn) { 'on' } else { 'off' }), $riseC, $boostRpm, $boostHoldSec,
     $(if ($rampOn) { 'on' } else { 'off' }), $rampStep, $rampEvery, $(if ($ambOn) { 'on' } else { 'off' }), $ambBase, $ambPerC, $ambEvery,
-    $locName, $locLatQ.ToString($invC), $locLonQ.ToString($invC), $(if ($sim) { ' sim' } else { '' }))
+    $locName, $locLatQ.ToString($invC), $locLonQ.ToString($invC), $(if ($sim) { ' sim' } else { '' }), $boostMinC, $boostShortSec)
 
 # target mode (config mode "target"; default "curve"): a closed loop on the temp targets. Each poll the error is
 # max(cpu - cpuTargetC, gpu - gpuTargetC); above target the loop rpm steps up by targetGainRpmPerC per C (at least 100,
@@ -935,6 +959,7 @@ try {
                 if ($hwinfoOn -and $loop % 20 -eq 0 -and -not $Once -and -not $DryRun) { try { Start-HwInfo } catch { Write-Log "HWiNFO start failed: $($_.Exception.Message)" } }
                 $cpu = Get-CpuTemp
                 Write-CpuSource
+                Write-CpuSensor
                 $gpu = if ($null -ne $script:gpuFromLog) { $script:gpuFromLog } else { Get-GpuTemp }
                 if ($null -eq $cpu -and -not $warnedCpu -and $loop -ge 10) { Write-Log ('CPU temp unreadable (ThrottleStop log, HWiNFO and LHM all failed or off){0}; using GPU only' -f $(if (-not $script:pawnIo) { '; the PawnIO driver is missing' } else { '' })); $warnedCpu = $true }
                 if ($null -ne $cpu -and $warnedCpu) { Write-Log "CPU temp back: $cpu"; $warnedCpu = $false }
@@ -962,9 +987,18 @@ try {
             $af = Get-AmbientFloor $now
             # 3 rise boost on the raw max temp (not the average)
             $rise = if ($null -ne $prevRaw) { [double]$tmax - [double]$prevRaw } else { 0.0 }
-            $prevRaw = $tmax
-            if ($boostOn -and $rise -ge $riseC) { $boostUntil = $now.AddSeconds($boostHoldSec) }
+            # v1.0.1: the rise holds for 2 consecutive polls (the previous poll and this one both >= riseC above the temp
+            # 2 polls back, so +3 then -3 jitter never boosts) and the CPU is warm (avg >= boostMinC)
+            $held = ($null -ne $prevRaw2 -and ([double]$prevRaw - [double]$prevRaw2) -ge $riseC -and ([double]$tmax - [double]$prevRaw2) -ge $riseC)
+            $prevRaw2 = $prevRaw; $prevRaw = $tmax
+            if ($boostOn -and $held -and $tavg -ge $boostMinC) {
+                if ($now -ge $boostUntil) { $boostFrom = $now }
+                $boostUntil = $now.AddSeconds($boostHoldSec)
+            }
             $boost = if ($boostOn -and $now -lt $boostUntil) { $boostRpm } else { 0 }
+            # a boost that lasted under boostShortSec drops its +rpm at once when it ends (no ramp-down sawtooth after it)
+            if ($boost -eq 0 -and $prevBoost -gt 0 -and ($boostUntil - $boostFrom).TotalSeconds -lt $boostShortSec) { $boostDrop = $prevBoost }
+            $prevBoost = $boost
             # 3b target mode: the loop rpm steps toward holding the temp targets; the curve stays the floor
             $base = $curveT; $tgtNote = ''
             if ($tmode) {
@@ -998,8 +1032,10 @@ try {
             $ramp = 'none'
             if ($current -eq 0 -or $want -ge $current) { $target = $want; if ($current -ne 0 -and $want -gt $current) { $ramp = 'up' } }
             elseif (-not $rampOn) { $target = $want; $ramp = 'down direct' }
+            elseif ($boostDrop -gt 0) { $target = [int][math]::Max($want, $current - $boostDrop); $ramp = 'down -{0} (short boost)' -f ($current - $target) }
             elseif (($now - $lastChangeAt).TotalSeconds -ge $rampEvery) { $target = [int][math]::Max($want, $current - $rampStep); $ramp = 'down -{0}' -f ($current - $target) }
             else { $target = $current; $ramp = 'hold {0:N0}s' -f ($rampEvery - ($now - $lastChangeAt).TotalSeconds) }
+            $boostDrop = 0
             $why = 'curve={0} boost=+{1} (rise {2:N1}C{3}) ambient={4} floor={5} ramp={6} final={7}' -f $curveT, $boost, $rise,
                 $(if ($boost -gt 0) { ' until ' + $boostUntil.ToString('HH:mm:ss') } else { '' }), $af.note, $af.floor, $ramp, $target
             $sig = '{0}|{1}|{2}|{3}|{4}' -f $curveT, $boost, $af.floor, $want, $target

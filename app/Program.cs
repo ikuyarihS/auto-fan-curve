@@ -107,6 +107,7 @@ namespace FanCurveApp
                 case "--driver": return PawnIo.Cli(args, cfg);
                 case "--smoke": return Smoke(cfg);
                 case "--render": NewApp(); return MainWindow.Cli(args, cfg);
+                case "--update-ui": NewApp(); return MainWindow.Cli(args, cfg);
                 case "--startup": return MainWindow.Cli(args, cfg);
             }
             // the window path takes only --config <json>, --tray and the tests' --run-key: any other leading argument (an
@@ -173,6 +174,8 @@ Test:
                                    the fan is never written, the real log is untouched) and print its log
   --render <png> [--config <json>] [--theme dark|light|system] [--width <px>] [--expand] [--live <C>:<rpm>]
                                    draw offscreen, never shown (--live: chart temp and actual rpm for tests)
+  --update-ui [--config <json>] [--with-start-check]   click Check for updates headless (FANCURVE_UPDATE_FEED stub)
+                                   and print every status text it showed
   --smoke [--config <json>]        build the window without showing it
 Run:
   --task state|start|stop|restart  the fan-curve scheduled task (stop puts the fan back in auto)

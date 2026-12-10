@@ -35,12 +35,22 @@ namespace FanCurveApp
             return Version.TryParse(t, out var v) ? new Version(v.Major, v.Minor, Math.Max(0, v.Build)) : null;
         }
 
+        // the check's own timeout (the zip download keeps NewHttp's 5 minutes): v1.0.0 used 5 minutes here too, so a
+        // stalled request kept the window's check running with nothing shown
+        public const int CheckTimeoutSec = 15;
+
+        // tests: FANCURVE_UPDATE_FEED=<json file> | fail (a network error); FANCURVE_UPDATE_DELAYMS=<ms> holds a stubbed check
         public static async Task<Release> CheckAsync()
         {
             string json;
             var stub = Environment.GetEnvironmentVariable("FANCURVE_UPDATE_FEED");
-            if (!string.IsNullOrEmpty(stub)) json = await File.ReadAllTextAsync(stub);
-            else using (var http = NewHttp()) json = await http.GetStringAsync(LatestApi);
+            if (!string.IsNullOrEmpty(stub))
+            {
+                if (int.TryParse(Environment.GetEnvironmentVariable("FANCURVE_UPDATE_DELAYMS"), out var ms) && ms > 0) await Task.Delay(Math.Min(ms, 30000));
+                if (stub == "fail") throw new HttpRequestException("network unreachable");
+                json = await File.ReadAllTextAsync(stub);
+            }
+            else using (var http = NewHttp(TimeSpan.FromSeconds(CheckTimeoutSec))) json = await http.GetStringAsync(LatestApi);
             return Parse(json);
         }
 
@@ -68,6 +78,22 @@ namespace FanCurveApp
 
         public static bool IsNewer(Release r) => r?.Version != null && r.Version > Current;
 
+        // one short reason for the window's "Could not check: <reason>"
+        public static string Reason(Exception e)
+        {
+            while ((e is AggregateException || e is System.Reflection.TargetInvocationException) && e.InnerException != null) e = e.InnerException;
+            switch (e)
+            {
+                case TaskCanceledException _: return $"GitHub did not answer within {CheckTimeoutSec} s";
+                case TimeoutException _: return $"GitHub did not answer within {CheckTimeoutSec} s";
+                case HttpRequestException h when h.StatusCode != null: return $"GitHub answered {(int)h.StatusCode} {h.StatusCode}";
+                case HttpRequestException h: return h.Message.Length > 0 ? h.Message : "no connection to GitHub";
+                case JsonException _: return "the release feed is not valid JSON";
+                case FileNotFoundException f: return "the feed file is missing (" + Path.GetFileName(f.FileName ?? "") + ")";
+                default: return e.Message.Length > 0 ? e.Message : e.GetType().Name;
+            }
+        }
+
         // a release install: the exe sits next to fan-curve.ps1; only that folder swaps itself
         public static string InstallDir()
         {
@@ -75,9 +101,9 @@ namespace FanCurveApp
             return File.Exists(Path.Combine(dir, "fan-curve.ps1")) ? dir : null;
         }
 
-        static HttpClient NewHttp()
+        static HttpClient NewHttp(TimeSpan? timeout = null)
         {
-            var c = new HttpClient { Timeout = TimeSpan.FromMinutes(5) };
+            var c = new HttpClient { Timeout = timeout ?? TimeSpan.FromMinutes(5) };
             c.DefaultRequestHeaders.UserAgent.ParseAdd("auto-fan-curve/" + Current);
             return c;
         }

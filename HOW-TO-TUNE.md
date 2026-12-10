@@ -7,7 +7,9 @@ hand edit, turn the task off and on in the app (a Save in the app restarts it fo
 
 ## 1. First run: which backend runs your fan
 
-The app's hero shows the backend the script logged (`fan backend: <name> (<why>)` in the log):
+The app's Settings view (the Settings button at the top right of the dashboard opens it as a side panel; Driver section)
+shows the backend the script logged
+(`fan backend: <name> (<why>)` in the log):
 
 | App line | Meaning |
 |---|---|
@@ -26,11 +28,20 @@ If you see Monitor only:
   writable the script logs `no writable fan found: monitor-only`. With `backend: auto` it looks again now and then
   (every 100 polls), so a driver that comes up after logon is picked up.
 - Check `"backend"` in fan-curve.json is not `"none"`.
-- No CPU temp (the hero says "the fan follows the GPU temp only"): click Install CPU temp driver under the CPU source
-  line and accept the Windows admin (UAC) prompt, then turn the task off and on. The app downloads the official PawnIO
+- Do you need the CPU temp driver? Only when the CPU temp comes from LibreHardwareMonitor (`cpuSource` `lhm`, no
+  ThrottleStop or HWiNFO source): without it the fan follows the GPU temp only. With an older CPU source that works
+  (ThrottleStop, HWiNFO) the fan already works and the driver is optional.
+- No CPU temp (Settings says "the fan follows the GPU temp only"): in Settings, click Install CPU temp driver under the
+  CPU source line and accept the Windows admin (UAC) prompt, then turn the task off and on. The app downloads the official PawnIO
   installer and runs it only after that click and only when its signature is valid. The line then shows
   `CPU temp driver X (latest)`, or Update CPU temp driver when a newer release is out. The script logs
   `cpu driver: PawnIO installed|missing`.
+- Which CPU temp sensor the fan follows: the script logs the source and the sensor once, then only when it changes:
+  `cpu source: lhm`, then `cpu sensor: CPU Package`. When `CPU Package` is missing it falls back to `Core Max` and logs
+  `cpu sensor: Core Max (fallback: CPU Package missing or unreadable)` once (Core Max can read 5-15 C off Package on a
+  laptop, so the curve shifts); a later change logs `cpu sensor: <name> (was <old name>)`. Not repeated every poll.
+- CPU load on lhm: the script reads the LibreHardwareMonitor `CPU Total` load, so the CPU watch "at load" trigger
+  (`cpuWatch.loadPct`, app: CPU watch at load) works without ThrottleStop or HWiNFO.
 
 Headless check, no window: `FanCurveApp.exe --show <fan-curve.json>` shows the config and the fan backend.
 
@@ -39,7 +50,7 @@ Headless check, no window: `FanCurveApp.exe --show <fan-curve.json>` shows the c
 GCC and this app both write fan speeds; only one may own the fans.
 1. In GCC, set its Smart Fan to a fixed or default profile so it stops changing fan speeds (this is a GCC setting,
    outside this app; the app cannot see or change it). Keep GCC for lighting and driver updates.
-2. Start the task (app On), wait for `Fan control: board fan headers through LibreHardwareMonitor`.
+2. Start the task (the round power button on the app dashboard), wait for `Fan control: board fan headers through LibreHardwareMonitor`.
 3. Watch for a few minutes at idle: on lhm the Fan card shows the rpm read back from the board's fan sensors, and the
    log line carries `fan=<rpm>`.
 4. On lhm the script cannot detect GCC: its fan check (`verifyEveryLoops`) compares only the value the script itself
@@ -88,7 +99,8 @@ clamps to on its own; "suggested" = my advice only, nothing enforces it.
 | Key | What it does | Default | Safe range | Symptom it fixes |
 |---|---|---|---|---|
 | `boostEnabled` | switch for the boost | true | true / false | fan jumps on every short spike (false) |
-| `riseC` | jump of the hottest raw temp since the last poll that starts a boost | 2 | app: 1..10 | boost fires too often (raise), load gets hot before the fan reacts (lower) |
+| `riseC` | jump of the hottest raw temp since the last poll that starts a boost; the rise must hold for 2 polls in a row (a one-poll jump that falls back is sensor jitter and never boosts) | 2 | app: 1..10 | boost fires too often (raise), load gets hot before the fan reacts (lower) |
+| `boostMinTempC` | the boost starts only when the averaged temp (the one the curve uses) is at or above this; below it a rise adds no rpm | 65 | app: 40..100 (Rise boost: Boost from (°C)); script: 0..100 | boost noise at idle or light load (raise), warm load gets hot before the fan reacts (lower) |
 | `boostRpm` | extra rpm on top of the curve while boosting | 400 | app and script: 0..3000, steps of 100 | spikes reach the hot band (raise), boost too loud (lower) |
 | `boostHoldSec` | how long a boost lasts after the last jump | 15 | app: 0..120 | short bursts of noise (lower) |
 
@@ -96,7 +108,7 @@ clamps to on its own; "suggested" = my advice only, nothing enforces it.
 
 | Key | What it does | Default | Safe range | Symptom it fixes |
 |---|---|---|---|---|
-| `rampDownEnabled` | switch: on the way down the fan drops at most one step per interval; going up stays immediate | true | true / false | fan pumping up and down (keep true) |
+| `rampDownEnabled` | switch: on the way down the fan drops at most one step per interval; going up stays immediate. After a boost shorter than about 20 s there is no slow ramp-down: the fan goes straight back to the curve, so a short boost leaves no sawtooth | true | true / false | fan pumping up and down (keep true) |
 | `rampDownStep` | largest drop per step | 100 | app: 100..1000, steps of 100 | fan stays loud long after load (raise) |
 | `rampDownEverySec` | seconds between two drops | 15 | app: 1..120 | slow to quiet down (lower), audible stepping (raise) |
 
@@ -157,7 +169,8 @@ maxRpm the ceiling; boost, room floor and ramp-down still apply on top.
 1. Back up first: copy `fan-curve.json` to `fan-curve.json.bak-<date>`. (A Save in the app also keeps
    `fan-curve.json.bak`, and `-Generate` keeps the old file as `fan-curve.json.bak`.) Roll back = copy the backup over
    `fan-curve.json`, then turn the task off and on.
-2. Start from `fan-curve.example.json` (the defaults above), or press a preset in the app's curve card and fine-tune
+2. Start from `fan-curve.example.json` (the defaults above), or press a preset in the app's Settings panel (the Curve
+   card, under the point table) and fine-tune
    it: Quiet / Balanced / Cool fill the curve from your min and max fan (each point = temp °C : share of the way from
    min fan to max fan, rpm snapped to 100): Quiet 55:0 65:0.1 72:0.25 78:0.5 83:0.75 88:1 (quieter, runs warmer);
    Balanced 50:0 60:0.2 68:0.4 75:0.6 81:0.85 86:1 (the default shape); Cool 45:0.1 55:0.3 62:0.5 70:0.7 76:0.9 82:1
@@ -165,12 +178,13 @@ maxRpm the ceiling; boost, room floor and ramp-down still apply on top.
    range and your targets: `fan-curve.ps1 -Config <json> -Generate -DryRun` prints it, without `-DryRun` it writes it.
 3. Try a change without touching the fan: `FanCurveApp.exe --simulate <fan-curve.json> 60,70,80:72 [--ambient 32]`, and
    `FanCurveApp.exe --validate <fan-curve.json>` (exit 1 + one `invalid:` line per problem).
-4. Change one knob at a time, apply it (`FanCurveApp.exe --apply <fan-curve.json> $.minRpm=2600` or the app's number boxes / curve chart
-   and Save), then test 10 to 15 minutes at idle and 10 to 15 minutes under a real load (game, render, build).
+4. Change one knob at a time, apply it (`FanCurveApp.exe --apply <fan-curve.json> $.minRpm=2600` or the number boxes / curve
+   table in the app's Settings panel and Save), then test 10 to 15 minutes at idle and 10 to 15 minutes under a real load
+   (game, render, build).
    `--apply` edits only keys already in the file (an unknown key prints `invalid`, exit 3): the target-mode keys,
    `hysteresisHoldSec` and the lhm keys are not in `fan-curve.example.json`, so add them by hand first (then turn
    the task off and on).
-5. What to watch in the app:
+5. What to watch on the app's dashboard (the stat cards and the curve chart):
    - CPU, GPU and Avg cards: Cool (blue) below curve point 1's temp, Warm (orange) up to the temp where the curve reaches
      max fan, Hot (red) at or above it. In target mode CPU and GPU are banded on their targets: At target (orange)
      inside the margin band, Hot (red) over the target.
@@ -219,7 +233,7 @@ Cool-first recipe:
   `fallbackRpm` (not at the first loss; never in monitor only or -DryRun).
 - The lhm backend never writes a pump or cooler header (pump, AIO, liquid, coolant, cooler, water) and never a GPU fan.
 - On exit (Ctrl+C, end of the script) the fan goes back to auto mode where the backend has one (`onExit` `auto`).
-  Turn off in the app stops the task and runs `fan-curve.ps1 -RestoreAuto`; headless:
+  Turning the power button off in the app stops the task and runs `fan-curve.ps1 -RestoreAuto`; headless:
   `FanCurveApp.exe --task restore-auto`.
 - Headless commands (no window, exit 0 on success; `FanCurveApp.exe --help` lists them all): `--show`, `--validate`,
   `--apply`, `--simulate`, `fan-curve.ps1 -Generate -DryRun`, and `fan-curve.ps1 -Calibrate` (admin; stop the

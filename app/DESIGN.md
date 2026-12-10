@@ -20,16 +20,24 @@ The code reads every token below from one place: `MainWindow.Tokens` in `app/Mai
 | text.body / text.dense / text.cue | 14px / 12px / 12px | Y-1 |
 | text.hero / text.stat / text.title / text.display / text.icon | 28px / 20px / 28px / 40px / 16px, tabular figures | Y-8 |
 | space.scale | 2 (S0: small text offsets and the invalid-box border), 4, 8, 12, 16, 20, 24 | Y-2, G-1 |
-| radius.sm / md / pill | 4 / 8 / 12px (md: cards; sm: stat cards nested in the hero card, concentric; pill: the one-line state pill) | E-1, E-6, E-7 |
+| radius.sm / md / pill | 4 / 8 / 12px (md: cards; sm: stat cards nested in the hero card, concentric; pill: the preset segment pill) | E-1, E-6, E-7 |
 | border.hairline | 1px (card, pill, segmented track and pill, footer and curve dividers) | E-1 |
 | box.max | 240px (a number box, settings or curve table, never stretches past this, so the value stays near its label) | G-1 |
-| target.min | 32px (number box, steppers, remove) | I-1 |
-| dial.hero / dial.stat / dial.stroke | 128px / 96px / 8px (CP-31 arc gauges in the stat cards; room dial 10 to 40 °C) | CP-31 |
+| target.min | 32px (number box, remove) | I-1 |
+| stepper.inline | 24px (the - and + inside a number box's right edge, Fluent NumberBox style; arrow keys and the wheel step too) | I-1, G-4 |
+| row.form / form.label | 40px form row / 128px label column; the control column starts right after it, shared by every row | G-1, G-3 |
+| panel.min / panel.max / panel.share | 320px / 440px / 40% of the page (the Settings panel width) | Z-22 |
+| dash.min | 560px (the dashboard width kept beside a pushed panel; less = the panel overlays) | Z-22, G-3 |
+| color.panel dark / light | #2B2B2B / #FBFBFB (the panel fill, one layer above color.page) | C-4, A-8 |
+| dial.stat / dial.stroke | 72px / 6px (CP-31 arc gauges, one size for all five stat cards, Room included; room dial 10 to 40 °C) | CP-31 |
+| card.min | 140px (the narrowest stat card; the even grid below picks the column count from it) | G-1 |
+| glyph.add / glyph.remove / glyph.delete | Segoe Fluent Icons U+E710 / U+E738 / U+E74D at text.icon (curve table steppers + and -, and the trash button), one family, size and baseline | G-4, I-1 |
+| glyph.settings / glyph.back | Segoe Fluent Icons U+E713 / U+E72B at text.icon (the Settings button, the Back button) | G-4 |
 | press.scale | 0.97 | K-16 |
 | motion.personality | calm | K-28 |
 | motion.feedback | 100ms | K-1, K-16 |
 | motion.state | 150ms | K-1 |
-| motion.panel | 200ms opacity fade when a Settings section opens (runs under reduced motion too) | K-1, K-4 |
+| motion.panel | 200ms: the Settings panel slides in from the right, ease-out (reduced motion: fade only); a Tuning group's 200ms opacity fade when it opens | K-1, K-4 |
 | motion.entrance | 250ms fade with a short rise, cards staggered 40ms apart, first 8 only (CP-22) | K-1, K-9, K-16 |
 | repeat.delay / repeat.interval | 400ms / 80ms (number box step buttons held down) | I-3 |
 | balloon | 3000ms (tray hint) | Z-25 |
@@ -37,11 +45,71 @@ The code reads every token below from one place: `MainWindow.Tokens` in `app/Mai
 | tooltip.delay | WPF default (about 400ms) | Z-25 |
 | segmented.max | 360px wide (Quiet / Balanced / Cool, CP-28) | Z-10 |
 
+## Layout: dashboard and Settings panel
+One window: the dashboard, and Settings as a right side panel (owner 2026-12-10). The Settings button (glyph.settings,
+top right of the dashboard) opens or closes it; Back (glyph.back) and Esc close it; in overlay a click on the dimmed
+dashboard closes it too. The dashboard stays visible while editing. Chosen over a second window and over the v1.0.1
+draft's full-page view swap (a `ContentControl`-style host showing one view at a time): one taskbar entry, the live
+numbers stay in sight while a value changes, no second window on the same config.
+
+Rule IDs (BASE-DESIGN-GUIDE.md, section 9 and the rest), each checked on the `--render` PNGs and the `.form.json` file:
+- D-1..D-6 (dashboards): the dashboard is the stat cards and the curve chart only; no explanatory paragraph and no raw
+  log line on it (the chart's editing hint is the card's tooltip). D-5: each card states its latest value with its
+  unit and a band word under it.
+- Z-22 (side drawer): the panel is 40% of the page (panel.share), never under 320px or over 440px. Push drawer: when the
+  page keeps dash.min (560px) beside the panel, the panel takes its own column and the dashboard narrows; before that
+  the window first widens by the panel when the work area has room (and narrows back on close). Narrower, the panel
+  overlays the dashboard on the right over a scrim.
+- G-3 (density follows use): the dashboard is airy (24px page margin, the large dials); the panel is compact (16px
+  margin, 40px form rows, 12px section header labels).
+- C-2 (one accent): Save is the one accent action; the selected section shows with a neutral underline and fill.
+- V-7 (data ink): the chart card carries no note and no extra border beyond the card hairline; nothing is added to
+  the plot this round.
+- A-8 (blur and acrylic only where they mean something): the elevation shadow and the scrim are on the overlay panel
+  only; the window has the Mica backdrop (DWM, frame and title bar on Windows 11), the page keeps its opaque fill so
+  every text stays 4.5:1.
+- K-1 (motion durations): the panel slides in over motion.panel (200ms, ease-out, inside 150 to 300ms); reduced motion
+  fades only.
+
+Panel: a segmented header (icon over a short word) shows one section at a time: Curve (the point table, presets),
+Fan task (task on/off and its state line, first run, the room caption, Start with Windows, the CPU watch log), Tuning
+(the settings groups and Location, open in the window), Driver (the fan backend line, the CPU source line, the CPU temp
+driver box, the older-source choice), About (Check for updates with the version, the config path). Headless checks
+with no `--section` draw every section; `--render --section curve|task|tuning|driver|about` draws one.
+
+Form grid (T-3): one label column (form.label) and one control column for every number box, 40px rows; a reactive
+switch sits on its own row and its numbers follow as rows with the label indented 24px, disabled while the switch is
+off; the - and + steppers sit inside the box (stepper.inline); the unit is in the label, "Name (unit)" (the point
+table: in the column header), never beside the box, so every row stays 40px and nothing is cut; the range shows only under a bad value, as its reason.
+
+- Dashboard: the five stat cards (CPU, GPU, Avg, Fan, Room (est.)) and the curve chart, nothing else, plus one round
+  icon-only power toggle in the header (power.size 64px, glyph 28px, ring 2px): on = accent ring, accent glyph and an
+  accent glow; off = neutral strong-stroke outline; the ring and glyph colours and the glow fade in Tokens.MotionStateMs (150 ms); disabled or busy = 50% opacity. Its tooltip and accessible name
+  carry the state ("Fan task: on - click to turn off" / "Fan task: off - click to turn on", else the task state, e.g. not
+  installed, with the toggle disabled). No pill and no state sentence (owner steer 2026-12-10; SLEEK-PLAYBOOK SL-1, SL-5).
+  Every other control is in the panel.
+- Stat cards, even grid: columns = min(5, floor(width / card.min)), rows = ceil(5 / columns), then columns =
+  ceil(5 / rows); every card has the same width and height (Room too, same dial.stat), and a short last row is centred.
+  Result: 5 in one row at about 900px and up, 3+2 at middle widths, 2+2+1 at the narrowest; never one card on a row
+  beside empty space while another row has room for it.
+- Check for updates, the v1.0.0 cause: the start check disabled the button and wrote nothing until it ended, with the
+  download's 5 minute timeout, so a slow answer left a dead button. Now no check disables it, a click joins a running
+  check, and the check has its own 15 s timeout.
+- Settings panel: task on/off and its state line, the curve point table and presets, the settings groups, the fan
+  backend and CPU temp driver box, location, Check for updates with the version, and the log lines. Every v1.0.0
+  control is kept; none is lost in the move.
+- Curve table row: point number, °C box with - and + steppers, rpm box with - and + steppers, then a trash button
+  (glyph.delete) with tooltip and accessible name "Remove point N"; both steppers use the same icon family and size.
+- Check for updates: a click always shows a line next to the button: "Checking..." at once, then "Up to date (x.y.z)",
+  "Update available: x.y.z" with an Install button, or "Could not check: <reason>".
+- CPU temp driver box: one or two short lines saying when the driver is needed (CPU temp through LibreHardwareMonitor
+  with no ThrottleStop or HWiNFO source) and when it is optional (an older CPU source works, so the fan already works).
+
 ## Overrides (by base rule ID)
 | Rule | Change | Reason |
 |---|---|---|
 | Y-3 | 14px body | WPF desktop tool at 96 dpi; Fluent body size is 14px |
-| I-1 | 32px targets | desktop mouse and keyboard tool; above the 24px floor |
+| I-1 | 32px targets; the number box steppers 24px inside the box | desktop mouse and keyboard tool; the steppers sit at the 24px floor because arrow keys, Page Up/Down and the wheel step the same box |
 | A-7 | no `impeccable detect` | WPF, not HTML: the detector cannot read it; its rules are checked on the `--render` PNGs instead |
 | K-16 | hover and press feedback from the Fluent control styles | WPF has no CSS transitions; the Fluent theme animates its own states |
 | C-10 | the unfilled dial track is decorative (about 1.2:1) | the value arc (3:1 or more on its card), the number and the band word carry the reading; a strong track would compete with the arc |

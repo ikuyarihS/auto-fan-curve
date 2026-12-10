@@ -26,8 +26,8 @@ The fan backend is picked at run time behind one interface; the script logs whic
 | LibreHardwareMonitor | desktop boards whose fan controller LibreHardwareMonitor can write | yes, where the board allows it | yes, where the controller has auto |
 | Monitor only | anything else, or no writable fan found | no: temps, fan rpm and room temp are shown, the fan is left alone | not needed |
 
-No writable fan is never a crash: the app and the script fall back to monitor only and say so. The hero (the app's
-top "Now" card with the live values, see App below) shows the fan
+No writable fan is never a crash: the app and the script fall back to monitor only and say so. The app's Settings panel
+(see App below) shows the fan
 backend in use ("Fan control: ..." or "Monitor only: ..."). In monitor only and LibreHardwareMonitor mode the Fan card
 shows the rpm read back from the board's fan sensors ("-" when none reads), never the curve target.
 The LibreHardwareMonitor backend writes board fan headers only: never a pump or cooler header (names with pump, AIO,
@@ -35,9 +35,9 @@ liquid, coolant, cooler or water) and never a GPU fan. `"lhmControls": ["CPU Fan
 control names.
 
 Temps, self sufficient: the CPU source is LibreHardwareMonitor (`lhm\` next to the script in the release), which needs the
-PawnIO driver; the window shows the driver state under the CPU source line and installs or updates it on a click (see App
+PawnIO driver; Settings shows the driver state under the CPU source line and installs or updates it on a click (see App
 and Owner steps). GPU temp comes from LibreHardwareMonitor (NVIDIA, AMD, Intel), with nvidia-smi as the fallback. When no
-CPU temp can be read the hero says "the fan follows the GPU temp only", never silently.
+CPU temp can be read the app says "the fan follows the GPU temp only", never silently.
 
 ## Safety
 
@@ -45,7 +45,7 @@ CPU temp can be read the hero says "the fan follows the GPU temp only", never si
 - Sensor loss (no CPU and no GPU temp) or another poll error: after 3 failed polls in a row the fan goes to
   `fallbackRpm` (not at the first loss; never in monitor only or -DryRun).
 - On exit (Ctrl+C, end of the script) the fan goes back to auto mode where the backend has one.
-- Turn off in the app stops the task, then runs `fan-curve.ps1 -RestoreAuto` hidden: the fan goes back to auto mode
+- Turning the power button off in the app stops the task, then runs `fan-curve.ps1 -RestoreAuto` hidden: the fan goes back to auto mode
   where the backend has one (the app shows an error when that restore fails).
 - Save checks every value before it writes (see Editing below) and keeps `fan-curve.json.bak`.
 
@@ -64,19 +64,32 @@ the install folder (your `fan-curve.json` is not in the zip, so it is kept) and 
 install (FanCurveApp.exe next to fan-curve.ps1) swaps itself; a build from source gets a link to the release page.
 The version lives in `app/FanCurveApp.csproj` (`<Version>`). A release is made by pushing a tag
 `v<major>.<minor>.<patch>`: `.github/workflows/release.yml` builds the app with that version, adds the script,
-LibreHardwareMonitor and the example config, and attaches the zip. Headless check: `FanCurveApp.exe --update`.
+LibreHardwareMonitor, the example config, this README and HOW-TO-TUNE.md, and attaches the zip. Headless check:
+`FanCurveApp.exe --update`.
+Check for updates (Settings) always answers next to the button: "Checking..." at once, then "Up to date (x.y.z)",
+"Update available: x.y.z" with an Install button, or "Could not check: <reason>". In v1.0.0 the start check disabled
+the button and showed nothing until it ended, with a 5 minute timeout, so a slow GitHub answer left a dead button; now no
+check disables it, a click during a running check joins it, and the check gives up after 15 s with its reason.
 
 ## App
 
+- Layout: one window, the dashboard plus a Settings side panel (app/DESIGN.md, Layout).
+  The dashboard shows only the five stat cards and the curve chart, plus one round power toggle in its header (accent ring when the fan task is on, neutral outline when off; hover for the state); the Settings button (top right)
+  opens the panel on the right with everything else, one section at a time (Curve, Fan task, Tuning, Driver, About):
+  task on/off and its state line, the curve point table and presets, the settings groups, the fan backend and CPU temp
+  driver box, location, Check for updates and the version, and the log lines. The panel slides in beside the
+  dashboard (the window widens when the screen has room) or over it on a narrow window; the dashboard stays visible.
+  Back (or Esc) closes it.
 - On/off: starts or stops the RazerFanCurve scheduled task and shows its real state (Task Scheduler, polled every 3 s).
-  Turn off puts the fan back in auto (`fan-curve.ps1 -RestoreAuto`, run hidden once the task stopped); a Save restart
+  Turning it off puts the fan back in auto (`fan-curve.ps1 -RestoreAuto`, run hidden once the task stopped); a Save restart
   does the same only when the task does not come back. The lhm backend needs admin to write its fan controls, so from a
   non-admin app its restore can fail; the app then says so.
-- Hero: a grid of equal stat cards, label above, value with a smaller unit on one baseline. It shows only the values
+- Dashboard stat cards: a grid of equal stat cards, label above, value with a smaller unit on one baseline. It shows only the values
   that drive the fan: CPU, GPU, Avg (the value the curve reads: the hotter of CPU and GPU, averaged) and Fan are the
   primary cards, each card with its icon; Room (est.) (the indoor estimate that sets the room-temp floor, logged by the
-  script as `ambient=indoor X C`) sits in its own group with a detail caption (your room temp, the outdoor nudge, and the
-  Open-Meteo outdoor temp, location and updated time from ambient.json; no outdoor reading = your room temp alone).
+  script as `ambient=indoor X C`) is the fifth card in the same row, the same size and dial as the others; its detail
+  caption (your room temp, the outdoor nudge, and the Open-Meteo outdoor temp, location and updated time from
+  ambient.json; no outdoor reading = your room temp alone) is in Settings under the task state line.
   Each value is colour coded with a word under it (never colour alone): CPU, GPU and Avg on one scale from the saved
   curve, Cool (blue) below curve point 1's temp, Warm (orange) from it up to the temp where the curve reaches max fan,
   Hot (red) at or above that. Fan has its own rpm bands in the same three colours: Low (blue) at or below point 1's
@@ -92,9 +105,10 @@ LibreHardwareMonitor and the example config, and attaches the zip. Headless chec
   (the curve is only the fan's floor there) and Fan reads "Target mode: no curve band", or "Max fan" in red at max rpm.
   The "Last log line" never shows humidity (it drives nothing); the script logs the Open-Meteo reading as
   `ambient: outdoor=X C`.
-  Each row holds as many equal cards as fit at 150 px; the rest wrap to the next row, and a value scales down inside its
-  own card, so no value meets another at any window width.
-- Settings > reactive: Rise boost, Slow ramp-down, Room-temp floor (keys boostEnabled, riseC, boostRpm, boostHoldSec,
+  The five cards (Room the same size as the others, one dial size) sit in one row at about 900 px and up; narrower,
+  they wrap evenly (3+2, then 2+2+1 at the narrowest), every card the same width, never a lone card beside empty space.
+  A value scales down inside its own card, so no value meets another at any window width.
+- Settings > reactive: Rise boost, Slow ramp-down, Room-temp floor (keys boostEnabled, riseC, boostMinTempC, boostRpm, boostHoldSec,
   rampDownEnabled, rampDownStep, rampDownEverySec, ambientEnabled, ambientBaseC, ambientRpmPerC, ambientEverySec; a missing key
   = the script default). Location: locationMode "auto" (default: Windows location, only when Windows already allows it for
   desktop apps, never a prompt; rounded to 2 decimals) or "manual" (Open-Meteo city search or raw lat/lon). The app writes
@@ -105,20 +119,27 @@ LibreHardwareMonitor and the example config, and attaches the zip. Headless chec
   4000, average 4, hysteresis 3, poll 3 s, every reactive switch on. Load puts it in the editor; Save (or
   `--preset apply <json> "Work (2026-12)"`) writes it. The build never changes a live fan-curve.json.
 - Headless: `--location show|detect|search <q>|manual <q> --config <json>` (tests: env FANCURVE_LOCATOR_STUB=allowed:lat,lon|denied|error,
-  FANCURVE_GEOCODE_STUB=<file>); `--render <png> --expand` draws the window offscreen (never shown) with Settings open
+  FANCURVE_GEOCODE_STUB=<file>); `--render <png>` draws the dashboard offscreen (never shown), `--render <png> --expand`
+  the dashboard with the Settings panel open (push or overlay by `--width`) and its Tuning groups open, every section
+  unless `--section curve|task|tuning|driver|about` picks one (`<png>.form.json`: the number box grid and the panel);
+  `--update-ui [--with-start-check]` clicks Check for updates headless
+  (env FANCURVE_UPDATE_FEED=<json file>|fail, FANCURVE_UPDATE_DELAYMS=<ms>) and prints every status text it showed;
+  `--render` writes its PNG
   and prints a render-info line. Test inputs: `--live <C>:<rpm>` sets the chart's live temp and fan rpm, `--stats
   <cpu>,<gpu>,<avg>,<rpm>[,<room>]` the hero values (no room = the estimate from the config and ambient.json);
   `<png>.bounds.json` gets the hero card and value boxes with each value's band, colour and cue word, and
   env FANCURVE_CHART_LAYOUT=<file> gets `<file>.texts.json` (every chart text box, the plot, the dots) and
   `<file>.fanline.json` (the fan line's y, label and segments).
-- Editing: every value is a number box with its unit (75 °C, 15 s, 100 rpm). Type a value, step it with the Up/Down
-  keys or the mouse wheel, or press the small up/down buttons beside it; hold Shift for steps of 5 °C or 500 rpm (five
+- Editing: every value is a number box; its label names the unit ("Min fan (rpm)", "Hold (s)"). Type a value, step it with the Up/Down
+  keys or the mouse wheel, or press the - and + steppers inside it; hold Shift for steps of 5 °C or 500 rpm (five
   steps on other boxes). Each box takes its min, max and step from the app's one field table (ConfigStore), the same
   table Save and `--validate` check against: curve temps in 1 °C steps inside 30 to 100, curve rpm in 100 rpm steps
   inside minRpm to maxRpm, min/max/fallback fan inside 2000 to 5000; a value past a limit is clamped to it. Tab moves
   through the boxes in reading order and every box carries an accessible name.
-- Curve: a chart on top (temp across, rpm up) and a table of points under it, two number boxes per row (°C, rpm); the
-  two stay in sync. On the chart, drag a point to move it (it snaps to 1 °C and 100 rpm, the field steps),
+- Curve: the chart on the dashboard (temp across, rpm up) and the table of points in Settings, two number boxes per row
+  (°C, rpm), each with - and + steppers drawn from the same icon font (Segoe Fluent Icons, same size and baseline), and
+  a trash button at the row end with tooltip and accessible name "Remove point N"; the chart and the table stay in
+  sync. On the chart, drag a point to move it (it snaps to 1 °C and 100 rpm, the field steps),
   double-click to add a point, right-click a point to remove it. Live checks: a temp that is not above the row before
   it, or an rpm outside min to max fan, turns that box red with a one-line reason under it, and Save stays disabled
   until it is fixed. Presets Quiet / Balanced / Cool fill the curve in one press, then you fine-tune; each one passes
@@ -133,7 +154,7 @@ LibreHardwareMonitor and the example config, and attaches the zip. Headless chec
   poll every), Target mode (`cpuTargetC` 40 to 100 °C, `gpuTargetC` 40 to 100 °C, `targetMarginC` 0 to 20 °C in 0.5
   steps, `targetGainRpmPerC` 0 to 2000 rpm/°C, `targetMaxStepRpm` and `targetDownStepRpm` 100 to 3000 rpm,
   `targetDownEverySec` 3 to 120 s: the script's clamps with an upper bound the app sets), Backend (verify fan every),
-  CPU watch (the `cpuWatch` keys), plus the Room and outdoor switch boxes. Under each box a hint gives its allowed range;
+  CPU watch (the `cpuWatch` keys; its CPU load comes from ThrottleStop, HWiNFO or the LHM `CPU Total` load sensor), plus the Room and outdoor switch boxes. Under each box a hint gives its allowed range;
   its tooltip leads with the "symptom it fixes" text, kept in one table (`ConfigStore.Symptoms`, each text the
   HOW-TO-TUNE.md cell verbatim; a probe compares the two). In target mode a target key the file lacks still gets its box,
   at the script default, under a note naming those keys; change one and Save adds that one key to fan-curve.json (every
@@ -151,7 +172,9 @@ LibreHardwareMonitor and the example config, and attaches the zip. Headless chec
   fan-curve.json.bak and changes only the edited numbers (every other byte of the file stays as it was).
   fan-curve.ps1 reads its config once at start, so Save restarts a running task.
 - Live: last cpu/gpu/fan line of fan-curve.log and the last 8 lines of the cpu-watch log.
-- CPU temp driver (PawnIO), under the CPU source line: `Install CPU temp driver` (not installed), `Update CPU temp driver
+- CPU temp driver (PawnIO), in Settings under the CPU source line. Do you need it? Only for the CPU temp through
+  LibreHardwareMonitor with no ThrottleStop or HWiNFO source (without it the fan follows the GPU temp only); with an
+  older CPU source that works, the fan already works and the driver is optional. The button reads `Install CPU temp driver` (not installed), `Update CPU temp driver
   (installed X, latest Y)` (older than the latest release), `Update CPU temp driver (installed version unknown, latest Y)`
   or `CPU temp driver X (latest)`. A missing driver says "the fan follows the GPU temp only" only when the CPU temp would
   come from LibreHardwareMonitor; with an older source (ThrottleStop, HWiNFO) that works it says the driver lets the app
@@ -190,7 +213,7 @@ Every command runs headless (no window) and exits 0 on success. `FanCurveApp.exe
 | try a config without touching the fan | `FanCurveApp.exe --simulate <fan-curve.json> 60,70,80:72 [--ambient 32]` |
 | a curve from nothing | `fan-curve.ps1 -Config <json> -Generate -DryRun` (prints it), then without `-DryRun` to write it |
 | measure the cooling | `fan-curve.ps1 -Calibrate` (admin; stop the scheduled task first, else it exits 4; aborts with exit 3 and restores auto at `calibrateMaxC` or after `calibrateNullMax` reads in a row with no temp) |
-| fan back to auto | `fan-curve.ps1 -RestoreAuto [-Config <json>]` or `FanCurveApp.exe --task restore-auto` (exit 4 while another fan-curve.ps1 holds the fan: the task, or a calibrate run); `--task stop` and the app's Turn off do this after stopping the task |
+| fan back to auto | `fan-curve.ps1 -RestoreAuto [-Config <json>]` or `FanCurveApp.exe --task restore-auto` (exit 4 while another fan-curve.ps1 holds the fan: the task, or a calibrate run); `--task stop` and the app's power button (off) do this after stopping the task |
 
 Key schema (fan-curve.json; a missing key takes the default):
 
@@ -206,7 +229,7 @@ Key schema (fan-curve.json; a missing key takes the default):
 | `minRpm`, `maxRpm`, `fallbackRpm` | number | 2600, 5000, 4000 | fan limits (clamped to the backend: razer 2000..5000, lhm 500..10000); fallbackRpm after 3 failed polls in a row (sensor loss or a fan error), never in monitor only; it is held to the backend range only, not to minRpm..maxRpm |
 | `intervalSec`, `avgSamples`, `hysteresisC`, `verifyEveryLoops` | number | 3, 4, 3, 5 | in that order: intervalSec 3 = seconds between two polls; avgSamples 4 = readings averaged into the value the curve reads; hysteresisC 3 = the hysteresis band in °C (see hysteresisHoldSec); verifyEveryLoops 5 = razer backend only: every 5th poll the script reads the fan back and writes the rpm again when it is not in manual mode at the set rpm (another tool took over; the log line carries `(re-assert)`). On lhm the check compares only the value the script itself set, so it cannot see an outside write (GCC): watch the rpm instead |
 | `hysteresisHoldSec` (s) | number, 0..600 | 60 | the hysteresis band holds the last curve step at most this long, then the curve value at the temp is followed |
-| `boostEnabled`, `riseC`, `boostRpm`, `boostHoldSec` | bool, number | true, 2, 400, 15 | rise boost |
+| `boostEnabled`, `riseC`, `boostMinTempC`, `boostRpm`, `boostHoldSec` | bool, number | true, 2, 65, 400, 15 | rise boost: a rise of riseC C held for 2 polls, only when the averaged temp is at least boostMinTempC (app: Boost from, 40..100); a boost under 20 s drops at once when it ends |
 | `rampDownEnabled`, `rampDownStep`, `rampDownEverySec` | bool, number | true, 100, 15 | slow ramp-down |
 | `ambientEnabled`, `ambientBaseC`, `ambientRpmPerC`, `ambientEverySec` | bool, number | true, 25, 100, 900 | room-temp floor: indoor estimate above ambientBaseC adds ambientRpmPerC per C (default room 26 C: +100 rpm) |
 | `roomTempC` (C) | number, 10..40 | 26 | your room temp (indoors); drives the room-temp floor. The older `indoorSetpointC` is read when it is missing |
@@ -261,8 +284,8 @@ LibreHardwareMonitor once the CPU temp driver is installed.
    log off and on). Nothing changes on the live machine before that.
 2. Exit behaviour changed: on Ctrl+C or end of the script the fan now goes back to auto mode (`onExit` default
    `"auto"`), where before it was set to the fallback rpm (4000). To keep the old behaviour add `"onExit": "fallback"` to
-   your `fan-curve.json`. Turn off in the app stops the task and then puts the fan back in auto (`-RestoreAuto`).
-3. CPU temp driver: if CPU temp is missing, click Install CPU temp driver under the CPU source line (Update CPU temp
+   your `fan-curve.json`. Turning the power button off in the app stops the task and then puts the fan back in auto (`-RestoreAuto`).
+3. CPU temp driver: if CPU temp is missing, click Install CPU temp driver in Settings under the CPU source line (Update CPU temp
    driver when a newer release is out), accept the Windows admin (UAC) prompt, then turn the task off and on. The app
    downloads the official `PawnIO_setup.exe` from the latest GitHub release of namazso/PawnIO.Setup (https from github.com,
    into a fresh folder under `%TEMP%` that is deleted afterwards), refuses it unless its Authenticode signature is Valid
@@ -272,6 +295,8 @@ LibreHardwareMonitor once the CPU temp driver is installed.
 4. Board fans (LibreHardwareMonitor backend): the task must run elevated (install-task.ps1 does this). If a header drives
    a pump under a generic name, list your real fan headers in `"lhmControls"` or set `"backend": "none"`.
 5. First release: push a tag `v1.0.0`; the workflow makes the release the updater finds.
+6. v1.0.1 (dashboard and Settings split, HOW-TO-TUNE.md in the zip): main pushes the signed tag `v1.0.1`; the running
+   app offers it through Check for updates, then turn the task off and on once (step 1).
 
 ## License
 
