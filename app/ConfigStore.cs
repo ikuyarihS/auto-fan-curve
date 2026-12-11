@@ -173,7 +173,10 @@ namespace FanCurveApp
         static JsonDocument ParseJson(byte[] b)
         {
             int off = b.Length >= 3 && b[0] == 0xEF && b[1] == 0xBB && b[2] == 0xBF ? 3 : 0;
-            return JsonDocument.Parse(new ReadOnlyMemory<byte>(b, off, b.Length - off), new JsonDocumentOptions { AllowTrailingCommas = true, CommentHandling = JsonCommentHandling.Skip });
+            var doc = JsonDocument.Parse(new ReadOnlyMemory<byte>(b, off, b.Length - off), HeaderConfig.Strict);
+            var dup = HeaderConfig.CaseDupKey(doc.RootElement);
+            if (dup != null) { doc.Dispose(); throw new JsonException("duplicate key \"" + dup + "\" (keys differing only in case count as one; fan-curve.ps1 cannot load this file)"); }
+            return doc;
         }
 
         static Place PlaceOf(JsonElement o)
@@ -221,7 +224,7 @@ namespace FanCurveApp
         static Dictionary<string, ValueSpan> TopLevel(byte[] b, int off)
         {
             var res = new Dictionary<string, ValueSpan>(StringComparer.Ordinal);
-            var rd = new Utf8JsonReader(new ReadOnlySpan<byte>(b, off, b.Length - off), new JsonReaderOptions { AllowTrailingCommas = true, CommentHandling = JsonCommentHandling.Skip });
+            var rd = new Utf8JsonReader(new ReadOnlySpan<byte>(b, off, b.Length - off), ConfigStore.PlainJson);
             if (!rd.Read() || rd.TokenType != JsonTokenType.StartObject) throw new InvalidDataException("the config is not a JSON object");
             while (rd.Read())
             {
@@ -263,7 +266,13 @@ namespace FanCurveApp
         }
 
         // writes the changed keys (atomic replace); returns the keys written, [] = nothing to do
+        // v1.1.0: under fan-curve.json.lock (ConfigLock, re-entrant on one thread: ConfigStore.Save holds it already)
         public static List<string> Write(string cfgPath, ReactiveSettings want)
+        {
+            using (ConfigLock.Take(cfgPath)) return WriteUnlocked(cfgPath, want);
+        }
+
+        static List<string> WriteUnlocked(string cfgPath, ReactiveSettings want)
         {
             var errs = Errors(want);
             if (errs.Count > 0) throw new InvalidDataException(string.Join("; ", errs));
@@ -755,6 +764,8 @@ namespace FanCurveApp
         public static Dictionary<string, double> Load(string path)
         {
             var b = File.ReadAllBytes(path);
+            int bom = BomLength(b);
+            HeaderConfig.ThrowOnCaseDup(Encoding.UTF8.GetString(b, bom, b.Length - bom));   // throws on a key repeated with a different case (the script's ConvertFrom-Json refuses it)
             return Values(b, NumberSpans(b));
         }
 
@@ -769,6 +780,10 @@ namespace FanCurveApp
         static double ParseAt(byte[] b, (int Start, int Len) s) =>
             double.Parse(Encoding.UTF8.GetString(b, s.Start, s.Len), NumberStyles.Float, CultureInfo.InvariantCulture);
 
+        // fan-curve.json is read as plain JSON only (no comments, no trailing commas), the same rules as the script's
+        // ConvertFrom-Json: --validate and the editor refuse a file the fan task could not start with
+        public static readonly JsonReaderOptions PlainJson = new JsonReaderOptions { AllowTrailingCommas = false, CommentHandling = JsonCommentHandling.Disallow };
+
         // path ("$.curve.1.0", "$.cpuWatch.tempC") -> byte span of its number token
         public static Dictionary<string, (int Start, int Len)> NumberSpans(byte[] json) =>
             Tokens(json).Where(kv => kv.Value.Kind == TokKind.Number).ToDictionary(kv => kv.Key, kv => (kv.Value.Start, kv.Value.Len));
@@ -779,7 +794,7 @@ namespace FanCurveApp
             var res = new Dictionary<string, Tok>();
             int off = BomLength(json);
             var r = new Utf8JsonReader(new ReadOnlySpan<byte>(json, off, json.Length - off),
-                new JsonReaderOptions { CommentHandling = JsonCommentHandling.Skip, AllowTrailingCommas = true });
+                PlainJson);
             var path = new List<string>();
             var kinds = new List<int>();   // -1 object, n >= 0 array (next index)
             var starts = new List<int>();
@@ -863,7 +878,13 @@ namespace FanCurveApp
 
         // Applies edits to the file on disk (re-read now, so values changed elsewhere and not edited here are kept).
         // Writes <file>.bak with the previous bytes before replacing the file; invalid or no-op edits write nothing.
+        // v1.1.0: under fan-curve.json.lock (ConfigLock), the lock fan-curve.ps1 takes when it adds or reloads "headers"
         public static SaveResult Save(string path, ConfigEdit edit)
+        {
+            using (ConfigLock.Take(path)) return SaveUnlocked(path, edit);
+        }
+
+        static SaveResult SaveUnlocked(string path, ConfigEdit edit)
         {
             if (edit.Reactive != null) return SaveWithReactive(path, edit);
             var res = new SaveResult();
@@ -1016,7 +1037,7 @@ namespace FanCurveApp
             var errs = ReactiveStore.Errors(edit.Reactive);
             if (errs.Count > 0) return new SaveResult { Status = "invalid", Errors = errs };
             var rest = new ConfigEdit { Numbers = edit.Numbers, Strings = edit.Strings, Bools = edit.Bools, Curve = edit.Curve };
-            var r = rest.Count > 0 ? Save(path, rest) : new SaveResult { Status = "unchanged" };
+            var r = rest.Count > 0 ? SaveUnlocked(path, rest) : new SaveResult { Status = "unchanged" };
             if (r.Status == "invalid") return r;
             var keys = ReactiveStore.Write(path, edit.Reactive);
             if (keys.Count > 0)

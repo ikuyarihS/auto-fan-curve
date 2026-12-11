@@ -20,7 +20,7 @@
 #                    or after calibrateNullMax (default 3) temp reads in a row with no temp (sensor loss)
 #   -RestoreAuto     puts the fan back in the backend's auto mode (the app runs it hidden after Turn off) and exits
 #   -Help            lists every switch and exits 0 (reads and writes nothing)
-param([switch]$Once, [switch]$DryRun, [string]$Config = '', [switch]$AmbientOnce, [string]$SimTemps = '', [int]$SimStepSec = 0, [string]$SimAmbientC = '', [switch]$Generate, [switch]$Calibrate, [switch]$RestoreAuto, [switch]$Help)
+param([switch]$Once, [switch]$DryRun, [string]$Config = '', [switch]$AmbientOnce, [string]$SimTemps = '', [int]$SimStepSec = 0, [string]$SimAmbientC = '', [switch]$Generate, [switch]$Calibrate, [switch]$RestoreAuto, [switch]$Help, [string]$SimHeaders = '')
 
 $ErrorActionPreference = 'Stop'
 if ($Help) {
@@ -43,8 +43,12 @@ Usage: powershell -NoProfile -ExecutionPolicy Bypass -File fan-curve.ps1 [switch
   -RestoreAuto           put the fan back in the backend's auto mode (onExit, as on a normal exit) and exit:
                          0 done, 1 restore failed, 4 another fan-curve.ps1 holds the fan (the task, or a calibrate run)
   -SimTemps "70,-"       a "-" token is a poll with no temp (sensor loss)
+  -SimHeaders <json>     test mode: mocked board fan headers and temps per poll (per-header control, no hardware);
+                         with -Config the status and profile files are written next to that copy
   -Help                  this list
 Config keys: app/README.md, section "Driving it from Claude Code / scripts".
+Per-header control (desktop boards): fan-curve.json "headers" (hot reload), hardware.json (detected), fan-status.json (live);
+  HOW-TO-TUNE.md, section "Per-header control".
 '@
     exit 0
 }
@@ -72,6 +76,12 @@ if (Test-Path -LiteralPath $cfgPath) {
 }
 foreach ($k in $cfgDefaults.Keys) { if ($null -eq $cfg.$k) { $cfg | Add-Member -NotePropertyName $k -NotePropertyValue $cfgDefaults[$k] -Force } }
 $logPath = Join-Path $cfgDir 'fan-curve.log'
+# -SimHeaders with no -SimTemps: the fixture's cpu and gpu per poll are the simulated temps
+if ($SimHeaders -and $SimTemps -eq '') {
+    $sh0 = Get-Content -LiteralPath $SimHeaders -Raw | ConvertFrom-Json
+    $SimTemps = (@($sh0.temps) | ForEach-Object { '{0}:{1}' -f $(if ($null -ne $_.cpu) { ([double]$_.cpu).ToString([System.Globalization.CultureInfo]::InvariantCulture) } else { '-' }), $(if ($null -ne $_.gpu) { ([double]$_.gpu).ToString([System.Globalization.CultureInfo]::InvariantCulture) } else { '-' }) }) -join ','
+    if ($SimTemps -eq '') { $SimTemps = '-' }
+}
 $invC = [System.Globalization.CultureInfo]::InvariantCulture
 $sim = ($SimTemps -ne '')
 if ($sim) { $DryRun = [switch]$true }
@@ -231,6 +241,12 @@ $lhmPumpRx = '(?i)pump|aio|liquid|coolant|cooler|water'
 function Test-LhmFanControl($sensor, $hw) {
     $name = [string]$sensor.Name
     if ($name -match $lhmPumpRx -or [string]$hw.Name -match $lhmPumpRx) { return $false }
+    # v1.1.0: a header the config names a pump, or an earlier run detected as one (hardware.json), is never written
+    $kp = @(Get-KnownPumps); if ($kp -contains '*' -or $kp -contains $name -or $kp -contains ('{0}/{1}' -f [string]$hw.Name, $name)) { return $false }
+    # and a header the last detection found empty (0 rpm) is never written either (-RestoreAuto, -Calibrate)
+    # (-Calibrate only: -RestoreAuto must reach every header a per-header run may have written, and a header empty at
+    # one start can be written later in that run once it spins, so the restore set never drops an empty header)
+    if ($Calibrate) { $ke = @(Get-KnownEmpty); if ($ke -contains '*' -or $ke -contains $name) { return $false } }
     if ([string]$hw.HardwareType -notin @('Motherboard', 'SuperIO', 'EmbeddedController')) { return $false }
     $allow = @($cfg.lhmControls | Where-Object { $_ } | ForEach-Object { [string]$_ })
     if ($allow.Count -gt 0 -and $name -notin $allow) { return $false }
@@ -238,6 +254,12 @@ function Test-LhmFanControl($sensor, $hw) {
 }
 # measured fan rpm from LibreHardwareMonitor fan sensors (pumps left out), $null when none reads; only reads, never writes
 function Read-FanRpm {
+    # v1.1.0: per-header mode reads its own headers (pumps left out, by name, role or rpm signature)
+    if ($script:perHeader) {
+        $v = @($script:hdrs | Where-Object { -not $_.pump -and $null -ne $_.rpm -and $_.rpm -gt 0 } | ForEach-Object { [double]$_.rpm })
+        if ($v.Count -eq 0) { return $null }
+        return [int][math]::Round(($v | Measure-Object -Maximum).Maximum)
+    }
     if (-not $lhm) { return $null }
     $best = $null
     foreach ($h in @($lhm.Hardware)) {
@@ -271,7 +293,11 @@ function Set-FanRpm([int]$rpm, [bool]$ensureManual) {
             if ($ensureManual) { Invoke-Razer @('fan', 'manual') | Out-Null }
             Invoke-Razer @('fan', 'rpm', "$rpm") | Out-Null
         }
-        'lhm' { $p = Get-LhmPct $rpm; foreach ($c in $script:lhmControls) { $c.Control.SetSoftware([single]$p) } }
+        'lhm' {
+            # v1.1.0: in per-header mode each header has its own curve (Invoke-Headers); -Calibrate still steps them together
+            if ($script:perHeader -and -not $Calibrate) { return }
+            $p = Get-LhmPct $rpm; foreach ($c in $script:lhmControls) { $c.Control.SetSoftware([single]$p) }
+        }
         default { }   # monitor-only: the fan is never written
     }
 }
@@ -280,6 +306,7 @@ function Test-FanState([int]$want) {
     switch ($script:fan.name) {
         'razer' { $st = Get-FanState; return [bool]($st.manual -and @($st.rpm | Where-Object { $_ -ne $want }).Count -eq 0) }
         'lhm' {
+            if ($script:perHeader -and -not $Calibrate) { return $true }
             $p = Get-LhmPct $want
             foreach ($c in $script:lhmControls) {
                 $k = $c.Control
@@ -294,6 +321,8 @@ function Restore-FanOnExit {
     # onExit "auto" (default): the backend's auto mode where it has one; onExit "fallback" (or no auto): the fallback rpm
     $mode = if ($cfg.onExit) { ([string]$cfg.onExit).Trim().ToLower() } else { 'auto' }
     if ($script:fan.name -notin @('razer', 'lhm')) { return }
+    # v1.1.0 per-header mode: every written header back to the board default (onExit fallback too: one rpm means nothing per header)
+    if ($script:perHeader -and -not $Calibrate -and $script:fan.name -eq 'lhm') { Restore-Headers; Write-Log 'exit: fan headers back to the board default (lhm, per header)'; return }
     if ($mode -ne 'fallback' -and $script:fan.hasAuto) {
         if ($script:fan.name -eq 'razer') { Invoke-Razer @('fan', 'auto') | Out-Null }
         else { foreach ($c in $script:lhmControls) { $c.Control.SetDefault() } }
@@ -309,6 +338,650 @@ function Resolve-LhmDll {
     }
     return $null
 }
+
+# ---- per-header control (v1.1.0) ----
+# Desktop boards (lhm backend): every fan header gets its own curve, temp source and limits from config "headers"
+# (an array; HOW-TO-TUNE.md "Per-header control"). A header is matched by "match" (the LHM name, e.g. "CPU Optional Fan",
+# or "<chip>/<name>"), and has role (radiator | case | pump | empty | ignore), enabled, source ("cpu", "gpu", "board",
+# any key of the temps list in fan-status.json, or an array of keys = the max of them), curve [[temp C, percent], ...],
+# minPct, maxPct, hysteresisC, emaAlpha (smoothing: weight of the new reading, 0.05..1) and stepDownPct (most percent
+# per poll on the way down). The script never writes a pump: a header is a pump by name (pump|aio|liquid|coolant|
+# cooler|water), by explicit role "pump", by an earlier detection (hardware.json), or by its rpm signature (at or above
+# pumpRpmMin, default 2500, while every other spinning header is at or below fanRpmMax, default 1800, read while the
+# script does not drive it); once a pump, read-only for the rest of the run and, written to hardware.json at once,
+# from every later start on, whatever the config says (only deleting its hardware.json entry releases it). A header that
+# never spun (0 rpm) is empty and never written; a header is first written only after its rpm was seen below
+# pumpRpmMin. Exit (and an error streak) puts every written header back to the board default (SetDefault).
+# On start the script writes hardware.json (the detected headers, roles and temps) next to the config, adds a
+# generated "headers" array to fan-curve.json when it has none, and every poll writes fan-status.json (per header:
+# name, role, rpm, percent set, source temp, mode). Edits of "headers" in fan-curve.json are read again within one poll
+# (hot reload, no restart), all or nothing (Get-HeaderErrors); pumpRpmMin / fanRpmMax only tighten within a run.
+$script:hdrPumpRpmMin = 2500.0; $script:hdrFanRpmMax = 1800.0
+function Get-HdrNum($o, [string]$name, [double]$def, [double]$lo, [double]$hi) {
+    $v = $def
+    if ($null -ne $o -and $null -ne $o.$name) { try { $v = [double]$o.$name } catch { $v = $def } }
+    if ([double]::IsNaN($v)) { $v = $def }
+    return [double][math]::Max($lo, [math]::Min($hi, $v))
+}
+# -Tighten (hot reload): pump protection only ever tightens within a run: pumpRpmMin may only go down and fanRpmMax
+# only up (more headers read as a pump, fewer cleared by the pump guard); a looser value waits for the next start
+function Set-HdrLimits($c, [switch]$Tighten, [switch]$Quiet) {
+    $pm = Get-HdrNum $c 'pumpRpmMin' 2500 500 10000
+    $fm = Get-HdrNum $c 'fanRpmMax' 1800 300 10000
+    if ($Tighten) {
+        if ($pm -gt $script:hdrPumpRpmMin) { if (-not $Quiet) { Write-Log ('config: pumpRpmMin {0} is looser than {1}: kept at {1} until the next start (protection only tightens in a run)' -f $pm, $script:hdrPumpRpmMin) }; $pm = $script:hdrPumpRpmMin }
+        if ($fm -lt $script:hdrFanRpmMax) { if (-not $Quiet) { Write-Log ('config: fanRpmMax {0} is looser than {1}: kept at {1} until the next start (protection only tightens in a run)' -f $fm, $script:hdrFanRpmMax) }; $fm = $script:hdrFanRpmMax }
+    }
+    $script:hdrPumpRpmMin = $pm; $script:hdrFanRpmMax = $fm
+}
+Set-HdrLimits $cfg
+# the starting curve per role (percent by temp); the radiator follows the CPU, the case fans the hotter of GPU and board
+function Get-HdrDefault([string]$role) {
+    switch ($role) {
+        'radiator' { return [ordered]@{ source = @('cpu'); curve = @(@(40, 35), @(70, 40), @(78, 65), @(85, 100)); minPct = 35; maxPct = 100; hysteresisC = 3; emaAlpha = 0.3; stepDownPct = 2 } }
+        default { return [ordered]@{ source = @('gpu', 'board'); curve = @(@(35, 35), @(55, 40), @(65, 70), @(75, 100)); minPct = 35; maxPct = 100; hysteresisC = 3; emaAlpha = 0.3; stepDownPct = 2 } }
+    }
+}
+# role from the name, the rpm now and the other headers' rpm (pure: no sensor, no config); returns @{ role; why }
+function Get-HeaderRole([string]$name, $rpm, [double[]]$others) {
+    if ($name -match $lhmPumpRx) { return @{ role = 'pump'; why = 'name' } }
+    $r = if ($null -ne $rpm) { [double]$rpm } else { 0.0 }
+    if (Test-PumpSignature $r $others) { return @{ role = 'pump'; why = ('rpm signature ({0:N0} rpm, other fans {1:N0} rpm or less)' -f $r, $script:hdrFanRpmMax) } }
+    if ($r -le 0) { return @{ role = 'empty'; why = '0 rpm' } }
+    if ($name -match '(?i)cpu') { return @{ role = 'radiator'; why = 'CPU header' } }
+    return @{ role = 'case'; why = 'system header' }
+}
+function Test-PumpSignature([double]$rpm, [double[]]$others) {
+    if ($rpm -lt $script:hdrPumpRpmMin) { return $false }
+    $spin = @($others | Where-Object { $_ -gt 0 })
+    if ($spin.Count -eq 0) { return $true }   # a lone fast header: treated as a pump (safe side)
+    return ((($spin | Measure-Object -Maximum).Maximum) -le $script:hdrFanRpmMax)
+}
+# percent on a [[temp, pct], ...] curve at $t (linear between points, flat past the ends)
+function Get-PctOnCurve($pts, [double]$t) {
+    $p = @($pts)
+    if ($p.Count -eq 0) { return 100.0 }
+    if ($t -le [double]$p[0][0]) { return [double]$p[0][1] }
+    if ($t -ge [double]$p[-1][0]) { return [double]$p[-1][1] }
+    for ($i = 0; $i -lt $p.Count - 1; $i++) {
+        $a0 = [double]$p[$i][0]; $a1 = [double]$p[$i][1]; $b0 = [double]$p[$i + 1][0]; $b1 = [double]$p[$i + 1][1]
+        if ($t -ge $a0 -and $t -le $b0) { if ($b0 -le $a0) { return $b1 }; return $a1 + ($b1 - $a1) * ($t - $a0) / ($b0 - $a0) }
+    }
+    return [double]$p[-1][1]
+}
+# one poll of one header: EMA of the source temp, the curve, hysteresis on the way down (the curve read hysteresisC
+# higher), at most stepDownPct down per poll, up at once, then minPct..maxPct; $st keeps ema and pct between polls
+function Step-HeaderPct($st, $raw, $hc) {
+    if ($null -eq $raw) { $st.pct = [int]$hc.maxPct; return $st.pct }   # no source temp: full speed (safe side)
+    if ($null -eq $st.ema) { $st.ema = [double]$raw } else { $st.ema = $st.ema + $hc.emaAlpha * ([double]$raw - $st.ema) }
+    $up = Get-PctOnCurve $hc.curve $st.ema
+    $down = Get-PctOnCurve $hc.curve ($st.ema + $hc.hysteresisC)
+    if ($null -eq $st.pct -or $up -ge $st.pct) { $new = $up }
+    elseif ($down -lt $st.pct) { $new = [math]::Max($down, $st.pct - $hc.stepDownPct) }
+    else { $new = $st.pct }
+    $st.pct = [int][math]::Round([math]::Max($hc.minPct, [math]::Min($hc.maxPct, $new)), [MidpointRounding]::AwayFromZero)
+    return $st.pct
+}
+# the config entry of a header, normalized (defaults by role, limits held), or $null when none matches
+function Get-HeaderCfg($h, $list) {
+    foreach ($e in @($list)) {
+        if (-not $e) { continue }
+        $m = [string]$e.match
+        if (-not $m) { $m = [string]$e.name }
+        if ($m -and ($m -ieq $h.name -or $m -ieq $h.id)) { return $e }
+    }
+    return $null
+}
+# every config entry that matches a header (by name or id, as Get-HeaderCfg; a file may name one header twice)
+function Get-HeaderCfgAll($h, $list) {
+    return @(foreach ($e in @($list)) {
+        if ($e -isnot [System.Management.Automation.PSCustomObject] -and $e -isnot [System.Collections.IDictionary]) { continue }
+        $m = [string]$e.match
+        if (-not $m) { $m = [string]$e.name }
+        if ($m -and ($m -ieq $h.name -or $m -ieq $h.id)) { $e }
+    })
+}
+function ConvertTo-HeaderSettings($e, [string]$role) {
+    $d = Get-HdrDefault $role
+    $o = @{ role = $role; enabled = $true; source = $d.source; curve = $d.curve; minPct = 0.0; maxPct = 100.0; hysteresisC = 3.0; emaAlpha = 0.3; stepDownPct = 2.0; fromCfg = $false }
+    if ($e) {
+        $o.fromCfg = $true
+        if ($e.role) { $r = ([string]$e.role).Trim().ToLower(); if ($r -in @('radiator', 'case', 'pump', 'empty', 'ignore')) { $o.role = $r } }
+        if ($null -ne $e.enabled) { $o.enabled = ($e.enabled -eq $true) }
+        if ($e.source) { $o.source = @($e.source | ForEach-Object { ([string]$_).Trim().ToLower() } | Where-Object { $_ }) }
+        $pts = @($e.curve | Where-Object { $null -ne $_ -and @($_).Count -ge 2 } | ForEach-Object { , @([double]$_[0], [double][math]::Max(0, [math]::Min(100, [double]$_[1]))) } | Sort-Object { $_[0] })
+        # a temp listed twice keeps one point, the higher percent (deterministic; the validator refuses such a file)
+        $dd = [ordered]@{}
+        foreach ($q in $pts) { $k = [string]$q[0]; if (-not $dd.Contains($k) -or $q[1] -gt $dd[$k][1]) { $dd[$k] = $q } }
+        # plain [temp, percent] arrays made by method calls, not pipeline output: a point that came down the pipeline
+        # carries a PowerShell wrapper that ConvertTo-Json 5.1 writes as {"value": [...], "Count": 2} (fan-status.json)
+        $vals = @($dd.Values); $pts = [Array]::CreateInstance([object], $vals.Count)
+        for ($qi = 0; $qi -lt $vals.Count; $qi++) { $qa = [Array]::CreateInstance([double], 2); $qa[0] = [double]$vals[$qi][0]; $qa[1] = [double]$vals[$qi][1]; $pts[$qi] = $qa }
+        if ($pts.Count -ge 1) { $o.curve = $pts }
+    }
+    $o.minPct = Get-HdrNum $e 'minPct' $d.minPct 0 100
+    $o.maxPct = [math]::Max($o.minPct, (Get-HdrNum $e 'maxPct' 100 0 100))
+    $o.hysteresisC = Get-HdrNum $e 'hysteresisC' $d.hysteresisC 0 20
+    $o.emaAlpha = Get-HdrNum $e 'emaAlpha' $d.emaAlpha 0.05 1
+    $o.stepDownPct = Get-HdrNum $e 'stepDownPct' $d.stepDownPct 0.5 100
+    if (-not $o.source -or @($o.source).Count -eq 0) { $o.source = @('cpu', 'gpu') }
+    return $o
+}
+# the rules of the app's validator (HeaderConfig.Errors in app/FanHeaders.cs, same limits): every reason a "headers"
+# array is not valid, empty = valid; a hot reload applies a file only when this is empty (all or nothing)
+function Get-HeaderErrors($list) {
+    $e = @()
+    if ($null -eq $list) { return $e }
+    $roles = @('radiator', 'case', 'pump', 'empty', 'ignore')
+    $isNum = { param($v) $v -is [int] -or $v -is [long] -or $v -is [double] -or $v -is [decimal] }
+    foreach ($h in @($list)) {
+        if ($null -eq $h) { continue }   # a null element is no entry (skipped, as the app's validator skips it)
+        if ($h -isnot [System.Management.Automation.PSCustomObject] -and $h -isnot [System.Collections.IDictionary]) { $e += 'a header is not a JSON object'; continue }
+        $n = [string]$h.match; if (-not $n) { $n = [string]$h.name }
+        if (-not $n) { $e += 'a header needs "match" (its name, e.g. CPU Optional Fan)' }
+        $who = $(if ($n) { $n + ': ' } else { '' })
+        # the types, as the app checks them (HeaderConfig.Errors): match and role strings, enabled true/false, source a
+        # string or a list of strings
+        foreach ($k in 'match', 'name', 'role') { if ($null -ne $h.$k -and $h.$k -isnot [string]) { $e += ('{0}{1} must be a string' -f $who, $k) } }
+        if ($null -ne $h.enabled -and $h.enabled -isnot [bool]) { $e += ($who + 'enabled must be true or false') }
+        if ($null -ne $h.source -and $h.source -isnot [string] -and -not ($h.source -is [array] -and @($h.source | Where-Object { $_ -isnot [string] }).Count -eq 0)) { $e += ($who + 'source must be a temp key or a list of temp keys') }
+        $role = $(if ($h.role -is [string]) { $h.role.Trim().ToLower() } else { '' })
+        if ($role -and $role -notin $roles) { $e += ('{0}role {1} is not one of {2}' -f $who, $role, ($roles -join ', ')) }
+        if ($role -in @('pump', 'empty', 'ignore')) { continue }
+        if ($null -ne $h.curve) {
+            $c = @($h.curve); $prev = $null
+            if ($h.curve -isnot [array]) { $e += ($who + 'the curve must be a list of [temp, percent] points'); $c = @() }
+            if ($c.Count -lt 2) { $e += ($who + 'the curve needs at least 2 points') }
+            for ($i = 0; $i -lt $c.Count; $i++) {
+                $p = $c[$i]
+                if ($p -isnot [array] -or @($p).Count -ne 2 -or -not (& $isNum $p[0]) -or -not (& $isNum $p[1])) { $e += ('{0}point {1} is not [temp, percent] (two numbers)' -f $who, ($i + 1)); $prev = $null; continue }
+                $t = [double]$p[0]; $v = [double]$p[1]
+                if ($t -lt 0 -or $t -gt 120) { $e += ('{0}point {1}: {2} C is outside 0 to 120 C' -f $who, ($i + 1), $t) }
+                if ($v -lt 0 -or $v -gt 100) { $e += ('{0}point {1}: {2}% is outside 0 to 100%' -f $who, ($i + 1), $v) }
+                if ($null -ne $prev -and $t -le $prev[0]) { $e += ('{0}point {1}: {2} C must be above point {3} ({4} C)' -f $who, ($i + 1), $t, $i, $prev[0]) }
+                if ($null -ne $prev -and $v -lt $prev[1]) { $e += ('{0}point {1}: {2}% is below point {3} ({4}%), the curve must not go down' -f $who, ($i + 1), $v, $i, $prev[1]) }
+                $prev = @($t, $v)
+            }
+        }
+        $lim = @(@('minPct', 0, 100, 'min', '%'), @('maxPct', 0, 100, 'max', '%'), @('emaAlpha', 0.05, 1, 'smoothing', ''), @('hysteresisC', 0, 20, 'hysteresis', ' C'), @('stepDownPct', 0.5, 100, 'step down', '%'))
+        foreach ($l in $lim) {
+            $v = $h.($l[0])
+            if ($null -eq $v) { continue }
+            if (-not (& $isNum $v)) { $e += ('{0}{1} is not a number' -f $who, $l[0]); continue }
+            if ([double]$v -lt $l[1] -or [double]$v -gt $l[2]) { $e += ('{0}{1} {2}{3} is outside {4} to {5}{3}' -f $who, $l[3], $v, $l[4], $l[1], $l[2]) }
+        }
+        if ((& $isNum $h.minPct) -and (& $isNum $h.maxPct) -and [double]$h.minPct -gt [double]$h.maxPct) { $e += ('{0}min {1}% is above max {2}%' -f $who, $h.minPct, $h.maxPct) }
+    }
+    return $e
+}
+# the header's source temp: one key or the max of several keys of the temps map; $null when none reads
+function Get-SourceTemp($src, $temps) {
+    $best = $null
+    foreach ($k in @($src)) {
+        $v = $temps[[string]$k]
+        if ($null -ne $v -and ($null -eq $best -or [double]$v -gt $best)) { $best = [double]$v }
+    }
+    return $best
+}
+# the temps map: cpu, gpu (the values the fan curve reads), board (the board System sensor, else the first board
+# temp), and every LHM temperature as cpu.<name>, gpu.<name>, board.<name> (lower case, letters and digits only)
+function Get-TempKey([string]$prefix, [string]$name) { return $prefix + '.' + (($name.ToLower()) -replace '[^a-z0-9]', '') }
+function Get-TempMap($cpu, $gpu) {
+    $m = [ordered]@{}; $names = [ordered]@{}
+    if ($null -ne $cpu) { $m['cpu'] = [double]$cpu; $names['cpu'] = 'CPU' }
+    if ($null -ne $gpu) { $m['gpu'] = [double]$gpu; $names['gpu'] = 'GPU' }
+    if ($script:simHdr) {
+        $row = $script:simHdr.temps[[math]::Min($script:simHdrIdx, $script:simHdr.temps.Count - 1)]
+        if ($row) { foreach ($p in $row.PSObject.Properties) { if ($p.Name -notin @('cpu', 'gpu') -and $null -ne $p.Value) { $m[$p.Name] = [double]$p.Value; $names[$p.Name] = $p.Name } } }
+        return @{ map = $m; names = $names }
+    }
+    $groups = @()
+    if ($cpuHw) { $groups += , @('cpu', @($cpuHw)) }
+    foreach ($g in @($script:gpuHw)) { $groups += , @('gpu', @($g)) }
+    foreach ($b in @($script:hdrBoardHw)) { $groups += , @('board', @($b)) }
+    foreach ($gr in $groups) {
+        foreach ($x in $gr[1]) {
+            try {
+                if ($gr[0] -eq 'board') { $x.Update() }
+                foreach ($s in @($x.Sensors)) {
+                    if ([string]$s.SensorType -ne 'Temperature' -or $null -eq $s.Value) { continue }
+                    $v = [double]$s.Value; if ($v -le 0 -or $v -ge 125) { continue }
+                    $k = Get-TempKey $gr[0] ([string]$s.Name)
+                    if (-not $m.Contains($k)) { $m[$k] = $v; $names[$k] = '{0} {1}' -f $(if ($gr[0] -eq 'board') { 'Board' } else { [string]$x.Name }), [string]$s.Name }
+                }
+            } catch {}
+        }
+    }
+    if (-not $m.Contains('board')) {
+        $bk = if ($m.Contains('board.system')) { 'board.system' } else { @($m.Keys | Where-Object { $_ -like 'board.*' }) | Select-Object -First 1 }
+        if ($bk) { $m['board'] = $m[$bk]; $names['board'] = 'Board (' + $names[$bk] + ')' }
+    }
+    return @{ map = $m; names = $names }
+}
+# every board fan header LHM sees: @{ id; name; hw; fan (sensor or $null); ctl (control sensor or $null) }; read only
+$script:hdrBoardHw = @(); $script:hdrFanHw = @()
+function Get-LhmHeaders {
+    $out = @(); $boards = @()
+    if (-not $lhm) { return $out }
+    foreach ($h in @($lhm.Hardware)) {
+        foreach ($x in (@($h) + @($h.SubHardware))) {
+            if (-not $x -or [string]$x.HardwareType -notin @('Motherboard', 'SuperIO', 'EmbeddedController')) { continue }
+            try { $x.Update() } catch {}
+            $fans = @($x.Sensors | Where-Object { [string]$_.SensorType -eq 'Fan' })
+            $ctls = @($x.Sensors | Where-Object { [string]$_.SensorType -eq 'Control' })
+            if (@($x.Sensors | Where-Object { [string]$_.SensorType -eq 'Temperature' }).Count -gt 0) { $boards += $x }
+            $used = @{}
+            foreach ($f in $fans) {
+                $c = $ctls | Where-Object { [string]$_.Name -eq [string]$f.Name } | Select-Object -First 1
+                if (-not $c) { $c = $ctls | Where-Object { $_.Index -eq $f.Index -and -not $used.ContainsKey([string]$_.Name) } | Select-Object -First 1 }
+                if ($c) { $used[[string]$c.Name] = $true }
+                $out += [pscustomobject]@{ id = ('{0}/{1}' -f [string]$x.Name, [string]$f.Name); name = [string]$f.Name; hw = [string]$x.Name; hwObj = $x; fan = $f; ctl = $c }
+            }
+            foreach ($c in $ctls) {
+                if ($used.ContainsKey([string]$c.Name)) { continue }
+                $out += [pscustomobject]@{ id = ('{0}/{1}' -f [string]$x.Name, [string]$c.Name); name = [string]$c.Name; hw = [string]$x.Name; hwObj = $x; fan = $null; ctl = $c }
+            }
+        }
+    }
+    $script:hdrBoardHw = $boards
+    $script:hdrFanHw = @($out | ForEach-Object { $_.hwObj } | Select-Object -Unique)
+    return $out
+}
+# -SimHeaders <json>: mocked headers for tests: { "headers": [ { "name", "rpm": [per poll], "control": true } ],
+# "temps": [ { "cpu", "gpu", "board", ... } per poll ] }; the mock control records SetSoftware / SetDefault in the log
+# ("mock: set <name> <pct>%", "mock: default <name>"); no sensor and no hardware is touched
+function New-SimHeaders($spec) {
+    $out = @()
+    foreach ($e in @($spec.headers)) {
+        $nm = [string]$e.name
+        $fan = [pscustomobject]@{ Value = $null; Rpm = @($e.rpm) }
+        $ctl = $null
+        if ($e.control -ne $false) {
+            $k = [pscustomobject]@{ ControlMode = 'Undefined'; SoftwareValue = 0.0; Name = $nm }
+            $k | Add-Member -MemberType ScriptMethod -Name SetSoftware -Value { param($v) $this.ControlMode = 'Software'; $this.SoftwareValue = [double]$v; Write-Log ('mock: set {0} {1}%' -f $this.Name, $v) }
+            $k | Add-Member -MemberType ScriptMethod -Name SetDefault -Value { $this.ControlMode = 'Default'; Write-Log ('mock: default {0}' -f $this.Name) }
+            $ctl = [pscustomobject]@{ Name = $nm; Control = $k }
+        }
+        $out += [pscustomobject]@{ id = ('SIM/{0}' -f $nm); name = $nm; hw = 'SIM'; fan = $fan; ctl = $ctl }
+    }
+    return $out
+}
+function Read-HeaderRpm($h) {
+    if (-not $h.fan) { return $null }
+    if ($script:simHdr) {
+        $r = @($h.fan.Rpm); if ($r.Count -eq 0) { return 0.0 }
+        return [double]$r[[math]::Min($script:simHdrIdx, $r.Count - 1)]
+    }
+    try { $v = $h.fan.Value; if ($null -eq $v) { return $null }; return [double]$v } catch { return $null }
+}
+$script:hdrStatePath = Join-Path $cfgDir 'fan-status.json'
+$script:hdrProfilePath = Join-Path $cfgDir 'hardware.json'
+# header names detected as a pump in an earlier run (hardware.json): a pump stays read-only even when this run starts
+# under load (its rpm signature hidden)
+function Get-KnownPumps {
+    $n = @()
+    try {
+        if (Test-Path -LiteralPath $script:hdrProfilePath) {
+            $p = Get-Content -LiteralPath $script:hdrProfilePath -Raw | ConvertFrom-Json
+            $n += @($p.headers | Where-Object { [string]$_.role -eq 'pump' } | ForEach-Object { [string]$_.name })
+        }
+    } catch {
+        # fail closed: an unreadable hardware.json may hold a pump only it protects, so every header is read-only
+        # ("*") and the file is not rewritten until it parses again (fix or delete it, then restart the fan task)
+        if (-not $script:hdrProfileBad) { Write-Log "hardware.json: unreadable ($($_.Exception.Message)): every header read-only, file left as is" }
+        $script:hdrProfileBad = $true; $n += '*'
+    }
+    $n += @($cfg.headers | Where-Object { $_ -and ([string]$_.role).Trim().ToLower() -eq 'pump' } | ForEach-Object { if ($_.match) { [string]$_.match } else { [string]$_.name } })
+    return @($n | Where-Object { $_ })
+}
+function Get-KnownEmpty {
+    try {
+        if (Test-Path -LiteralPath $script:hdrProfilePath) {
+            $p = Get-Content -LiteralPath $script:hdrProfilePath -Raw | ConvertFrom-Json
+            return @($p.headers | Where-Object { [string]$_.role -eq 'empty' } | ForEach-Object { [string]$_.name })
+        }
+    } catch { $script:hdrProfileBad = $true; return @('*') }
+    return @()
+}
+# the config lock: fan-curve.json.lock held open (no sharing) while a writer reads, changes and replaces the file; the
+# app's Save takes the same lock, so neither loses the other's edit
+function Enter-ConfigLock {
+    $lp = $cfgPath + '.lock'
+    for ($i = 0; $i -lt 50; $i++) {
+        try { return New-Object System.IO.FileStream($lp, [System.IO.FileMode]::OpenOrCreate, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None, 1, [System.IO.FileOptions]::DeleteOnClose) }
+        catch { Start-Sleep -Milliseconds 100 }
+    }
+    throw "config lock $lp busy for 5 s"
+}
+function Exit-ConfigLock($fs) { if ($fs) { try { $fs.Dispose() } catch {} } }
+# a JSON file replaced whole: written to a temp file next to it, then moved over it (a reader never sees half a file)
+function Write-JsonAtomic([string]$path, $obj, [int]$depth = 8) {
+    $tmp = '{0}.{1}.tmp' -f $path, $PID
+    [System.IO.File]::WriteAllText($tmp, ($obj | ConvertTo-Json -Depth $depth), (New-Object System.Text.UTF8Encoding($false)))
+    Move-Item -LiteralPath $tmp -Destination $path -Force
+}
+$script:hdrs = @(); $script:hdrCfgTime = [datetime]::MinValue; $script:perHeader = $false; $script:hdrFail = 0
+$script:simHdr = $null; $script:simHdrIdx = 0
+# a battery (Win32_Battery present) = a laptop; $null when the query fails. FANCURVE_TEST_BATTERY=1 or 0 is the tests' mock
+function Test-Battery {
+    if ($env:FANCURVE_TEST_BATTERY -in @('0', '1')) { return ($env:FANCURVE_TEST_BATTERY -eq '1') }
+    try { return (@(Get-CimInstance -ClassName Win32_Battery -ErrorAction Stop).Count -gt 0) } catch { return $null }
+}
+# why per-header control stays off on this machine, '' = it may run: Razer keys in the config (razerCli, pid) or a
+# battery (a laptop), so a laptop whose razer-cli stops resolving (the backend falls back to lhm or none) never gets
+# "headers" in its config or a hardware.json. "perHeader": true in fan-curve.json overrides (e.g. a desktop on a UPS
+# that Windows lists as a battery). A failed battery query counts as a laptop (nothing written)
+function Get-HeaderSkip {
+    if ($cfg.perHeader -is [bool] -and $cfg.perHeader) { return '' }
+    # razerCli set = the key with any value but null or "" ([] and {} count): the same rule as the app's FansConfigKeys
+    $rc = $cfg.PSObject.Properties['razerCli']
+    if ($null -ne $rc -and $null -ne $rc.Value -and -not ($rc.Value -is [string] -and $rc.Value.Length -eq 0)) { return 'razerCli in the config' }
+    # pid set = the app's Truthy (FansConfigKeys): a non-empty string, a non-zero number, true, a non-empty list, any
+    # object; PowerShell's own truthiness differs on a 1-element list ([0], [""] count as set here)
+    $pp = $cfg.PSObject.Properties['pid']
+    if ($null -ne $pp) {
+        $v = $pp.Value
+        $set = if ($null -eq $v) { $false } elseif ($v -is [string]) { $v.Length -gt 0 } elseif ($v -is [bool]) { $v }
+               elseif ($v -is [array]) { $v.Count -gt 0 } elseif ($v -is [System.Management.Automation.PSCustomObject]) { $true }
+               else { try { [double]$v -ne 0 } catch { $true } }
+        if ($set) { return 'a Razer pid in the config' }
+    }
+    $b = Test-Battery
+    if ($null -eq $b) { return 'the battery check failed, taken as a laptop' }
+    if ($b) { return 'a battery, Win32_Battery' }
+    return ''
+}
+function Initialize-Headers {
+    # razer backend (Razer Blade laptops): razer-cli drives the laptop's fans as one pair from one curve; per-header
+    # control is for desktop board headers (LHM SuperIO) and stays off there, the v1.0 single curve runs as before
+    if ($script:fan.name -eq 'razer' -or $backendPref -eq 'razer') { Write-Log 'headers: off on the razer backend (laptop fans: one curve, as in v1.0)'; return }
+    # any other backend on a laptop or a Razer config: off too, nothing detected, nothing written
+    $skip = Get-HeaderSkip
+    if ($skip) { Write-Log ('headers: off on a laptop ({0}): one curve, as in v1.0; "perHeader": true in fan-curve.json turns per-header control on' -f $skip); return }
+    if ($SimHeaders) {
+        $script:simHdr = Get-Content -LiteralPath $SimHeaders -Raw | ConvertFrom-Json
+        if (-not $script:simHdr.temps) { $script:simHdr | Add-Member -NotePropertyName temps -NotePropertyValue @() -Force }
+        $script:simHdr.temps = @($script:simHdr.temps)
+        $raw = New-SimHeaders $script:simHdr
+    } elseif ($script:fan.name -in @('lhm', 'none') -and $lhm) { $raw = Get-LhmHeaders } else { $raw = @() }
+    if (@($raw).Count -eq 0) { return }
+    $known = Get-KnownPumps
+    $script:hdrs = @(foreach ($h in $raw) {
+        [pscustomobject]@{ id = $h.id; name = $h.name; hw = $h.hw; fan = $h.fan; ctl = $h.ctl; rpm = $null; minRpm = $null; seen = $false; below = $false
+            pump = ($known -contains '*' -or $known -contains $h.name -or $known -contains $h.id); pumpWhy = $(if ($known -contains '*') { 'hardware.json unreadable: read-only' } elseif ($known -contains $h.name -or $known -contains $h.id) { 'config or earlier detection' } else { '' })
+            role = ''; roleWhy = ''; set = $null; written = $false; lastPct = $null; st = @{ ema = $null; pct = $null }; raw = $null; zeroRun = 0; mode = ''; note = '' }
+    })
+    Update-HeaderRpm
+    # first detection: roles, hardware.json, and a generated "headers" array in the config when it has none
+    $all = @($script:hdrs | ForEach-Object { if ($null -ne $_.rpm) { [double]$_.rpm } else { 0.0 } })
+    for ($i = 0; $i -lt $script:hdrs.Count; $i++) {
+        $h = $script:hdrs[$i]
+        $others = @(for ($j = 0; $j -lt $all.Count; $j++) { if ($j -ne $i) { $all[$j] } })
+        $d = Get-HeaderRole $h.name $h.rpm $others
+        if ($h.pump) { $d = @{ role = 'pump'; why = $h.pumpWhy } }
+        elseif ($d.role -eq 'pump') { $h.pump = $true; $h.pumpWhy = $d.why }
+        $h | Add-Member -NotePropertyName detected -NotePropertyValue $d -Force
+    }
+    Write-HardwareProfile
+    if ($null -eq $cfg.headers) { Add-GeneratedHeaders }
+    $script:perHeader = $true
+    Read-HeaderConfig
+    Write-Log ('headers: {0} detected: {1}' -f $script:hdrs.Count, (($script:hdrs | ForEach-Object { '{0}={1} ({2}, {3} rpm)' -f $_.name, $_.role, $_.roleWhy, $(if ($null -ne $_.rpm) { [int]$_.rpm } else { '-' }) }) -join '; '))
+}
+function Update-HeaderRpm {
+    # the board chip is read again each poll (LHM sensor values change only on Update)
+    if (-not $script:simHdr) { foreach ($x in @($script:hdrFanHw)) { try { $x.Update() } catch {} } }
+    foreach ($h in $script:hdrs) {
+        $h.rpm = Read-HeaderRpm $h
+        if ($null -ne $h.rpm -and $h.rpm -gt 0) { $h.seen = $true; if ($null -eq $h.minRpm -or $h.rpm -lt $h.minRpm) { $h.minRpm = [double]$h.rpm } }
+        # the pump guard against the limit now (a reload may lower pumpRpmMin: a header cleared only above it is held again)
+        $h.below = ($null -ne $h.minRpm -and $h.minRpm -lt $script:hdrPumpRpmMin)
+    }
+}
+function Write-HardwareProfile {
+    $p = [ordered]@{
+        generated = (Get-Now).ToString('yyyy-MM-ddTHH:mm:ss'); note = 'written by fan-curve.ps1 on start: what it detected; edit fan-curve.json "headers", not this file. One exception: a header with role pump here stays read-only on every start whatever the config says; to release one wrongly taken for a pump, stop the fan task and delete its entry here'
+        pumpRpmMin = $script:hdrPumpRpmMin; fanRpmMax = $script:hdrFanRpmMax
+        # a header latched as a pump during the run (rpm signature, config) is written as a pump: it stays read-only from
+        # the next start on, whatever its rpm then (Get-KnownPumps)
+        headers = @($script:hdrs | ForEach-Object { [ordered]@{ id = $_.id; name = $_.name; hw = $_.hw; rpm = $(if ($null -ne $_.rpm) { [math]::Round($_.rpm) } else { $null }); hasControl = [bool]$_.ctl
+                role = $(if ($_.pump) { 'pump' } else { $_.detected.role }); why = $(if ($_.pump -and $_.detected.role -ne 'pump') { $_.pumpWhy } else { $_.detected.why }) } })
+        temps = @()
+    }
+    try { $tm = Get-TempMap $null $null; $p.temps = @($tm.map.Keys | ForEach-Object { [ordered]@{ key = $_; name = $tm.names[$_]; value = [math]::Round($tm.map[$_], 1) } }) } catch {}
+    if ($sim -and -not $Config) { return }
+    if ($script:hdrProfileBad) { return }   # never overwrite a safety record it could not read
+    try { Write-JsonAtomic $script:hdrProfilePath $p } catch { Write-Log "hardware.json: write failed: $($_.Exception.Message)" }
+}
+function Add-GeneratedHeaders {
+    $gen = @(foreach ($h in $script:hdrs) {
+        $r = $h.detected.role
+        $d = Get-HdrDefault $r
+        $e = [ordered]@{ match = $h.name; role = $r; enabled = ($r -in @('radiator', 'case')) }
+        if ($r -ne 'pump') { $e.source = $d.source; $e.curve = $d.curve; $e.minPct = $d.minPct; $e.maxPct = $d.maxPct; $e.hysteresisC = $d.hysteresisC; $e.emaAlpha = $d.emaAlpha; $e.stepDownPct = $d.stepDownPct }
+        $e
+    })
+    $cfg | Add-Member -NotePropertyName headers -NotePropertyValue $gen -Force
+    if (($sim -and -not $Config) -or ($DryRun -and -not $sim) -or -not (Test-Path -LiteralPath $cfgPath)) { Write-Log 'headers: generated in memory (config not written)'; return }
+    $lk = $null
+    try {
+        $lk = Enter-ConfigLock
+        $raw = Get-Content -LiteralPath $cfgPath -Raw | ConvertFrom-Json
+        if ($null -eq $raw.headers) {
+            Copy-Item -LiteralPath $cfgPath -Destination "$cfgPath.bak" -Force
+            $raw | Add-Member -NotePropertyName headers -NotePropertyValue $gen -Force
+            Write-JsonAtomic $cfgPath $raw 10
+            Write-Log ('headers: none in the config, wrote {0} generated header(s) to {1} (old file kept as fan-curve.json.bak)' -f $gen.Count, $cfgPath)
+        }
+    } catch { Write-Log "headers: config write failed: $($_.Exception.Message)" } finally { Exit-ConfigLock $lk }
+    try { $script:hdrCfgTime = (Get-Item -LiteralPath $cfgPath).LastWriteTimeUtc } catch {}
+}
+# hot reload: fan-curve.json changed on disk -> its "headers" (and pumpRpmMin / fanRpmMax) read again, all or nothing:
+# a file that does not parse, or whose headers break a rule (Get-HeaderErrors: a bad curve point, a duplicate temp, a
+# limit out of range), changes nothing (the last good headers keep running) and is read again on every poll until it
+# parses and passes (a half-written file, then the fixed one); each new failure is logged once
+$script:hdrCfgBad = ''
+function Update-HeaderConfig {
+    if ($sim -and -not $Config) { return }
+    try { $t = (Get-Item -LiteralPath $cfgPath).LastWriteTimeUtc } catch { return }
+    if ($t -eq $script:hdrCfgTime) { return }
+    $lk = $null; $why = ''; $raw = $null
+    try {
+        $lk = Enter-ConfigLock
+        $raw = Get-Content -LiteralPath $cfgPath -Raw | ConvertFrom-Json
+    } catch { $why = $_.Exception.Message } finally { Exit-ConfigLock $lk }
+    if (-not $why) {
+        if ($raw -isnot [System.Management.Automation.PSCustomObject]) { $why = 'the config is not a JSON object' }
+        else { $errs = @(Get-HeaderErrors $raw.headers); if ($errs.Count -gt 0) { $why = 'headers not valid: ' + ($errs -join '; ') } }
+    }
+    if ($why) {
+        if ($why -ne $script:hdrCfgBad) { Write-Log "config: reload refused, the last good headers keep running (read again each poll until fixed): $why" }
+        $script:hdrCfgBad = $why
+        # all or nothing holds for curves and limits only: what tightens protection in a refused file still applies now
+        if ($raw -is [System.Management.Automation.PSCustomObject]) { Use-TighteningEdits $raw }
+        return
+    }
+    $script:hdrCfgBad = ''; $script:hdrCfgTime = $t; $script:hdrSafeSig = ''
+    $cfg | Add-Member -NotePropertyName headers -NotePropertyValue $raw.headers -Force
+    foreach ($k in 'pumpRpmMin', 'fanRpmMax') { $cfg | Add-Member -NotePropertyName $k -NotePropertyValue $raw.$k -Force }
+    Set-HdrLimits $cfg -Tighten
+    Read-HeaderConfig
+    Write-Log ('config: headers reloaded: {0}' -f (($script:hdrs | ForEach-Object { '{0}={1}{2}' -f $_.name, $_.role, $(if ($_.set.enabled) { '' } else { ' off' }) }) -join '; '))
+}
+# a refused reload (a rule broken elsewhere in the file) still applies every edit that only tightens protection, as the
+# start path does with the same bytes: a header named pump by any entry that matches it (by name or by id, the same
+# predicate as Get-HeaderCfg, every matching entry, not only the first) is latched read-only and remembered in
+# hardware.json; a header set empty / ignore or enabled false goes back to the board; a lower pumpRpmMin or higher
+# fanRpmMax holds. Laid onto the running headers every poll the refused file stays (idempotent; curves and limits stay
+# the last good ones) and kept until a file is accepted; logged once per change
+$script:hdrSafeSig = ''
+function Use-TighteningEdits($raw) {
+    Set-HdrLimits $raw -Tighten -Quiet
+    $newPump = $false; $did = @()
+    foreach ($h in $script:hdrs) {
+        $ms = @(Get-HeaderCfgAll $h $raw.headers)
+        if ($ms.Count -eq 0) { continue }
+        $roles = @($ms | ForEach-Object { ([string]$_.role).Trim().ToLower() })
+        if ($roles -contains 'pump') {
+            if (-not $h.pump) { $h.pump = $true; $h.pumpWhy = 'config'; $newPump = $true }
+            $h.role = 'pump'; $h.roleWhy = $h.pumpWhy; $did += ('{0}=pump' -f $h.name); continue
+        }
+        if ($h.pump) { continue }
+        $r = @($roles | Where-Object { $_ -in @('empty', 'ignore') } | Select-Object -First 1)[0]
+        if ($r) { $h.role = $r; $h.roleWhy = 'config'; $did += ('{0}={1}' -f $h.name, $r) }
+        # off: enabled false, or any non-bool enabled ("false", 0, "no"); only true drives a header
+        if (@($ms | Where-Object { $null -ne $_.enabled -and -not ($_.enabled -is [bool] -and $_.enabled) }).Count -gt 0) { $h.set.enabled = $false; $did += ('{0} off' -f $h.name) }
+    }
+    if ($newPump) { Write-HardwareProfile }
+    $sig = ($did -join '; ') + ('|{0}|{1}' -f $script:hdrPumpRpmMin, $script:hdrFanRpmMax)
+    if ($sig -ne $script:hdrSafeSig) {
+        $script:hdrSafeSig = $sig
+        if ($did.Count -gt 0) { Write-Log ('config: from the refused file, applied only what tightens protection: {0}' -f ($did -join '; ')) }
+    }
+}
+function Read-HeaderConfig {
+    $list = $cfg.headers; $newPump = $false
+    # on start there is no last good set: a header entry that breaks a rule runs its role's default curve and limits
+    # (its role and enabled still count, so a pump, empty or ignore entry keeps its meaning) until the file is fixed;
+    # every valid entry keeps its own curve. A null element is skipped (no entry), as the app's validator does
+    $errs = @(Get-HeaderErrors $list)
+    if ($errs.Count -gt 0) {
+        Write-Log ('config: headers not valid, the entries named run the default curves until fixed: {0}' -f ($errs -join '; '))
+        $list = @($list | Where-Object { $_ -is [System.Management.Automation.PSCustomObject] -or $_ -is [System.Collections.IDictionary] } | ForEach-Object {
+                if (@(Get-HeaderErrors @(, $_)).Count -eq 0) { $_; return }
+                $x = [pscustomobject]@{ match = $(if ($_.match) { [string]$_.match } else { [string]$_.name }) }
+                $rr = ([string]$_.role).Trim().ToLower()
+                if ($rr -in @('radiator', 'case', 'pump', 'empty', 'ignore')) { $x | Add-Member -NotePropertyName role -NotePropertyValue $rr }
+                # a non-bool enabled ("false", 0, "no") is off: only true drives a header
+                if ($_.enabled -is [bool]) { $x | Add-Member -NotePropertyName enabled -NotePropertyValue $_.enabled }
+                elseif ($null -ne $_.enabled) { $x | Add-Member -NotePropertyName enabled -NotePropertyValue $false }
+                $x })
+    }
+    foreach ($h in $script:hdrs) {
+        $e = Get-HeaderCfg $h $list
+        $role = $h.detected.role; $why = $h.detected.why
+        if ($e -and $e.role) { $r = ([string]$e.role).Trim().ToLower(); if ($r -in @('radiator', 'case', 'pump', 'empty', 'ignore')) { $role = $r; $why = 'config' } }
+        # pump by any entry that matches the header (a second entry by id must not be shadowed by the first by name)
+        if (@(Get-HeaderCfgAll $h $list | Where-Object { ([string]$_.role).Trim().ToLower() -eq 'pump' }).Count -gt 0) { $role = 'pump'; $why = 'config' }
+        if ($role -eq 'pump' -and -not $h.pump) { $h.pump = $true; $h.pumpWhy = 'config'; $newPump = $true }
+        # a pump stays a pump, whatever the config says
+        if ($h.pump) { $role = 'pump'; $why = $h.pumpWhy }
+        $h.role = $role; $h.roleWhy = $why
+        $h.set = ConvertTo-HeaderSettings $e $role
+    }
+    try { $script:hdrCfgTime = (Get-Item -LiteralPath $cfgPath).LastWriteTimeUtc } catch {}
+    # a pump named by the config is remembered in hardware.json too: it stays a pump even if the config role is edited away
+    if ($newPump) { Write-HardwareProfile }
+}
+function Set-HeaderPct($h, [int]$p) {
+    if ($DryRun -and -not $script:simHdr) { Write-Log ('dry-run: would set {0} {1}%' -f $h.name, $p); return }
+    $h.ctl.Control.SetSoftware([single]$p)
+}
+function Restore-Header($h) {
+    if (-not $h.written) { return }
+    $h.written = $false
+    if ($DryRun -and -not $script:simHdr) { Write-Log ('dry-run: would put {0} back to the board default' -f $h.name); return }
+    try { $h.ctl.Control.SetDefault() } catch { Write-Log ('headers: {0} restore failed: {1}' -f $h.name, $_.Exception.Message) }
+}
+function Restore-Headers { foreach ($h in $script:hdrs) { Restore-Header $h } }
+# config lhmControls [names]: the only fan controls the script may write (the legacy writer and -RestoreAuto read the same
+# list in Test-LhmFanControl); a header outside it is never written per header either, so the write set stays inside
+# the -RestoreAuto set. Matched on the control name, as Test-LhmFanControl does; empty list = every header
+function Test-HeaderAllowed($h) {
+    $allow = @($cfg.lhmControls | Where-Object { $_ } | ForEach-Object { [string]$_ })
+    if ($allow.Count -eq 0) { return $true }
+    # the control's own name, the one Test-LhmFanControl checks: the same predicate, so -RestoreAuto resets what this writes
+    if (-not $h.ctl) { return $false }
+    return ($allow -contains [string]$h.ctl.Name)
+}
+# one poll: rpm, pump latch, temps, percent per header, writes, fan-status.json
+function Invoke-Headers($cpu, $gpu, [bool]$verify) {
+    if (-not $script:perHeader) { return }
+    # -SimHeaders test hook: "edits": [ { "poll": N, "headers": [...] } ] replaces the config's headers before poll N, as an
+    # outside editor (the owner, an LLM) would; the hot reload below must pick it up (only with -Config, a test copy)
+    if ($script:simHdr -and $Config) {
+        foreach ($ed in @($script:simHdr.edits)) {
+            if (-not $ed -or [int]$ed.poll -ne $script:simHdrIdx -or $ed.done) { continue }
+            $ed | Add-Member -NotePropertyName done -NotePropertyValue $true -Force
+            $lk = $null
+            # "text": the whole file replaced by these exact bytes (a hand edit, e.g. one that is not plain JSON); else
+            # "headers" and any other key of the edit (pumpRpmMin, ...) set on the config as it is on disk
+            try {
+                $lk = Enter-ConfigLock
+                if ($null -ne $ed.text) { [System.IO.File]::WriteAllText($cfgPath, [string]$ed.text, (New-Object System.Text.UTF8Encoding($false))) }
+                else {
+                    $raw = Get-Content -LiteralPath $cfgPath -Raw | ConvertFrom-Json
+                    foreach ($pp in $ed.PSObject.Properties) { if ($pp.Name -notin @('poll', 'done')) { $raw | Add-Member -NotePropertyName $pp.Name -NotePropertyValue $(if ($pp.Name -eq 'headers') { @($pp.Value) } else { $pp.Value }) -Force } }
+                    Write-JsonAtomic $cfgPath $raw 10
+                }
+            } finally { Exit-ConfigLock $lk }
+            Write-Log ('sim: config headers edited before poll {0}' -f $script:simHdrIdx)
+        }
+    }
+    Update-HeaderConfig
+    Update-HeaderRpm
+    $all = @($script:hdrs | ForEach-Object { if ($null -ne $_.rpm) { [double]$_.rpm } else { 0.0 } })
+    for ($i = 0; $i -lt $script:hdrs.Count; $i++) {
+        $h = $script:hdrs[$i]
+        # the rpm signature is read only while the script does not drive the header (its rpm is then the board's)
+        if (-not $h.pump -and -not $h.written -and $h.role -ne 'pump') {
+            $others = @(for ($j = 0; $j -lt $all.Count; $j++) { if ($j -ne $i) { $all[$j] } })
+            if ($h.name -match $lhmPumpRx -or (Test-PumpSignature $(if ($null -ne $h.rpm) { [double]$h.rpm } else { 0.0 }) $others)) {
+                $h.pump = $true; $h.pumpWhy = ('rpm signature ({0:N0} rpm)' -f $h.rpm); $h.role = 'pump'; $h.roleWhy = $h.pumpWhy
+                Write-Log ('headers: {0} reads like a pump ({1:N0} rpm, other fans {2:N0} rpm or less): read-only from now on' -f $h.name, $h.rpm, $script:hdrFanRpmMax)
+                Write-HardwareProfile
+            }
+        }
+    }
+    $tm = Get-TempMap $cpu $gpu
+    $canWrite = ($script:fan.name -in @('lhm', 'sim'))
+    foreach ($h in $script:hdrs) {
+        $s = $h.set; $h.note = ''
+        $h.raw = Get-SourceTemp $s.source $tm.map
+        if ($h.pump) { $h.mode = 'read-only'; $h.note = 'pump: never written'; Restore-Header $h; continue }
+        if ($h.role -in @('empty', 'ignore') -or -not $s.enabled) { $h.mode = $(if ($h.role -eq 'empty') { 'empty' } else { 'off' }); Restore-Header $h; continue }
+        if (-not (Test-HeaderAllowed $h)) { $h.mode = 'off'; $h.note = 'not in lhmControls: the board keeps it'; Restore-Header $h; continue }
+        if (-not $h.seen) { $h.mode = 'empty'; $h.note = 'never spun: not written'; continue }
+        if (-not $h.ctl) { $h.mode = 'read-only'; $h.note = 'no fan control on this header'; continue }
+        $pct = Step-HeaderPct $h.st $h.raw $s
+        if ($null -eq $h.raw) { $h.note = 'no source temp: max' }
+        # a written fan that stops (0 rpm two polls in a row) runs at its max: a stall is never left at a low percent
+        if ($h.written -and $null -ne $h.rpm -and $h.rpm -le 0) { $h.zeroRun++ } else { $h.zeroRun = 0 }
+        if ($h.zeroRun -ge 2) { $pct = [int]$s.maxPct; $h.st.pct = $pct; $h.note = 'stalled at 0 rpm: max' }
+        if (-not $canWrite) { $h.mode = 'monitor'; $h.note = 'monitor-only: would set {0}%' -f $pct; continue }
+        if (-not $h.written -and -not $h.below) { $h.mode = 'default'; $h.note = ('waiting: not yet seen below {0} rpm (pump guard)' -f $script:hdrPumpRpmMin); continue }
+        $re = $false
+        if ($h.written -and $verify -and -not $DryRun) {
+            $k = $h.ctl.Control
+            if ([string]$k.ControlMode -ne 'Software' -or [math]::Abs([double]$k.SoftwareValue - [double]$h.lastPct) -gt 1) { $re = $true }
+        }
+        if (-not $h.written -or $pct -ne $h.lastPct -or $re) {
+            Set-HeaderPct $h $pct
+            if (-not $h.written -or $pct -ne $h.lastPct) { Write-Log ('headers: {0} -> {1}% ({2} {3}){4}' -f $h.name, $pct, ($s.source -join '+'), $(if ($null -ne $h.raw) { $h.raw.ToString('0.0', $invC) + ' C' } else { '-' }), $(if ($re) { ' (re-assert)' } else { '' })) }
+            $h.written = $true
+        }
+        $h.lastPct = $pct
+        $h.mode = $(if ($DryRun -and -not $script:simHdr) { 'dry-run' } else { 'software' })
+    }
+    Write-HeaderStatus $tm
+}
+function Write-HeaderStatus($tm) {
+    if ($sim -and -not $Config) { return }
+    $o = [ordered]@{
+        version = 1; at = (Get-Now).ToString('yyyy-MM-ddTHH:mm:ss'); pid = $PID; backend = $script:fan.name; dryRun = [bool]$DryRun
+        pumpRpmMin = $script:hdrPumpRpmMin; fanRpmMax = $script:hdrFanRpmMax
+        headers = @($script:hdrs | ForEach-Object {
+            $s = $_.set
+            [ordered]@{ id = $_.id; name = $_.name; hw = $_.hw; role = $_.role; roleWhy = $_.roleWhy; enabled = [bool]$s.enabled
+                rpm = $(if ($null -ne $_.rpm) { [math]::Round($_.rpm) } else { $null }); pct = $(if ($_.mode -in @('software', 'dry-run', 'monitor')) { $_.st.pct } else { $null })
+                mode = $_.mode; note = $_.note; source = @($s.source); sourceTemp = $(if ($null -ne $_.raw) { [math]::Round($_.raw, 1) } else { $null })
+                smoothTemp = $(if ($null -ne $_.st.ema) { [math]::Round($_.st.ema, 1) } else { $null }); curve = @($s.curve); minPct = $s.minPct; maxPct = $s.maxPct }
+        })
+        temps = @($tm.map.Keys | ForEach-Object { [ordered]@{ key = $_; name = $tm.names[$_]; value = [math]::Round($tm.map[$_], 1) } })
+    }
+    try { Write-JsonAtomic $script:hdrStatePath $o } catch {}
+}
+
 
 # ---- temps (LHM also gives the lhm backend its fan controls) ----
 if ($cfgNote) { Write-Log $cfgNote }
@@ -634,7 +1307,8 @@ function Get-CpuTemp {
             $ld = $cpuHw.Sensors | Where-Object { $_.SensorType -eq 'Load' -and $_.Name -eq 'CPU Total' } | Select-Object -First 1
             if ($ld -and $null -ne $ld.Value -and $ld.Value -ge 0 -and $ld.Value -le 100) { $script:cpuLoad = [double]$ld.Value }
             # CPU Package first; Core Max only when Package is missing or unreadable (Write-CpuSensor logs which one)
-            foreach ($sn in @('CPU Package', 'Core Max')) {
+            # v1.1.0: AMD Ryzen names its package temp 'Core (Tctl/Tdie)' (no 'CPU Package'); before Core Max
+            foreach ($sn in @('CPU Package', 'Core (Tctl/Tdie)', 'Core Max')) {
                 $s = $cpuHw.Sensors | Where-Object { $_.SensorType -eq 'Temperature' -and $_.Name -eq $sn } | Select-Object -First 1
                 if ($s -and $null -ne $s.Value -and $s.Value -gt 0 -and $s.Value -lt 120) { $script:cpuSensorNow = $sn; Set-CpuSource 'lhm'; return [double]$s.Value }
             }
@@ -850,6 +1524,14 @@ if ($AmbientOnce) {
     catch { Write-Log "ambient fetch failed: $($_.Exception.Message)"; exit 1 }
 }
 
+# ---- per-header control: detect the headers, write hardware.json, generate "headers" when the config has none ----
+if (-not $sim -or $SimHeaders) {
+    try { Initialize-Headers } catch { Write-Log "headers: detection failed: $($_.Exception.Message)"; $script:perHeader = $false }
+    # the legacy lhm controls (-Calibrate, -RestoreAuto) never hold a pump or an empty header
+    if ($script:perHeader) {
+        $script:lhmControls = @($script:lhmControls | Where-Object { $c = $_; -not @($script:hdrs | Where-Object { ($_.pump -or -not $_.seen) -and $_.ctl -and [string]$_.ctl.Name -eq [string]$c.Name }).Count })
+    }
+}
 # ---- loop ----
 $samples = New-Object System.Collections.Generic.List[double]
 $current = 0; $loop = 0; $failStreak = 0; $warnedCpu = $false
@@ -1016,6 +1698,15 @@ try {
                 if ($null -ne $cpu -and $warnedCpu) { Write-Log "CPU temp back: $cpu"; $warnedCpu = $false }
                 Invoke-CpuWatch $cpu $script:cpuLoad
             }
+            if ($script:perHeader) {
+                if ($script:simHdr) { $script:simHdrIdx = [math]::Max(0, $simIdx - 1) }
+                try { Invoke-Headers $cpu $gpu ($loop % [int]$cfg.verifyEveryLoops -eq 0); $script:hdrFail = 0 }
+                catch {
+                    $script:hdrFail++; Write-Log "headers: error: $($_.Exception.Message)"
+                    # 3 in a row: every written header back to the board default (never left at a stale low percent)
+                    if ($script:hdrFail -ge 3) { try { Restore-Headers; Write-Log 'headers: 3 errors in a row, written headers back to the board default' } catch {} }
+                }
+            }
             $temps = @($cpu, $gpu) | Where-Object { $null -ne $_ }
             if ($temps.Count -eq 0) { throw 'no temperature readable' }
             $tmax = ($temps | Measure-Object -Maximum).Maximum
@@ -1162,6 +1853,9 @@ try {
     if (-not $Once -and -not $DryRun) {
         try { Restore-FanOnExit } catch { Write-Log "exit: fan restore failed: $($_.Exception.Message)" }
     }
+    # per-header: every written header back to the board default (the mocked -SimHeaders controls too); a backend other
+    # than lhm never wrote one, so this is a no-op there
+    if (-not $Once -and ($script:simHdr -or (-not $DryRun -and $script:fan.name -ne 'lhm'))) { try { Restore-Headers } catch { Write-Log "exit: header restore failed: $($_.Exception.Message)" } }
     if ($lhm) { try { $lhm.Close() } catch {} }
     if ($mutex) { try { $mutex.ReleaseMutex() } catch {} }
 }

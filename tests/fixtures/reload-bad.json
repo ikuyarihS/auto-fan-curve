@@ -1,0 +1,122 @@
+{
+    "headers":  [
+                    {
+                        "name":  "CPU Optional Fan",
+                        "rpm":  [
+                                    1400
+                                ]
+                    },
+                    {
+                        "name":  "System Fan #1",
+                        "rpm":  [
+                                    1300
+                                ]
+                    }
+                ],
+    "temps":  [
+                  {
+                      "cpu":  50,
+                      "gpu":  40,
+                      "board":  35
+                  },
+                  {
+                      "cpu":  50,
+                      "gpu":  40,
+                      "board":  35
+                  },
+                  {
+                      "cpu":  50,
+                      "gpu":  40,
+                      "board":  35
+                  },
+                  {
+                      "cpu":  50,
+                      "gpu":  40,
+                      "board":  35
+                  },
+                  {
+                      "cpu":  50,
+                      "gpu":  40,
+                      "board":  35
+                  },
+                  {
+                      "cpu":  50,
+                      "gpu":  40,
+                      "board":  35
+                  },
+                  {
+                      "cpu":  50,
+                      "gpu":  40,
+                      "board":  35
+                  },
+                  {
+                      "cpu":  50,
+                      "gpu":  40,
+                      "board":  35
+                  }
+              ],
+    "edits":  [
+                  {
+                      "poll":  2,
+                      "headers":  [
+                                      {
+                                          "match":  "CPU Optional Fan",
+                                          "role":  "radiator",
+                                          "enabled":  true,
+                                          "source":  "cpu",
+                                          "curve":  [
+                                                        [
+                                                            30,
+                                                            80
+                                                        ],
+                                                        [
+                                                            90,
+                                                            "x"
+                                                        ]
+                                                    ]
+                                      },
+                                      {
+                                          "match":  "System Fan #1",
+                                          "role":  "ignore",
+                                          "enabled":  false
+                                      }
+                                  ]
+                  },
+                  {
+                      "poll":  3,
+                      "text":  "{\r\n    // edited by hand\n    \"backend\":  \"auto\", \"onExit\":  \"auto\",\r\n    \"intervalSec\":  3,\r\n    \"avgSamples\":  4,\r\n    \"hysteresisC\":  3,\r\n    \"minRpm\":  2600,\r\n    \"maxRpm\":  5000,\r\n    \"fallbackRpm\":  4000,\r\n    \"verifyEveryLoops\":  5,\r\n    \"curve\":  [\r\n                  [\r\n                      50,\r\n                      2600\r\n                  ],\r\n                  [\r\n                      60,\r\n                      3000\r\n                  ],\r\n                  [\r\n                      68,\r\n                      3500\r\n                  ],\r\n                  [\r\n                      74,\r\n                      4000\r\n                  ],\r\n                  [\r\n                      80,\r\n                      4600\r\n                  ],\r\n                  [\r\n                      86,\r\n                      5000\r\n                  ]\r\n              ],\r\n    \"cpuSource\":  \"lhm\",\r\n    \"hwinfoEnabled\":  false,\r\n    \"boostEnabled\":  true,\r\n    \"rampDownEnabled\":  true,\r\n    \"ambientEnabled\":  true,\r\n    \"outdoorNudge\":  0.6,\r\n    \"outdoorNudgeMaxC\":  6,\r\n    \"locationMode\":  \"manual\",\r\n    \"headers\":  [\r\n                    {\r\n                        \"match\":  \"System Fan #1\",\r\n                        \"role\":  \"ignore\",\r\n                        \"enabled\":  false\r\n                    }\r\n                ]\r\n    ,\n}\n"
+                  },
+                  {
+                      "poll":  4,
+                      "text":  "{\r\n    \"backend\":  \"auto\",\r\n    \"onExit\":  \"auto\",\r\n    \"intervalSec\":  3,\r\n    \"avgSamples\":  4,\r\n    \"hysteresisC\":  3,\r\n    \"minRpm\":  2600,\r\n    \"maxRpm\":  5000,\r\n    \"fallbackRpm\":  4000,\r\n    \"verifyEveryLoops\":  5,\r\n    \"curve\":  [\r\n                  [\r\n                      50,\r\n                      2600\r\n                  ],\r\n                  [\r\n                      60,\r\n                      3000\r\n                  ],\r\n                  [\r\n                      68,\r\n                      3500\r\n                  ],\r\n                  [\r\n                      74,\r\n                      4000\r\n                  ],\r\n                  [\r\n                      80,\r\n                      4600\r\n                  ],\r\n                  [\r\n                      86,\r\n                      5000\r\n                  ]\r\n              ],\r\n    \"cpuSource\":  \"lhm\",\r\n    \"hwinfoEnabled\":  false,\r\n    \"boostEnabled\":  true,\r\n    \"rampDownEnabled\":  true,\r\n    \"ambientEnabled\":  true,\r\n    \"outdoorNudge\":  0.6,\r\n    \"outdoorNudgeMaxC\":  6,\r\n    \"locationMode\":  \"manual\",\r\n    \"headers\":  [\r\n                    {\r\n                        \"match\":  \"CPU Optional Fan\",\r\n                        \"role\":  \"radiator\",\r\n                        \"enabled\":  true,\r\n                        \"source\":  \"cpu\",\r\n                        \"curve\":  [\r\n                                      [\r\n                                          30,\r\n                                          70\r\n                                      ],\r\n                                      [\r\n                                          30,\r\n                                          90\r\n                                      ],\r\n                                      [\r\n                                          90,\r\n                                          90\r\n                                      ]\r\n                                  ]\r\n                    },\r\n                    {\r\n                        \"match\":  \"System Fan #1\",\r\n                        \"role\":  \"ignore\",\r\n                        \"enabled\":  false\r\n                    }\r\n                ]\r\n}"
+                  },
+                  {
+                      "poll":  5,
+                      "headers":  [
+                                      {
+                                          "match":  "CPU Optional Fan",
+                                          "role":  "radiator",
+                                          "enabled":  true,
+                                          "source":  "cpu",
+                                          "curve":  [
+                                                        [
+                                                            30,
+                                                            80
+                                                        ],
+                                                        [
+                                                            90,
+                                                            80
+                                                        ]
+                                                    ],
+                                          "minPct":  20,
+                                          "maxPct":  100
+                                      },
+                                      {
+                                          "match":  "System Fan #1",
+                                          "role":  "ignore",
+                                          "enabled":  false
+                                      }
+                                  ]
+                  }
+              ]
+}

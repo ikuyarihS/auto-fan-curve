@@ -1,0 +1,11 @@
+{
+    "headers": [
+        { "name": "Fan A", "rpm": [1500] },
+        { "name": "Fan B", "rpm": [2000] }
+    ],
+    "temps": [
+        { "cpu": 60, "gpu": 50, "board": 40 },
+        { "cpu": 60, "gpu": 50, "board": 40 },
+        { "cpu": 60, "gpu": 50, "board": 40 }
+    ]
+}

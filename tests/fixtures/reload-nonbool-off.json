@@ -1,0 +1,25 @@
+{
+    "headers":  [
+                    { "name":  "Fan X", "rpm":  [ 1500 ] },
+                    { "name":  "Fan Y", "rpm":  [ 1400 ] },
+                    { "name":  "Fan Z", "rpm":  [ 1300 ] }
+                ],
+    "temps":  [
+                  { "cpu":  60, "gpu":  50, "board":  40 },
+                  { "cpu":  60, "gpu":  50, "board":  40 },
+                  { "cpu":  60, "gpu":  50, "board":  40 },
+                  { "cpu":  60, "gpu":  50, "board":  40 },
+                  { "cpu":  60, "gpu":  50, "board":  40 },
+                  { "cpu":  60, "gpu":  50, "board":  40 }
+              ],
+    "edits":  [
+                  {
+                      "poll":  2,
+                      "headers":  [
+                                      { "match": "Fan X", "role": "case", "enabled": true, "source": "cpu", "curve": [ [ 30, 20 ], [ 90, 20 ] ] },
+                                      { "match": "Fan Y", "role": "case", "enabled": true, "source": "cpu", "curve": [ [ 30, 30 ], [ 90, 30 ] ] },
+                                      { "match": "Fan Z", "role": "case", "enabled": 0, "source": "cpu", "curve": [ [ 30, 45 ], [ 90, 45 ] ] }
+                                  ]
+                  }
+              ]
+}

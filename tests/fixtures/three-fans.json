@@ -1,0 +1,64 @@
+{
+    "headers":  [
+                    {
+                        "name":  "Fan X",
+                        "rpm":  [
+                                    1500
+                                ]
+                    },
+                    {
+                        "name":  "Fan Y",
+                        "rpm":  [
+                                    1400
+                                ]
+                    },
+                    {
+                        "name":  "Fan Z",
+                        "rpm":  [
+                                    1300
+                                ]
+                    }
+                ],
+    "temps":  [
+                  {
+                      "cpu":  60,
+                      "gpu":  50,
+                      "board":  40
+                  },
+                  {
+                      "cpu":  60,
+                      "gpu":  50,
+                      "board":  40
+                  },
+                  {
+                      "cpu":  60,
+                      "gpu":  50,
+                      "board":  40
+                  },
+                  {
+                      "cpu":  60,
+                      "gpu":  50,
+                      "board":  40
+                  },
+                  {
+                      "cpu":  60,
+                      "gpu":  50,
+                      "board":  40
+                  },
+                  {
+                      "cpu":  60,
+                      "gpu":  50,
+                      "board":  40
+                  },
+                  {
+                      "cpu":  60,
+                      "gpu":  50,
+                      "board":  40
+                  },
+                  {
+                      "cpu":  60,
+                      "gpu":  50,
+                      "board":  40
+                  }
+              ]
+}

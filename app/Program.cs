@@ -98,6 +98,7 @@ namespace FanCurveApp
                 case "--apply": return CliSave(args);
                 case "--simulate": return CliSimulate(args, cfg);
                 case "--find-config": Console.WriteLine(Path.GetFullPath(cfg)); return 0;
+                case "--headers": return HeaderConfig.Cli(args, cfg);
                 case "--update": return UpdateService.Cli(args);
                 case "--save": return CliSave(args);
                 case "--preset": return args.Length > 1 && args[1] == "apply" ? ReactiveCli.ApplyPreset(args) : CliPreset(args);

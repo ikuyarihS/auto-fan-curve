@@ -49,6 +49,16 @@ CPU temp can be read the app says "the fan follows the GPU temp only", never sil
 - Turning the power button off in the app stops the task, then runs `fan-curve.ps1 -RestoreAuto` hidden: the fan goes back to auto mode
   where the backend has one (the app shows an error when that restore fails).
 - Save checks every value before it writes (see Editing below) and keeps `fan-curve.json.bak`.
+- Pumps (v1.1.0, per-header control): a header read as a pump (by name, by `"role": "pump"`, by an earlier detection in
+  `hardware.json`, or by its rpm signature: at or above `pumpRpmMin` 2500 rpm while the other fans are at or below
+  `fanRpmMax` 1800 rpm) is never written; an empty header (never seen spinning) is never written; a header is first
+  written only after its rpm was seen below `pumpRpmMin`. HOW-TO-TUNE.md section 2a.
+- Per header, each fan curve reads its own temp (`headers[].source`: cpu, gpu, board, any sensor key, or the hottest
+  of several). Razer laptops (razer backend, e.g. Blade 17 2022): per-header control stays off and the single curve runs
+  as in v1.0. It also stays off on any backend when the config has Razer keys (`razerCli`, `pid`) or the machine has a
+  battery (Win32_Battery, a laptop), so a laptop whose razer-cli stops resolving never gets `"headers"` in its config
+  or a `hardware.json`; `"perHeader": true` overrides that (not the razer backend). The app then hides Settings, Fans
+  and the dashboard's Fans cards (HOW-TO-TUNE.md section 2a).
 
 ## How to add a backend
 
@@ -118,8 +128,8 @@ label whether About is open or not (`FanCurveApp.exe --update-ui --app-start` te
 ## App
 
 - Layout: one window, the dashboard plus a Settings side panel (app/DESIGN.md, Layout).
-  The dashboard shows only the five stat cards and the curve chart, plus one round power toggle in its header (accent ring when the fan task is on, neutral outline when off; hover for the state); the Settings button (top right)
-  opens the panel on the right with everything else, one section at a time (Curve, Fan task, Tuning, Driver, About):
+  The dashboard shows the five stat cards, the Fans and Temperatures cards (desktop boards, v1.1.0) and the curve chart (with per-header control running: the Fan curves card instead of the curve chart and the Fan stat card, below), plus one round power toggle in its header (accent ring when the fan task is on, neutral outline when off; hover for the state); the Settings button (top right)
+  opens the panel on the right with everything else, one section at a time (Curve, Fans, Task, Tuning, Driver, About):
   task on/off and its state line, the curve point table and presets, the settings groups, the fan backend and CPU temp
   driver box, location, Check for updates and the version, and the log lines. The panel slides in beside the
   dashboard (the window widens when the screen has room) or over it on a narrow window; the dashboard stays visible.
@@ -134,6 +144,23 @@ label whether About is open or not (`FanCurveApp.exe --update-ui --app-start` te
   Turning it off puts the fan back in auto (`fan-curve.ps1 -RestoreAuto`, run hidden once the task stopped); a Save restart
   does the same only when the task does not come back. The lhm backend needs admin to write its fan controls, so from a
   non-admin app its restore can fail; the app then says so.
+- Fans card (v1.1.0, from `fan-status.json` the fan task writes every poll; hidden when there is none, when it is over
+  10 minutes old (a file left by an earlier run), and where per-header control never runs: the razer backend, Razer
+  keys in the config, a laptop with no `"headers"`):
+  one row per board fan header and the pump: the name, its role and source temp ("Radiator, CPU 65.5 °C"), the rpm,
+  and the percent the script set as a thin bar (or "Board control" for the pump, an off header or one waiting on the
+  pump guard); empty headers in one line under it; "Last status at HH:mm:ss: the fan task is not running" when the file
+  is older than 30 s. Fan curves card (shown while `fan-status.json` lists headers): one small chart per driven header,
+  its curve (temp to percent) as the fan task runs it, the header's source temp named ("Radiator, follows CPU, now
+  60.0 °C, set 57%") and its live point ringed; the single rpm curve chart and the Fan stat card drive nothing in this
+  mode and are hidden. Temperatures card: every temp the script reads (CPU, GPU, board and each board, CPU and GPU
+  sensor) by its usual name (VRM MOS, VSoC MOS, PCH, PCIe x16, CCD1, GPU memory junction; never a raw key such as
+  `board.vrmmos`, which is in the tooltip as the source key a header can use).
+- Settings > Fans (v1.1.0): pick a header; its role (a header the script reads as a pump stays read-only, the reason
+  shows), Set by fan task, temp source (CPU, GPU, board, the hotter of two, or any temp the script reads; full width under its label),
+  Min / Max (%), hysteresis, smoothing, step down, and its curve points (temp, percent) with a small chart and the live
+  point. Save writes `"headers"` in fan-curve.json (under `fan-curve.json.lock`, old file kept as `.bak`); the
+  running fan task applies it within one poll, so a headers-only Save never restarts the task.
 - Dashboard stat cards: a grid of equal stat cards, label above, value with a smaller unit on one baseline. It shows only the values
   that drive the fan: CPU, GPU, Avg (the value the curve reads: the hotter of CPU and GPU, averaged) and Fan are the
   primary cards, each card with its icon; Room (est.) (the indoor estimate that sets the room-temp floor, logged by the
@@ -175,7 +202,8 @@ label whether About is open or not (`FanCurveApp.exe --update-ui --app-start` te
 - Headless: `--location show|detect|search <q>|manual <q> --config <json>` (tests: env FANCURVE_LOCATOR_STUB=allowed:lat,lon|denied|error,
   FANCURVE_GEOCODE_STUB=<file>); `--render <png>` draws the dashboard offscreen (never shown), `--render <png> --expand`
   the dashboard with the Settings panel open (push or overlay by `--width`) and its Tuning groups open, every section
-  unless `--section curve|task|tuning|driver|about` picks one (`<png>.form.json`: the number box grid and the panel);
+  unless `--section curve|fans|task|tuning|driver|about` picks one (`<png>.form.json`: the number box grid and the panel);
+  `--scale 100|150` (default 150) the display scaling the PNG is drawn at;
   `--update-ui [--with-start-check]` clicks Check for updates headless
   (env FANCURVE_UPDATE_FEED=<json file>|fail, FANCURVE_UPDATE_DELAYMS=<ms>) and prints every status text it showed;
   `--render` writes its PNG
@@ -262,11 +290,14 @@ Every command runs headless (no window) and exits 0 on success. `FanCurveApp.exe
 | Job | Command |
 |---|---|
 | show the config and the fan backend | `FanCurveApp.exe --show <fan-curve.json>` |
-| check a config before using it | `FanCurveApp.exe --validate <fan-curve.json>` (exit 1 + one `invalid:` line per problem) |
+| check a config before using it | `FanCurveApp.exe --validate <fan-curve.json>` (exit 1 + one `invalid:` line per problem; plain JSON only: a comment or a trailing comma is invalid, as the script cannot read it) |
 | change values | `FanCurveApp.exe --apply <fan-curve.json> $.minRpm=2600 curve=50:2600,70:4000,85:5000` |
 | try a config without touching the fan | `FanCurveApp.exe --simulate <fan-curve.json> 60,70,80:72 [--ambient 32]` |
 | a curve from nothing | `fan-curve.ps1 -Config <json> -Generate -DryRun` (prints it), then without `-DryRun` to write it |
 | measure the cooling | `fan-curve.ps1 -Calibrate` (admin; stop the scheduled task first, else it exits 4; aborts with exit 3 and restores auto at `calibrateMaxC` or after `calibrateNullMax` reads in a row with no temp) |
+| per-header status and config (desktop boards) | `FanCurveApp.exe --headers [--config <json>]` (the live `fan-status.json` and the config's `"headers"`, as JSON) |
+| check the per-header config | `FanCurveApp.exe --headers validate [--config <json>]` (exit 1 + one `invalid:` line per problem; plain JSON only, and a bad or duplicate curve point is invalid) |
+| try per-header control without hardware | `fan-curve.ps1 -Config <copy> -SimHeaders tests/fixtures/it8689e-idle-load.json` (mocked headers and temps; `tests/per-header.tests.ps1` runs the suite) |
 | fan back to auto | `fan-curve.ps1 -RestoreAuto [-Config <json>]` or `FanCurveApp.exe --task restore-auto` (exit 4 while another fan-curve.ps1 holds the fan: the task, or a calibrate run); `--task stop` and the app's power button (off) do this after stopping the task |
 
 Key schema (fan-curve.json; a missing key takes the default):
@@ -295,9 +326,18 @@ Key schema (fan-curve.json; a missing key takes the default):
 | `cpuSource` | string | `lhm` | CPU temp source: `lhm` = LibreHardwareMonitor (needs the PawnIO driver); an older config may name another source, see Legacy below |
 | `razerCli` | path | detected when missing | razer-ctl's razer-cli.exe (razer backend) |
 | `pid` | string | none | USB product id of the Razer laptop (e.g. `0x028b`): set = razer-cli drives that device, none = razer-cli finds the device itself |
+| `perHeader` | true | none | `true` runs per-header control even with Razer keys (`razerCli`, `pid`) or a battery (a desktop on a UPS that Windows lists as a battery); never on the razer backend. Without it those machines keep the single curve and nothing writes `"headers"` or `hardware.json` |
 | `lhmDll` | path | detected when missing | LibreHardwareMonitorLib.dll |
 | `lhmMinPct` | number, 0..100 | 30 | lhm backend: the rpm is sent as a percent of maxRpm, never below this percent |
-| `lhmControls` | [names] | every board fan header | lhm backend: only these fan control names are written (e.g. `["CPU Fan"]`); pumps and GPU fans never |
+| `lhmControls` | [names] | every board fan header | lhm backend: only these fan control names are written (e.g. `["CPU Fan"]`), per-header control included (a header outside it shows mode off); pumps and GPU fans never |
+| `headers` | [{match, role, enabled, source, curve, minPct, maxPct, hysteresisC, emaAlpha, stepDownPct}] | generated on the first lhm start | per-header control: each board fan header its own curve (percent by temp), temp source and limits; read again within one poll when the file changes (hot reload, no restart). Fields, defaults and the starting curves: HOW-TO-TUNE.md section 2a |
+| `pumpRpmMin`, `fanRpmMax` | number (rpm) | 2500, 1800 | the pump rpm signature: a header at or above pumpRpmMin while every other spinning header is at or below fanRpmMax is a pump (never written) |
+
+Files the script writes next to the config (never edit them): `hardware.json` (on start: the detected headers, their
+rpm, role and why, every temp), `fan-status.json` (every poll: per header the name, role, rpm, percent set, mode,
+source temp, smoothed temp; every temp). Editing from outside (an LLM or the owner): change `"headers"` in
+fan-curve.json only, replace the whole file (write a new file, move it over), and check it with
+`FanCurveApp.exe --headers validate`; the running script picks it up within one poll.
 
 Ramp-down bound (curve mode): once temps are steady below, the fan reaches the curve value at that temp (or the
 room-temp floor when that is higher) within hysteresisHoldSec + intervalSec + rampDownEverySec * (1 +
@@ -360,8 +400,8 @@ LibreHardwareMonitor once the CPU temp driver is installed.
    and its signer is namazso (`CN=namazso.eu, O=namazso`), and runs it only after that click, never at start; the
    installer is not bundled (its redistribution licence is unverified; site https://pawnio.eu). The script logs
    `cpu driver: PawnIO installed|missing`. Undo: uninstall PawnIO from Windows Settings > Apps.
-4. Board fans (LibreHardwareMonitor backend): the task must run elevated (install-task.ps1 does this). If a header drives
-   a pump under a generic name, list your real fan headers in `"lhmControls"` or set `"backend": "none"`.
+4. Board fans (LibreHardwareMonitor backend): the task must run elevated (install-task.ps1 does this). A pump under a
+   generic name is caught by its rpm signature (v1.1.0); to be sure, give it `"role": "pump"` in `"headers"`.
 5. First release: push a tag `v1.0.0`; the workflow makes the release the updater finds.
 6. v1.0.1 (dashboard and Settings split, HOW-TO-TUNE.md in the zip): main pushes the signed tag `v1.0.1`; the running
    app offers it through Check for updates, then turn the task off and on once (step 1).
@@ -374,6 +414,10 @@ LibreHardwareMonitor once the CPU temp driver is installed.
    Update now swaps both places itself. The running RazerFanCurve task keeps the old fan-curve.ps1 until it is restarted:
    the app restarts a running task at its first start after the swap and logs it to `_update\swap.log`; when it cannot,
    the About update line tells you to turn the fan task off and on once.
+8. v1.1.0 (per-header control, pump-safe, adaptive profile, Fans UI): set GIGABYTE Control Center Smart Fan to Default
+   on every header, turn the task off and on once (the new fan-curve.ps1 detects the headers, writes `hardware.json` and
+   adds `"headers"` to fan-curve.json), then check each header once as admin (the pump excluded) that a written percent
+   moves its rpm; tune the curves from idle and gaming data (HOW-TO-TUNE.md section 2a).
 
 ## License
 

@@ -1,0 +1,20 @@
+﻿{
+    "headers": [
+        { "name": "CPU Optional Fan", "rpm": [1400] },
+        { "name": "System Fan #1", "rpm": [1300] },
+        { "name": "System Fan #4 / Pump", "rpm": [3200] }
+    ],
+    "temps": [
+        { "cpu": 50, "gpu": 40, "board": 35 },
+        { "cpu": 50, "gpu": 40, "board": 35 },
+        { "cpu": 50, "gpu": 40, "board": 35 },
+        { "cpu": 50, "gpu": 40, "board": 35 }
+    ],
+    "edits": [
+        { "poll": 2, "headers": [
+            { "match": "CPU Optional Fan", "role": "radiator", "enabled": true, "source": "cpu", "curve": [[30, 80], [90, 80]], "minPct": 20, "maxPct": 100 },
+            { "match": "System Fan #1", "role": "ignore", "enabled": false },
+            { "match": "System Fan #4 / Pump", "role": "case", "enabled": true, "source": "cpu", "curve": [[30, 20], [90, 20]], "minPct": 0, "maxPct": 100 }
+        ] }
+    ]
+}

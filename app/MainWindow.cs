@@ -21,7 +21,7 @@ using WF = System.Windows.Forms;
 namespace FanCurveApp
 {
     // Window built in code (no XAML). Closing hides to the tray; Exit is in the tray menu.
-    public sealed class MainWindow : Window
+    public sealed partial class MainWindow : Window
     {
         readonly string cfgPath;
         // CP-31 hero dials (each stat value's value arc and dial size), the CP-28 preset pill and its segments, and the
@@ -90,6 +90,8 @@ namespace FanCurveApp
                 case "Curve": return "";
                 case "Settings": return "";
                 case "Presets": return "";
+                case "Fans": return GlyphFans;
+                case "Temperatures": return GlyphTemps;
                 default: return "";
             }
         }
@@ -140,11 +142,12 @@ namespace FanCurveApp
         Border panelBorder, scrim; Grid viewsGrid; readonly TranslateTransform panelSlide = new TranslateTransform();
         bool panelPush; double widened;
         readonly List<StackPanel> sections = new List<StackPanel>(); readonly List<Button> sectionBtns = new List<Button>();
-        static readonly string[] SectionNames = { "Curve", "Fan task", "Tuning", "Driver", "About" }, SectionKeys = { "curve", "task", "tuning", "driver", "about" };
-        // Segoe Fluent Icons: AreaChart, PowerButton, Equalizer, Component, Info
-        static readonly string[] SectionGlyphs = { "", "", "", "", "" };
+        System.Windows.Controls.Primitives.UniformGrid secHead; int curSection;
+        static readonly string[] SectionNames = { "Curve", "Fans", "Fan task", "Tuning", "Driver", "About" }, SectionKeys = { "curve", "fans", "task", "tuning", "driver", "about" };
+        // Segoe Fluent Icons: AreaChart, Fan, PowerButton, Equalizer, Component, Info
+        static readonly string[] SectionGlyphs = { "", GlyphFans, "", "", "", "" };
         // --render --section <key>: only that Settings section drawn; --render --width: the page width the panel sizes from
-        public static string RenderSection; public static double RenderWidth;
+        public static string RenderSection; public static double RenderWidth, RenderDpi = 144;
         // --render --close-trace: headless stands in for the slide-out (the panel stays shown until EndClose, as during the
         // real animation), and every StatGrid arrange pass is recorded with its phase and page width
         static bool RenderSlide; static List<TracePass> LayoutTrace; static string TracePhase; static double TracePage;
@@ -527,8 +530,9 @@ namespace FanCurveApp
             statDials[value] = (arc, dd);
             var dialBox = new Viewbox { Child = dial, Stretch = Stretch.Uniform, StretchDirection = StretchDirection.DownOnly, HorizontalAlignment = HorizontalAlignment.Center, Margin = new Thickness(0, 0, 0, Tokens.S1) };
             head.HorizontalAlignment = HorizontalAlignment.Center;
-            // the severity cue: one 12 px line under the label, trimmed inside the card (ApplyBands sets its word and colour)
-            var cue = new TextBlock { Text = "No reading", FontSize = Tokens.TextCue, TextTrimming = TextTrimming.CharacterEllipsis, HorizontalAlignment = HorizontalAlignment.Center, Margin = new Thickness(0, Tokens.S0, 0, 0) };
+            // the severity cue: 12 px under the label, centred, wrapping to a second line when the card is narrow (the Fan
+            // cue "Mid, 94% of max (idle 52%)" is wider than a fifth of a 900 px page; never cut short)
+            var cue = new TextBlock { Text = "No reading", FontSize = Tokens.TextCue, TextWrapping = TextWrapping.Wrap, TextAlignment = TextAlignment.Center, HorizontalAlignment = HorizontalAlignment.Center, Margin = new Thickness(0, Tokens.S0, 0, 0) };
             cue.SetResourceReference(TextBlock.ForegroundProperty, "TextFillColorSecondaryBrush");
             statCues[value] = cue;
             var sp = new StackPanel(); sp.Children.Add(dialBox); sp.Children.Add(head); sp.Children.Add(cue);
@@ -668,6 +672,8 @@ namespace FanCurveApp
             {
                 open = settingsShown, mode = panelPush ? "push" : "overlay", panel = R(panelBorder), dash = R(dashView),
                 sections = sections.Select((s, i) => new { key = SectionKeys[i], shown = Shown(s) }).ToArray(),
+                // the segmented header: each segment shown or not, and whether it shows its word (else its glyph only)
+                tabs = sectionBtns.Select((b, i) => new { key = SectionKeys[i], shown = b.Visibility == Visibility.Visible, word = b.Content is StackPanel st && st.Children.Count > 1 && st.Children[1].Visibility == Visibility.Visible, name = AutomationProperties.GetName(b), tip = b.ToolTip as string }).ToArray(),
                 srcNote = (srcNoteRef as TextBlock)?.Text ?? "",
                 boxes,
                 switches = reSwitch.Where(kv => Shown(kv.Value)).Select(kv => new { key = kv.Key, box = R(kv.Value) }).ToList(),
@@ -924,13 +930,40 @@ namespace FanCurveApp
         // one section of the panel at a time (segmented header); -1 = every section (headless checks with no --section)
         void ShowSection(int i)
         {
+            // the Fans section is gone where the fan task never runs per-header control (FansOff): Curve instead
+            int fi = Array.IndexOf(SectionKeys, "fans");
+            if (fansOff && i == fi) i = 0;
+            curSection = i;
             for (int k = 0; k < sections.Count && k < sectionBtns.Count; k++)
             {
-                sections[k].Visibility = i < 0 || k == i ? Visibility.Visible : Visibility.Collapsed;
+                sections[k].Visibility = (i < 0 || k == i) && !(fansOff && k == fi) ? Visibility.Visible : Visibility.Collapsed;
                 var b = sectionBtns[k];
                 if (k == i) { b.SetResourceReference(Control.BorderBrushProperty, "TextFillColorPrimaryBrush"); b.SetResourceReference(Control.BackgroundProperty, "SubtleFillColorSecondaryBrush"); }
                 else { b.BorderBrush = System.Windows.Media.Brushes.Transparent; b.Background = System.Windows.Media.Brushes.Transparent; }
             }
+        }
+
+        // the segmented header fits at every panel width (320 px and up): when one word is wider than its segment, every
+        // segment shows its glyph only (the word stays its tooltip and accessible name); the words come back once all fit.
+        // A segment's room is its content slot, so it does not change with what the segment shows (no flip-flop)
+        void FitSectionLabels()
+        {
+            var shown = sectionBtns.Where(b => b.Visibility == Visibility.Visible).ToList();
+            if (shown.Count == 0) return;
+            bool fit = true;
+            foreach (var b in shown)
+            {
+                if (!(b.Content is StackPanel st) || st.Children.Count < 2 || !(st.Children[1] is TextBlock w)) return;
+                if (!(VisualTreeHelper.GetParent(st) is FrameworkElement cp)) return;   // not templated yet
+                double room = System.Windows.Controls.Primitives.LayoutInformation.GetLayoutSlot(cp).Width - cp.Margin.Left - cp.Margin.Right;
+                if (room <= 0) return;
+                var ft = new FormattedText(w.Text, CultureInfo.CurrentUICulture, w.FlowDirection, new Typeface(w.FontFamily, w.FontStyle, w.FontWeight, w.FontStretch), w.FontSize, Brushes.Black, VisualTreeHelper.GetDpi(w).PixelsPerDip);
+                // 1 px spare: the clip check (ClipReport) measures at the render dpi
+                if (ft.WidthIncludingTrailingWhitespace > room - 1) { fit = false; break; }
+            }
+            var vis = fit ? Visibility.Visible : Visibility.Collapsed;
+            foreach (var b in sectionBtns)
+                if (b.Content is StackPanel st && st.Children.Count > 1 && st.Children[1].Visibility != vis) st.Children[1].Visibility = vis;
         }
 
         // Mica backdrop (Windows 11 22H2 and later: DWMWA_SYSTEMBACKDROP_TYPE 38 = 2) on the frame and title bar; the page keeps
@@ -1050,6 +1083,7 @@ namespace FanCurveApp
             var avgM = StatCard("Avg", GlyphAvg, avgText, true);
             ToolTipService.SetToolTip(avgM, "The value the curve reads: the hotter of CPU and GPU, averaged over the last readings (avgSamples).");
             var fanM = StatCard("Fan", GlyphFan, rpmText, true);
+            legacyFanCard = fanM;
             var roomM = StatCard("Room (est.)", GlyphRoom, roomText, false);
             // all five in one even grid (StatGrid): Room is the same card and dial size as the others and hides with
             // ambGroup (the Room-temp floor off) without leaving a gap; its detail caption (ambGroup) is in Settings
@@ -1079,6 +1113,8 @@ namespace FanCurveApp
             hero.Padding = new Thickness(Tokens.S5);
             root.Children.Add(hero);
             dash.Children.Add(primary);
+            // v1.1.0: every board fan header and the pump (rpm, role, percent set, source temp) and every temp, from fan-status.json
+            dash.Children.Add(BuildFansCards());
 
             // the curve editor, the centrepiece: temp against fan speed drawn from the points below, the live temp marked
             chart.Margin = new Thickness(0, 0, 0, Tokens.S4); chart.Height = 260;
@@ -1098,6 +1134,7 @@ namespace FanCurveApp
             chartBox.Children.Add(whyText);
             // few words on the dashboard (D-1, owner): no note under the chart; the editing hint is the card's tooltip
             var chartCardEl = Card("Curve chart", chartBox);
+            legacyChartCard = chartCardEl;
             ToolTipService.SetToolTip(chartCardEl, "Drag a point to move it, double-click to add a point, right-click to remove it; Save keeps the change.");
             dash.Children.Add(chartCardEl);
             var curveBox = new StackPanel();
@@ -1197,7 +1234,7 @@ namespace FanCurveApp
             pathText.Text = "Config: " + Path.GetFullPath(cfgPath);
             root.Children.Add(pathText);
 
-            // the panel shows one section at a time (app/DESIGN.md, Layout): a segmented header picks Curve, Fan task, Tuning,
+            // the panel shows one section at a time (app/DESIGN.md, Layout): a segmented header picks Curve, Fans, Task, Tuning,
             // Driver or About; every block built above is sorted into one of them, none dropped
             liveBox.Children.Remove(fanCtlText); liveBox.Children.Remove(sourceText); liveBox.Children.Remove(driverBox);
             settingsBox.Children.Remove(srcBlock); settingsBox.Children.Remove(srcNote);
@@ -1207,12 +1244,13 @@ namespace FanCurveApp
             var drvCard = Card(null, drvBody);
             root.Children.Clear();
             root.Children.Add(setHead);
-            var secHead = new System.Windows.Controls.Primitives.UniformGrid { Columns = SectionNames.Length, Margin = new Thickness(0, Tokens.S2, 0, Tokens.S4) };
+            secHead = new System.Windows.Controls.Primitives.UniformGrid { Columns = SectionNames.Length, Margin = new Thickness(0, Tokens.S2, 0, Tokens.S4) };
             AutomationProperties.SetName(secHead, "Settings sections");
             root.Children.Add(secHead);
             var secBlocks = new[]
             {
                 new UIElement[] { lede, curveCardEl },
+                new UIElement[] { BuildFansEditor() },
                 new UIElement[] { hero, appCardEl, watchSecEl },
                 new UIElement[] { settingsEx },
                 new UIElement[] { drvCard },
@@ -1236,6 +1274,7 @@ namespace FanCurveApp
                 };
                 AutomationProperties.SetName(secBtn, SectionNames[si] + " section");
                 int secIdx = si; secBtn.Click += (s, e) => ShowSection(secIdx);
+                secBtn.SizeChanged += (s, e) => FitSectionLabels();
                 sectionBtns.Add(secBtn); secHead.Children.Add(secBtn);
             }
             // in the window the Tuning groups show open (no wall of closed expanders); headless keeps --expand's choice
@@ -1329,6 +1368,9 @@ namespace FanCurveApp
                 ClearPresetSelection();
                 loaded = ConfigStore.Load(cfgPath);
                 loadedTexts = ConfigStore.LoadTexts(cfgPath);
+                // v1.1.0: the "headers" array (Settings, Fans); Revert reloads it with the rest
+                LoadHeaders();
+                UpdateFansOff();
                 sliders.Clear(); curvePanel.Children.Clear(); settingsPanel.Children.Clear();
                 // grouped as Curve / Target mode / Room and outdoor / Backend, each group under its own header
                 var setShown = ConfigStore.Settings.Where(x => loaded.ContainsKey(x.Path) && !LegacyPaths.Contains(x.Path)).ToList();
@@ -2526,11 +2568,12 @@ namespace FanCurveApp
             }
             UpdateCurveBounds();
             var errs = ConfigStore.Validate(Current());
+            errs.AddRange(HeaderErrors());
             var rerr = new List<string>();
             ReadReactiveUi(rerr);
             errs.AddRange(rerr);
             errorCount = errs.Count;
-            int changed = Changed().Count;
+            int changed = Changed().Count + (HeadersDirty ? 1 : 0);
             errorText.Text = string.Join("\n", errs);
             errorText.Visibility = errs.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
             int cellErrors = MarkCells();
@@ -2549,6 +2592,16 @@ namespace FanCurveApp
 
         async Task Save()
         {
+            // v1.1.0: the fan headers first; the running script reads them again within one poll (hot reload), so a
+            // headers-only save never restarts the task
+            string hdrMsg = null;
+            if (HeadersDirty)
+            {
+                var he = SaveHeaders();
+                if (he != null) { errorText.Text = he; errorText.Visibility = Visibility.Visible; return; }
+                hdrMsg = "Fan headers saved; the running fan task applies them within one poll, no restart.";
+                if (Changed().Count == 0) { saveText.Text = hdrMsg; Validate(); return; }
+            }
             SaveResult r;
             try { r = ConfigStore.Save(cfgPath, Changed()); }
             catch (Exception ex) { saveText.Text = "Save failed: " + ex.Message; return; }
@@ -2558,7 +2611,7 @@ namespace FanCurveApp
             }
             LoadConfig();
             if (r.Status == "unchanged") { saveText.Text = "Nothing changed."; return; }
-            string msg = $"Saved {r.Changed.Count} value(s), previous file kept as {Path.GetFileName(cfgPath)}.bak.";
+            string msg = (hdrMsg != null ? hdrMsg + " " : "") + $"Saved {r.Changed.Count} value(s), previous file kept as {Path.GetFileName(cfgPath)}.bak.";
             // a config opened with --config is not the task's: never restart the live task for it
             if (!liveConfig) { saveText.Text = msg + " This is not the task's config, so the RazerFanCurve task was not restarted."; return; }
             // fan-curve.ps1 reads the config once at start, so a running task is restarted to pick it up
@@ -2660,9 +2713,14 @@ namespace FanCurveApp
 
         void RefreshLogs()
         {
-            LiveView v;
+            LiveView v = null; string logErr = null;
             try { v = LogTail.Read(cfgPath); }
-            catch (Exception ex) { lastText.Text = "Log read failed: " + ex.Message; return; }
+            catch (Exception ex) { logErr = ex.Message; }
+            // the log's fan backend (razer) hides Fans before the dashboard reads fan-status.json
+            if (v != null) logBackend = v.Source.Backend;
+            UpdateFansOff();
+            RefreshFans();
+            if (logErr != null) { lastText.Text = "Log read failed: " + logErr; return; }
             LastView = v;
             var r = v.Reading;
             SetStat(cpuText, r == null ? "" : r.Cpu, "°C");
@@ -3744,6 +3802,8 @@ namespace FanCurveApp
                         RenderDashboard = !RenderExpand;
                         RenderLive = Opt("--live");
                         RenderStats = Opt("--stats");
+                        // --scale 100|150 (default 150): the display scaling the PNG is drawn at (96 or 144 dpi)
+                        RenderDpi = Opt("--scale") == "100" ? 96 : 144;
                         if (Opt("--ui-probe") is string uiOut)
                         {
                             // the probe saves an edit: only to a --config copy, never to the config found next to the app
@@ -3921,9 +3981,13 @@ namespace FanCurveApp
             }));
             var allText = new List<string>(); CollectTexts(root, allText);
             File.WriteAllLines(png + ".alltext.txt", allText);
+            // tests: every shown text cut short (ellipsis or past its box) and every control cut by its parent: <png>.clip.json
+            File.WriteAllText(png + ".clip.json", System.Text.Json.JsonSerializer.Serialize(ClipReport(root, width, dpi: RenderDpi)));
+            // tests: the dashboard's per-header view (curves card per driven header, legacy rpm chart and Fan card hidden)
+            File.WriteAllText(png + ".fans.json", System.Text.Json.JsonSerializer.Serialize(w.FansReport()));
 
             double h = Math.Ceiling(root.ActualHeight);
-            const double dpi = 144;
+            double dpi = RenderDpi;
             var rtb = new System.Windows.Media.Imaging.RenderTargetBitmap((int)Math.Ceiling(width * dpi / 96), (int)Math.Ceiling(h * dpi / 96), dpi, dpi, PixelFormats.Pbgra32);
             rtb.Render(root);
             // every visible text's contrast as drawn in this theme (D2 probe input): <png>.contrast.json
@@ -3945,7 +4009,7 @@ namespace FanCurveApp
             }
             Console.WriteLine($"rendered {full} {rtb.PixelWidth}x{rtb.PixelHeight} theme={(dark ? "dark" : "light")} errors={w.ErrorCount}");
             string bandOf(TextBlock t) => w.statBands.TryGetValue(t, out var b) ? b.ToString().ToLowerInvariant() : "none";
-            Console.WriteLine($"render-info height={Math.Round(rtb.PixelHeight * 96.0 / 144)} settings={(RenderExpand ? "open" : "closed")} cpu=\"{StatText(w.cpuText)}\" gpu=\"{StatText(w.gpuText)}\"" +
+            Console.WriteLine($"render-info height={Math.Round(rtb.PixelHeight * 96.0 / dpi)} settings={(RenderExpand ? "open" : "closed")} cpu=\"{StatText(w.cpuText)}\" gpu=\"{StatText(w.gpuText)}\"" +
                 $" avg=\"{StatText(w.avgText)}\" fan=\"{StatText(w.rpmText)}\" room=\"{StatText(w.roomText)}\"" +
                 $" bands=\"cpu:{bandOf(w.cpuText)} gpu:{bandOf(w.gpuText)} avg:{bandOf(w.avgText)} fan:{bandOf(w.rpmText)} room:{bandOf(w.roomText)}\"" +
                 $" ambient=\"{w.ambText.Text}\" switches={w.reSwitch.Count} numbers={w.reNum.Count} location=\"{w.locNameText.Text}\"");

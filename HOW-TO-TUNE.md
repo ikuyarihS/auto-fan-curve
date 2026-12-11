@@ -3,7 +3,8 @@
 A practical guide for the Razer laptop (razer backend) and a desktop board (LibreHardwareMonitor backend, "lhm").
 Every key, default and behaviour below is taken from `fan-curve.ps1`, `app/ConfigStore.cs` and `app/README.md`.
 A key missing from `fan-curve.json` takes its default. The script reads `fan-curve.json` when it starts: after a
-hand edit, turn the task off and on in the app (a Save in the app restarts it for you).
+hand edit, turn the task off and on in the app (a Save in the app restarts it for you). The one exception is the
+per-header `"headers"` array (section 2a): the running script reads it again within one poll, no restart.
 
 ## 1. First run: which backend runs your fan
 
@@ -37,7 +38,8 @@ If you see Monitor only:
   `CPU temp driver X (latest)`, or Update CPU temp driver when a newer release is out. The script logs
   `cpu driver: PawnIO installed|missing`.
 - Which CPU temp sensor the fan follows: the script logs the source and the sensor once, then only when it changes:
-  `cpu source: lhm`, then `cpu sensor: CPU Package`. When `CPU Package` is missing it falls back to `Core Max` and logs
+  `cpu source: lhm`, then `cpu sensor: CPU Package` (AMD Ryzen: `Core (Tctl/Tdie)`, read when `CPU Package` is missing,
+v1.1.0). When both are missing it falls back to `Core Max` and logs
   `cpu sensor: Core Max (fallback: CPU Package missing or unreadable)` once (Core Max can read 5-15 C off Package on a
   laptop, so the curve shifts); a later change logs `cpu sensor: <name> (was <old name>)`. Not repeated every poll.
 - CPU load on lhm: the script reads the LibreHardwareMonitor `CPU Total` load, so the CPU watch "at load" trigger
@@ -66,8 +68,148 @@ GCC and this app both write fan speeds; only one may own the fans.
    fans, or turn GCC's fan control off for good.
 
 Pumps and AIO coolers: the lhm backend never writes a header whose name holds pump, AIO, liquid, coolant, cooler or
-water, and never a GPU fan. If your pump sits on a generic name (e.g. a plain "Fan #2"), list only your real fan
-headers in `"lhmControls": ["CPU Fan", "Chassis Fan #1"]`.
+water, and never a GPU fan. A pump on a generic name (e.g. a plain "Fan #2") is caught by its rpm signature and kept
+read-only (section 2a); to be sure, give it `"role": "pump"` in `"headers"` (or list only your real fan headers in
+`"lhmControls": ["CPU Fan", "Chassis Fan #1"]`).
+
+## 2a. Per-header control (desktop boards, v1.1.0)
+
+On a desktop board (lhm backend) every fan header gets its own curve, its own temp source and its own limits, so the
+radiator fans can follow the CPU while the case fans follow the GPU. Nothing to install: the script detects the
+headers itself on start.
+
+Each fan curve listens to its own temperature: `headers[].source` names it (`cpu`, `gpu`, `board`, any key in
+`fan-status.json` `temps`, or several = the hottest of them). The app's Settings, Fans shows and edits it per header.
+
+Laptops: on the razer backend (Razer Blade, e.g. the Blade 17 2022) per-header control stays off (log
+`headers: off on the razer backend`): razer-cli drives the laptop's fans as one pair from the single curve, exactly as
+in v1.0, and the config gets no `"headers"` key. Same install and update path. It also stays off on any other backend
+(razer-cli stopped resolving, so auto fell back to lhm or none) when the config has a Razer key (`razerCli`, `pid`) or
+the machine has a battery (Win32_Battery present: a laptop; a failed check counts as one), log
+`headers: off on a laptop (<reason>)`: nothing is detected, and neither `"headers"` in fan-curve.json nor
+`hardware.json` is ever written. `"perHeader": true` in fan-curve.json turns per-header control on anyway (a desktop on
+a UPS that Windows lists as a battery); it never does on the razer backend. On these machines the app hides Settings,
+Fans and the dashboard's Fans cards. Either `headers: off` line is logged on a real start of the fan task (and in a
+`-SimHeaders` test run), not in a plain `-SimTemps` run, which never looks at headers.
+
+This PC (owner's parts list): GIGABYTE B650M AORUS ELITE AX (ITE IT8689E), Ryzen 7 7800X3D, GIGABYTE RTX 5070
+WINDFORCE OC SFF, Thermalright Aqua Elite 360 ARGB V3 (3 radiator fans + pump), 4 JUNGLE LEOPARD Prism 6 Pro Reverse
+case fans, MIK BARBATOS case. How the headers map (from the rpm the board reports):
+
+| Header | rpm seen | What is on it | Control |
+|---|---|---|---|
+| CPU Optional Fan | about 1400 | the 3 radiator fans (one tach) | radiator curve from the CPU |
+| System Fan #1 | about 1300 | the 4 case fans on a splitter or hub (only one fan reports rpm) | case curve from the hotter of GPU and board |
+| System Fan #4 / Pump | about 3200 | the AIO pump | never written |
+| CPU Fan, System Fan #2, #3 | 0 | nothing | never written |
+| (GPU card) | - | the RTX 5070's own fans | the GPU keeps them; not a board header |
+
+On a splitter all fans get the same percent but only one reports rpm, so the stall check (0 rpm two polls in a row)
+sees that one fan only. The radiator reaches 100% at 85 C, per the approved design.
+
+What the script does on start (no LLM, no app needed):
+1. Lists every board fan header LibreHardwareMonitor sees, with its rpm, and gives each a role:
+   - `pump`: the name holds pump, AIO, liquid, coolant, cooler or water; or `"role": "pump"` in the config; or an
+     earlier run detected it (`hardware.json`); or its rpm signature: at or above `pumpRpmMin` (default 2500 rpm)
+     while every other spinning header is at or below `fanRpmMax` (default 1800 rpm). A pump is never written, not
+     even SetDefault, for the whole run, whatever the config says. A pump on a plainly named header ("System Fan #2")
+     is caught by the signature at idle and by `hardware.json` on every later start. A header caught as a pump during
+     a run (the signature, or `"role": "pump"` added by a reload) is written to `hardware.json` as a pump at once, so
+     it stays read-only from every later start on, even when it then reads below `pumpRpmMin` and even when the config
+     names it `case` or `radiator`. Once a pump, always a pump: no config role unlocks it. To release a header wrongly
+     taken for a pump, stop the fan task, delete its entry from `hardware.json` and set its role in `"headers"`.
+     The limit: a plain-named pump that never shows the signature (it always runs below `pumpRpmMin`, or another
+     header always spins above `fanRpmMax`) and was never named a pump looks like a case fan and is driven once it was
+     seen below `pumpRpmMin`. The script cannot tell it from a fan by rpm alone: give it `"role": "pump"` in
+     `"headers"` (or lower `pumpRpmMin` under its idle rpm) before the first real run.
+   - `empty`: 0 rpm (nothing plugged in). Never written. A header the script never saw spinning is never written.
+   - `radiator`: a header whose name holds CPU (e.g. "CPU Optional Fan").
+   - `case`: any other spinning header.
+2. Writes `hardware.json` next to the config: what it detected (headers, rpm, role and why, every temp).
+3. When `fan-curve.json` has no `"headers"` key, adds a generated `"headers"` array (old file kept as
+   `fan-curve.json.bak`). A `"headers"` key already there is never overwritten.
+4. Every poll writes `fan-status.json` next to the config: per header the name, role, rpm, percent set, mode,
+   source temp and smoothed temp, plus every temp it reads. The app's Fans, Fan curves (each driven header's curve,
+   temp to percent, on its own source temp, with its live point) and Temperatures cards show it; while it lists
+   headers the dashboard hides the single rpm curve chart and the Fan card, which drive nothing in this mode.
+
+Pump guard: a header is first written only after its rpm was seen below `pumpRpmMin`, so a pump the signature missed
+(the run started under load) is not driven before it is caught. The guard is checked against the `pumpRpmMin` in force
+now (the lowest rpm seen against it), and pump protection only ever tightens within a run: a reload may lower
+`pumpRpmMin` or raise `fanRpmMax` at once, but a looser value (a higher `pumpRpmMin`, a lower `fanRpmMax`) is logged
+and waits for the next start, so a reload never opens a write to a header the guard was holding. A driven header that reads 0 rpm two polls in a row
+(a stall) runs at its `maxPct`. When the script ends its loop (exit, Ctrl+C) and after 3 header errors in a row it
+puts every header it wrote back to the board default (SetDefault). A task killed from outside (Task Scheduler End)
+ends without that step: the board keeps the last percent until the next start or a reboot.
+
+The `"headers"` array (fan-curve.json). Edit it by hand, from the app (Settings, Fans) or from outside (an LLM): the
+running script reads it again within one poll (`config: headers reloaded` in the log), no restart. Every other key
+is still read when the script starts. A reload is all or nothing: the whole file is checked first (plain JSON, then
+every header against the rules below, the same rules as `FanCurveApp.exe --headers validate`); one bad point, one
+duplicate temp or one out-of-range value refuses the whole edit (`config: reload refused` in the log, once per new
+problem), the last good headers keep running, and the file is read again every poll until it passes. All or nothing
+holds for curves and limits only: what in the refused file only tightens protection still applies at once, as on
+start (a header given `"role": "pump"` by any entry that matches it, by name or by id, turns read-only and is
+remembered in `hardware.json`; `empty`, `ignore` or `"enabled": false` puts a header back to the board; a lower
+`pumpRpmMin` or a higher `fanRpmMax` holds), every poll the refused file stays. On start there is no last good set: an
+entry that breaks a rule runs its role's default curve and limits (its role and `enabled` still count), every valid
+entry keeps its own curve, and the log names every problem. A `null` element in `"headers"` is no entry (skipped);
+`match`, `role` must be strings, `enabled` true or false, `source` a key or a list of keys.
+
+| Field | Type | Default | Meaning |
+|---|---|---|---|
+| `headers[].match` | string | (required) | the header name as LibreHardwareMonitor shows it (e.g. `CPU Optional Fan`), or `<chip>/<name>` |
+| `headers[].role` | string | detected | `radiator`, `case`, `pump` (read only), `empty` (never written), `ignore` (the board keeps it) |
+| `headers[].enabled` | bool | true | false = the board keeps this header (SetDefault if it was written) |
+| `headers[].source` | string or [strings] | radiator `["cpu"]`, case `["gpu", "board"]` | the temp the curve reads; several keys = the hottest of them. Keys: `cpu`, `gpu`, `board` (the board System sensor), and every key in `fan-status.json` `temps` (e.g. `board.vrmmos`, `gpu.gpumemoryjunction`, `cpu.ccd1tdie`) |
+| `headers[].curve` | [[temp C, percent], ...] | by role, below | 2 points or more (the app adds up to 8), each point exactly two numbers, temps strictly rising (a temp listed twice is refused), temps 0..120, percent never dropping, 0..100 |
+| `headers[].minPct`, `headers[].maxPct` | number, 0..100 | 35, 100 | the percent is held inside these |
+| `headers[].hysteresisC` | number, 0..20 | 3 | on the way down the curve is read this many C higher (no hunting) |
+| `headers[].emaAlpha` | number, 0.05..1 | 0.3 | smoothing: the weight of each new reading (1 = no smoothing; 0.3 settles in about 10 s at 3 s polls) |
+| `headers[].stepDownPct` | number, 0.5..100 | 2 | most percent it slows per poll; speeding up is at once |
+| `pumpRpmMin`, `fanRpmMax` | number (rpm) | 2500, 1800 | the pump rpm signature (top-level keys, hot reloaded with the headers; within a run only a tighter value applies, a looser one waits for the next start) |
+
+Starting curves (generated for the roles above; values from this PC, see the parts list above):
+
+| Header | Role | Source | Curve (C: %) | Why |
+|---|---|---|---|---|
+| CPU Optional Fan (the 3 radiator fans) | radiator | `cpu` (Core (Tctl/Tdie), smoothed) | 40: 35, 70: 40, 78: 65, 85: 100 | quiet floor at idle, ramp from about 70 C, full from 85 C |
+| System Fan #1 (the 4 case fans) | case | `gpu`, `board` (the hotter) | 35: 35, 55: 40, 65: 70, 75: 100 | floor 35%, ramp from about 55 C GPU, full from 75 C |
+| System Fan #4 / Pump | pump | - | - | never written: the BIOS keeps the pump |
+| CPU Fan, System Fan #2, #3 | empty | - | - | 0 rpm, never written |
+
+Tune from data: run the PC at idle 10 to 15 minutes and under a real game 10 to 15 minutes, read `fan-status.json`
+(or the Fans card): raise a header's floor if its source temp creeps up at idle, move the ramp start down if the temp
+overshoots under load, raise `hysteresisC` or lower `emaAlpha` if the percent hunts.
+
+Example entry:
+
+```json
+{ "match": "CPU Optional Fan", "role": "radiator", "enabled": true, "source": ["cpu"],
+  "curve": [[40, 35], [70, 40], [78, 65], [85, 100]], "minPct": 35, "maxPct": 100,
+  "hysteresisC": 3, "emaAlpha": 0.3, "stepDownPct": 2 }
+```
+
+The LLM contract (edit from outside): `fan-curve.json` is plain JSON: no comments (`//`, `/* */`) and no trailing
+commas. The script reads it with PowerShell's `ConvertFrom-Json`, which refuses both, and a file it cannot read stops the
+fan task at its next start. The app's checks (`--validate`, `--headers validate`) are a little stricter than the
+script on purpose: they also refuse a key repeated in one object (exactly, or differing only in case) and single-quoted
+keys, which `ConvertFrom-Json` partly lets through. Two rare forms pass the app's check and still stop the script: an
+empty key (`"": 1`) and a number too big for a double (`1e400`); no normal edit writes either. Change only `"headers"` (and `pumpRpmMin` / `fanRpmMax`) in `fan-curve.json`;
+read `fan-status.json` for the live numbers and `hardware.json` for what was detected (both are the script's, rewritten
+by it: never edit them). A writer takes `fan-curve.json.lock` while it reads and replaces the file (the script and the
+app do; a one-shot edit from outside should write a whole new file and move it over the old one). Check an edit with
+`FanCurveApp.exe --headers validate --config <fan-curve.json>` after every edit (exit 0 valid, 1 invalid with one
+`invalid:` line per problem; a comment or a trailing comma is invalid too, as is a bad or duplicate curve point);
+`FanCurveApp.exe --headers --config <fan-curve.json>` prints the status and the headers as JSON. The running script
+refuses an edit that does not parse or breaks a rule and keeps the last good headers (all or nothing, above).
+
+Test without hardware: `fan-curve.ps1 -Config <copy of fan-curve.json> -SimHeaders tests/fixtures/it8689e-idle-load.json`
+(mocked headers and temps; the log shows `mock: set <header> <percent>%`); the whole suite:
+`powershell -NoProfile -ExecutionPolicy Bypass -File tests/per-header.tests.ps1`.
+
+Before the first real run on a GIGABYTE board: set GCC Smart Fan to Default on every header (section 2), then check
+each header once (admin, the pump excluded) that a written percent moves its rpm.
 
 ## 3. The knobs
 
@@ -160,9 +302,10 @@ maxRpm the ceiling; boost, room floor and ramp-down still apply on top.
 | `backend` | `auto` (razer, then lhm, then none), `razer`, `lhm`, `none` (monitor only) | `auto` | one of the four | wrong backend picked, or hand the fans to GCC (`none`) |
 | `onExit` | on exit: the backend's auto mode, or `fallback` (fallbackRpm) | `auto` | `auto` / `fallback` | want a fixed safe rpm after the script ends (`fallback`) |
 | `lhmMinPct` | lhm: the percent sent never goes below this | 30 | script: clamped to 0..100; the app has no box for it and `--validate` does not check it | desktop fans stall or click at low duty (raise) |
-| `lhmControls` | lhm: only these fan control names are written | every board fan header | your real fan header names | a header you do not want driven (list the others) |
+| `lhmControls` | lhm: only these fan control names are written (per-header control too: a header outside the list shows mode off and is never written; -RestoreAuto resets the same list) | every board fan header | your real fan header names | a header you do not want driven (list the others) |
 | `cpuSource` | CPU temp source: `lhm` = LibreHardwareMonitor, which needs the CPU temp driver (section 1); an older config's other sources keep working (app/README.md, Legacy) | `lhm` | `lhm` | CPU temp missing (install the CPU temp driver, section 1) |
 | `calibrateHoldSec` | -Calibrate: seconds each of the 5 levels is held before its steady temp is logged | 60 | script: at least 5 | calibrate temps not steady yet (raise) |
+| `perHeader` | `true`: per-header control runs even with a Razer key (`razerCli`, `pid`) or a battery (section 2a); never on the razer backend | none (off on a laptop or a Razer config) | `true` only | a desktop on a UPS kept on the single curve (set it) |
 | `razerCli` | path of razer-cli.exe for the razer backend; missing or wrong = razer-cli.exe next to the script, in `razer-ctl\`, else on PATH; none found under `backend` auto = the next backend | detected | a real path | razer backend not picked (set it) |
 | `lhmDll` | path of LibreHardwareMonitorLib.dll (board fans and temps); missing or wrong = next to the script or in `lhm\`; none found = no LHM fans and temps | detected | a real path | lhm backend or LHM temps missing (set it) |
 
@@ -179,7 +322,8 @@ maxRpm the ceiling; boost, room floor and ramp-down still apply on top.
    (ramps early, louder). Nothing is written until Save; Revert discards it. Or build a curve from the backend's
    range and your targets: `fan-curve.ps1 -Config <json> -Generate -DryRun` prints it, without `-DryRun` it writes it.
 3. Try a change without touching the fan: `FanCurveApp.exe --simulate <fan-curve.json> 60,70,80:72 [--ambient 32]`, and
-   `FanCurveApp.exe --validate <fan-curve.json>` (exit 1 + one `invalid:` line per problem).
+   `FanCurveApp.exe --validate <fan-curve.json>` (exit 1 + one `invalid:` line per problem; plain JSON only, a comment
+   or a trailing comma is invalid, as the script cannot read it).
 4. Change one knob at a time, apply it (`FanCurveApp.exe --apply <fan-curve.json> $.minRpm=2600` or the number boxes / curve
    table in the app's Settings panel and Save), then test 10 to 15 minutes at idle and 10 to 15 minutes under a real load
    (game, render, build).

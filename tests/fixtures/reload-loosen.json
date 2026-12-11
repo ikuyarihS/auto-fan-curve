@@ -1,0 +1,17 @@
+{
+    "headers": [
+        { "name": "Fan A", "rpm": [3000] },
+        { "name": "Fan B", "rpm": [3100] },
+        { "name": "Fan C", "rpm": [1200] }
+    ],
+    "temps": [
+        { "cpu": 60, "gpu": 50, "board": 40 },
+        { "cpu": 60, "gpu": 50, "board": 40 },
+        { "cpu": 60, "gpu": 50, "board": 40 },
+        { "cpu": 60, "gpu": 50, "board": 40 },
+        { "cpu": 60, "gpu": 50, "board": 40 }
+    ],
+    "edits": [
+        { "poll": 2, "pumpRpmMin": 4000, "fanRpmMax": 1000 }
+    ]
+}

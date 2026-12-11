@@ -11,6 +11,11 @@ cpu-watch.log.1
 *.bak
 ambient.json
 ambient.json.tmp
+# v1.1.0 per-header control: the detected profile and the live status (written by fan-curve.ps1), the config lock, temp writes
+hardware.json
+fan-status.json
+*.lock
+*.tmp
 # build and publish output, the updater's download folder
 app/bin/
 app/obj/

@@ -1,0 +1,126 @@
+{
+    "headers":  [
+                    {
+                        "name":  "Fan X",
+                        "rpm":  [
+                                    1500
+                                ]
+                    },
+                    {
+                        "name":  "Fan Y",
+                        "rpm":  [
+                                    1400
+                                ]
+                    },
+                    {
+                        "name":  "Fan Z",
+                        "rpm":  [
+                                    1300
+                                ]
+                    }
+                ],
+    "temps":  [
+                  {
+                      "cpu":  60,
+                      "gpu":  50,
+                      "board":  40
+                  },
+                  {
+                      "cpu":  60,
+                      "gpu":  50,
+                      "board":  40
+                  },
+                  {
+                      "cpu":  60,
+                      "gpu":  50,
+                      "board":  40
+                  },
+                  {
+                      "cpu":  60,
+                      "gpu":  50,
+                      "board":  40
+                  },
+                  {
+                      "cpu":  60,
+                      "gpu":  50,
+                      "board":  40
+                  },
+                  {
+                      "cpu":  60,
+                      "gpu":  50,
+                      "board":  40
+                  },
+                  {
+                      "cpu":  60,
+                      "gpu":  50,
+                      "board":  40
+                  },
+                  {
+                      "cpu":  60,
+                      "gpu":  50,
+                      "board":  40
+                  }
+              ],
+    "edits":  [
+                  {
+                      "poll":  2,
+                      "headers":  [
+                                      {
+                                          "match":  "SIM/Fan X",
+                                          "role":  "pump"
+                                      },
+                                      {
+                                          "match":  "Fan X",
+                                          "role":  "case",
+                                          "enabled":  true,
+                                          "source":  "cpu",
+                                          "curve":  [
+                                                        [
+                                                            30,
+                                                            50
+                                                        ],
+                                                        [
+                                                            90,
+                                                            50
+                                                        ]
+                                                    ]
+                                      },
+                                      {
+                                          "match":  "Fan Y",
+                                          "role":  "case",
+                                          "source":  "cpu",
+                                          "curve":  [
+                                                        [
+                                                            40,
+                                                            30
+                                                        ],
+                                                        [
+                                                            40,
+                                                            50
+                                                        ],
+                                                        [
+                                                            80,
+                                                            100
+                                                        ]
+                                                    ]
+                                      },
+                                      {
+                                          "match":  "Fan Z",
+                                          "role":  "case",
+                                          "enabled":  true,
+                                          "source":  "cpu",
+                                          "curve":  [
+                                                        [
+                                                            30,
+                                                            45
+                                                        ],
+                                                        [
+                                                            90,
+                                                            45
+                                                        ]
+                                                    ]
+                                      }
+                                  ]
+                  }
+              ]
+}

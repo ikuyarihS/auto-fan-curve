@@ -44,6 +44,11 @@ The code reads every token below from one place: `MainWindow.Tokens` in `app/Mai
 | motion.reduced | Windows "Show animations" off (`SystemParameters.ClientAreaAnimation` false): fade only, no rise | K-4 |
 | tooltip.delay | WPF default (about 400ms) | Z-25 |
 | segmented.max | 360px wide (Quiet / Balanced / Cool, CP-28) | Z-10 |
+| fans.row | a 40px minimum row: name column (star), rpm column 112px, percent column 112px; 12px between rows, no dividers | G-1, T-3, SL-2 |
+| fans.bar | 4px percent bar, radius 2px: neutral fill (TextFillColorSecondaryBrush) on a subtle track (ControlStrokeColorDefaultBrush), no accent | C-2, SL-5 |
+| temps.cell | 132px wide, value at text.stat over its label at text.dense, 8px across and 12px down between cells, no box | G-1, SL-2 |
+| header.chart | 140px tall per-header curve: 0 / 50 / 100% gridlines, 40 / 60 / 80 C ticks, the curve 2px primary text colour, points 6px, the live point a 10px ring | V-7, D-5 |
+| glyph.fans / glyph.temps | Segoe Fluent Icons U+EC4A / U+E9CA (the Fans card and panel section, the Temperatures card) | G-4 |
 
 ## Layout: dashboard and Settings panel
 One window: the dashboard, and Settings as a right side panel (owner 2026-12-10). The Settings button (glyph.settings,
@@ -71,18 +76,27 @@ Rule IDs (BASE-DESIGN-GUIDE.md, section 9 and the rest), each checked on the `--
 - K-1 (motion durations): the panel slides in over motion.panel (200ms, ease-out, inside 150 to 300ms); reduced motion
   fades only.
 
-Panel: a segmented header (icon over a short word) shows one section at a time: Curve (the point table, presets),
-Fan task (task on/off and its state line, first run, the room caption, Start with Windows, the CPU watch log), Tuning
+Panel: a segmented header (icon over a short word) shows one section at a time: Curve (the point table, presets), Fans
+(v1.1.0: the per-header editor),
+Task (task on/off and its state line, first run, the room caption, Start with Windows, the CPU watch log), Tuning
 (the settings groups and Location, open in the window), Driver (the fan backend line, the CPU source line, the CPU temp
 driver box, the older-source choice), About (Check for updates with the version, the config path). Headless checks
 with no `--section` draw every section; `--render --section curve|task|tuning|driver|about` draws one.
+The header fits at every page from 360 px (panel 320 px) up: when one word is wider than its segment, every segment
+shows its glyph only (Curve U+E9D2, Fans U+EC4A, Task U+E7E8, Tuning U+E9E9, Driver U+E950, About U+E946), the word
+staying its tooltip and accessible name ("Tuning section"); the words come back once all fit (a 900 px page and up
+with 6 segments). `--render` writes each segment (shown, word or glyph, name, tooltip) as `tabs` in `<png>.form.json`.
+The Fans segment and section are gone where the fan task never runs per-header control (see Fans); 5 segments then.
 
 Form grid (T-3): one label column (form.label) and one control column for every number box, 40px rows; a reactive
 switch sits on its own row and its numbers follow as rows with the label indented 24px, disabled while the switch is
 off; the - and + steppers sit inside the box (stepper.inline); the unit is in the label, "Name (unit)" (the point
 table: in the column header), never beside the box, so every row stays 40px and nothing is cut; the range shows only under a bad value, as its reason.
 
-- Dashboard: the five stat cards (CPU, GPU, Avg, Fan, Room (est.)) and the curve chart, nothing else, plus one round
+- Dashboard: the five stat cards (CPU, GPU, Avg, Fan, Room (est.)), the Fans and Temperatures cards (v1.1.0, desktop
+  boards only: hidden when the fan task wrote no fan-status.json) and the curve chart, nothing else (while
+  fan-status.json lists headers: the Fan curves card, one chart per driven header with its source temp and live point,
+  replaces the curve chart and the Fan stat card, which drive nothing then), plus one round
   icon-only power toggle in the header (power.size 64px, glyph 28px, ring 2px): on = accent ring, accent glyph and an
   accent glow; off = neutral strong-stroke outline; the ring and glyph colours and the glow fade in Tokens.MotionStateMs (150 ms); disabled or busy = 50% opacity. Its tooltip and accessible name
   carry the state ("Fan task: on - click to turn off" / "Fan task: off - click to turn on", else the task state, e.g. not
@@ -110,6 +124,45 @@ table: in the column header), never beside the box, so every row stays 40px and 
   the release zip over the install folder, start the app and turn the task on. Never only "run Update now again".
 - CPU temp driver box: one or two short lines saying when the driver is needed (CPU temp through LibreHardwareMonitor
   with no ThrottleStop or HWiNFO source) and when it is optional (an older CPU source works, so the fan already works).
+
+## Fans (v1.1.0)
+Owner 2026-12-11: see every fan and pump speed, set each header. Two dashboard cards and one panel section.
+
+- Off on a laptop (gate r2, the owner's Blade 17 2022): Settings > Fans and the dashboard's Fans, Temperatures and Fan
+  curves cards are hidden where the fan task never runs per-header control: the razer backend (the config's `backend`
+  or the log's `fan backend: razer`), a Razer key in the config (`razerCli`, `pid`), or a battery (a laptop) with no
+  `"headers"`; `"perHeader": true` keeps them (not on the razer backend). The dashboard there is the 1.0.2 one: a
+  `fan-status.json` beside the config changes no pixel. A `fan-status.json` over 10 minutes old (FanStatus.OldSec, a
+  file left by an earlier run) is ignored the same way, so it never hides the curve chart that drives the fan; under
+  that, a status over 30 s old keeps the per-header view with its "numbers are old" line.
+
+- Fans card (D-1, D-5, SL-1): one row per header that spins or is driven, the pump last. Left: the header name (text.body
+  semibold) over its role and source temp in one secondary line ("Radiator, CPU 65.5 °C"; the pump: "Pump, read only
+  (never written)"). Middle: the rpm at text.stat, tabular, with a smaller secondary "rpm". Right: the percent the
+  script set (text.dense, tabular) over fans.bar; a header the script does not drive says "Board control" in secondary
+  text with no bar (status = text, never colour alone, C-20). Empty headers are one secondary line under the rows. A
+  status older than 30 s adds one line above the rows: "Last status at HH:mm:ss: the fan task is not running, these
+  numbers are old." (announced politely, L-8). No accent anywhere on the card (C-2: Save keeps the one accent).
+- Temperatures card: every temp the script reads (temps.cell): CPU and GPU first (labelled "fan source"), then board,
+  then every board, CPU and GPU sensor by its usual name (TempNames: VRM MOS, VSoC MOS, PCH, PCIe x16, ...; never a
+  raw key); the tooltip names the source key a header can use.
+- Settings > Fans: the header picker (a labelled ComboBox), then the form grid (T-3, form.label): Role, Control (a
+  CheckBox "Set by fan task", its label wraps), Temp source (label above, the ComboBox the full panel width, so the
+  long choices fit the 360 px panel), Min (%), Max (%), Hysteresis (°C), Smoothing, Step down (%); the Role box is
+  120 px wide at least (the longest role word), so it fits the 320 px panel; nothing is cut at a 360, 620, 720, 900
+  and 1100 px page (the Fans card's header names wrap on a narrow page), 100% and 150%, light and dark (--render
+  writes `<png>.clip.json`: every cut text or control);
+  Smoothing and Step down carry one secondary line under the box saying what they do. Then the point table (temp and
+  percent number boxes in compact mode, the trash button per row, Add point; at most 8 points, at least 2) and the
+  header.chart above the form with the live point. A header the script reads as a pump keeps its Role box enabled but
+  shows the reason under it (F-10) and hides every other row: it stays read-only whatever is picked. Every number box
+  reuses NumberBox (X-1: min, max and step from one Field per row). Validation: HeaderConfig.Errors, shown in the footer
+  error line with the rest; Save stays off while any error stands.
+- Save: headers first (HeaderConfig.Save under fan-curve.json.lock), then the other values as before; a headers-only
+  save says "Fan headers saved; the running fan task applies them within one poll, no restart." and never restarts the
+  task.
+- Check: `--render --section fans` and the dashboard render at `--scale 100` and `--scale 150`, light and dark; the
+  contrast file has no failing text on the dashboard renders (texts under the overlay scrim are dimmed by design).
 
 ## Overrides (by base rule ID)
 | Rule | Change | Reason |

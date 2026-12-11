@@ -1,0 +1,18 @@
+﻿{
+    "headers": [
+        { "name": "CPU Fan", "rpm": [0] },
+        { "name": "System Fan #1", "rpm": [1310] },
+        { "name": "System Fan #2", "rpm": [0] },
+        { "name": "System Fan #3", "rpm": [0] },
+        { "name": "System Fan #4 / Pump", "rpm": [3190] },
+        { "name": "CPU Optional Fan", "rpm": [1400] }
+    ],
+    "temps": [
+        { "cpu": 65, "gpu": 44, "board": 40, "board.vrmmos": 43 },
+        { "cpu": 66, "gpu": 44, "board": 40, "board.vrmmos": 43 },
+        { "cpu": 88, "gpu": 70, "board": 41, "board.vrmmos": 50 },
+        { "cpu": 88, "gpu": 78, "board": 42, "board.vrmmos": 52 },
+        { "cpu": 60, "gpu": 50, "board": 40, "board.vrmmos": 45 },
+        { "cpu": 60, "gpu": 50, "board": 40, "board.vrmmos": 45 }
+    ]
+}
