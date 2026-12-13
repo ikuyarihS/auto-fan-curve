@@ -29,7 +29,8 @@ The code reads every token below from one place: `MainWindow.Tokens` in `app/Mai
 | panel.min / panel.max / panel.share | 320px / 440px / 40% of the page (the Settings panel width) | Z-22 |
 | dash.min | 560px (the dashboard width kept beside a pushed panel; less = the panel overlays) | Z-22, G-3 |
 | color.panel dark / light | #2B2B2B / #FBFBFB (the panel fill, one layer above color.page) | C-4, A-8 |
-| dial.stat / dial.stroke | 72px / 6px (CP-31 arc gauges, one size for all five stat cards, Room included; room dial 10 to 40 °C) | CP-31 |
+| dial.stat / dial.stroke | 72px / 6px (CP-31 arc gauges, one size for all five stat cards, Room included; room dial 10 to 40 °C; CPU power dial 0 to 150 W) | CP-31 |
+| power.band | CPU power card bands: Light (cool) under 45 W, Busy (warm) 45 to 100 W, Heavy (hot) 100 W or more, colour plus the word (`Tokens.PowerWarmW`, `PowerHotW`, `DialPowerMaxW`) | C-10 |
 | card.min | 140px (the narrowest stat card; the even grid below picks the column count from it) | G-1 |
 | glyph.add / glyph.remove / glyph.delete | Segoe Fluent Icons U+E710 / U+E738 / U+E74D at text.icon (curve table steppers + and -, and the trash button), one family, size and baseline | G-4, I-1 |
 | glyph.settings / glyph.back | Segoe Fluent Icons U+E713 / U+E72B at text.icon (the Settings button, the Back button) | G-4 |
@@ -47,7 +48,7 @@ The code reads every token below from one place: `MainWindow.Tokens` in `app/Mai
 | fans.row | a 40px minimum row: name column (star), rpm column 112px, percent column 112px; 12px between rows, no dividers | G-1, T-3, SL-2 |
 | fans.bar | 4px percent bar, radius 2px: neutral fill (TextFillColorSecondaryBrush) on a subtle track (ControlStrokeColorDefaultBrush), no accent | C-2, SL-5 |
 | temps.cell | 132px wide, value at text.stat over its label at text.dense, 8px across and 12px down between cells, no box | G-1, SL-2 |
-| header.chart | 140px tall per-header curve: 0 / 50 / 100% gridlines, 40 / 60 / 80 C ticks, the curve 2px primary text colour, points 6px, the live point a 10px ring | V-7, D-5 |
+| header.chart | 220px tall per-header curve (v1.1.1), drawn by the Curve chart's own code (PlotCurve, one copy): 0 / 25 / 50 / 75 / 100 gridlines with a "%" unit title, x ticks every 10 °C with the source as the axis title ("CPU (°C)"), the curve 2.5px accent with numbered 12px points, the dashed "now N °C" line at the source temp (its label beside the line top, right else left; the left spot may start in the margin up to the y title, never slid next to a point number), the grey curve dot there (curvePct), the caution ring and dashed set line at the percent set labelled "N% set (N rpm actual)" and "curve N%"; v1.1.1: the set label sits next to its own line (on it, above or under it, anywhere along it), never at the end of a leader; only the curve label may take a leader, and a leader never crosses the curve nor runs up or down the now line; narrow: "N% set" and "curve N%" apart first, then merged, then "N% set" alone; the script's heldWhy under it in the why line's style | V-7, D-5 |
 | glyph.fans / glyph.temps | Segoe Fluent Icons U+EC4A / U+E9CA (the Fans card and panel section, the Temperatures card) | G-4 |
 
 ## Layout: dashboard and Settings panel
@@ -77,7 +78,7 @@ Rule IDs (BASE-DESIGN-GUIDE.md, section 9 and the rest), each checked on the `--
   fades only.
 
 Panel: a segmented header (icon over a short word) shows one section at a time: Curve (the point table, presets), Fans
-(v1.1.0: the per-header editor),
+(v1.1.0: the per-header editor), Profiles (v1.2.0: switching, the profile editor, fan holds, learning; see Profiles),
 Task (task on/off and its state line, first run, the room caption, Start with Windows, the CPU watch log), Tuning
 (the settings groups and Location, open in the window), Driver (the fan backend line, the CPU source line, the CPU temp
 driver box, the older-source choice), About (Check for updates with the version, the config path). Headless checks
@@ -93,9 +94,10 @@ switch sits on its own row and its numbers follow as rows with the label indente
 off; the - and + steppers sit inside the box (stepper.inline); the unit is in the label, "Name (unit)" (the point
 table: in the column header), never beside the box, so every row stays 40px and nothing is cut; the range shows only under a bad value, as its reason.
 
-- Dashboard: the five stat cards (CPU, GPU, Avg, Fan, Room (est.)), the Fans and Temperatures cards (v1.1.0, desktop
+- Dashboard: the five stat cards (CPU, GPU, CPU power, Fan, Room (est.); CPU power only when the fan task reports it), the Fans and Temperatures cards (v1.1.0, desktop
   boards only: hidden when the fan task wrote no fan-status.json) and the curve chart, nothing else (while
-  fan-status.json lists headers: the Fan curves card, one chart per driven header with its source temp and live point,
+  fan-status.json lists headers: the Fan curves card, one chart per driven header with its source temp and live point
+  in the Curve chart's language (v1.1.1: "now" line, set line and ring, numbered points, axis titles, the held reason),
   replaces the curve chart and the Fan stat card, which drive nothing then), plus one round
   icon-only power toggle in the header (power.size 64px, glyph 28px, ring 2px): on = accent ring, accent glyph and an
   accent glow; off = neutral strong-stroke outline; the ring and glyph colours and the glow fade in Tokens.MotionStateMs (150 ms); disabled or busy = 50% opacity. Its tooltip and accessible name
@@ -147,8 +149,8 @@ Owner 2026-12-11: see every fan and pump speed, set each header. Two dashboard c
   then every board, CPU and GPU sensor by its usual name (TempNames: VRM MOS, VSoC MOS, PCH, PCIe x16, ...; never a
   raw key); the tooltip names the source key a header can use.
 - Settings > Fans: the header picker (a labelled ComboBox), then the form grid (T-3, form.label): Role, Control (a
-  CheckBox "Set by fan task", its label wraps), Temp source (label above, the ComboBox the full panel width, so the
-  long choices fit the 360 px panel), Min (%), Max (%), Hysteresis (°C), Smoothing, Step down (%); the Role box is
+  CheckBox "Set by fan task", its label wraps), Temp source (v1.1.1: on the control column like every other field, as
+  wide as that column up to box.max; a long choice wraps inside the box on the narrow panel), Min (%), Max (%), Hysteresis (°C), Smoothing, Step down (%); the Role box is
   120 px wide at least (the longest role word), so it fits the 320 px panel; nothing is cut at a 360, 620, 720, 900
   and 1100 px page (the Fans card's header names wrap on a narrow page), 100% and 150%, light and dark (--render
   writes `<png>.clip.json`: every cut text or control);
@@ -161,8 +163,45 @@ Owner 2026-12-11: see every fan and pump speed, set each header. Two dashboard c
 - Save: headers first (HeaderConfig.Save under fan-curve.json.lock), then the other values as before; a headers-only
   save says "Fan headers saved; the running fan task applies them within one poll, no restart." and never restarts the
   task.
+- Fan curves card (v1.1.1): one or two columns, each row as tall as its own tallest cell: no empty band under a shorter
+  cell, no gap under the last row beyond the card padding (`<png>.fans.json` curvesSlack 0).
+- Pump view (v1.1.1): `--render --section fans --header "System Fan #4 / Pump"` opens Settings > Fans on the pump; with
+  pumpFixedPct set it shows Pump speed (Hold at a fixed speed), Fixed (%) and the warning line, all on the control column.
 - Check: `--render --section fans` and the dashboard render at `--scale 100` and `--scale 150`, light and dark; the
   contrast file has no failing text on the dashboard renders (texts under the overlay scrim are dimmed by design).
+
+## Profiles (v1.2.0)
+Owner 2026-12-13: presets quiet / cool / game, switch them, total control, automatic and smart. One dashboard card, one
+panel section, the tray and a hotkey; every value shown comes from fan-auto.json (the script's report) and
+fan-control.json (the owner's live choices), never guessed by the app.
+
+- Profile card (dashboard, under the stat cards, desktop and laptop): a CP-28 segmented control, Auto first, then each
+  profile in the script's order (Quiet, Balanced, Cool, Game, then the owner's own); the pinned one (Auto when none)
+  carries the pill (ControlFillColorDefaultBrush fill, hairline ControlStrokeColorDefaultBrush edge, semibold): neutral,
+  no accent (C-2, Save keeps it). Over 6 choices a ComboBox replaces the track, so nothing wraps or truncates. Left and
+  Right move focus between segments; a click pins at once (fan-control.json), no Save. Under it: "Running: <profile>
+  (<why from the script>)" (polite live region), the hard ceiling line in the error colour with its reason and what it
+  does (assertive live region; text, never colour alone, C-20), the "Adjust on the fly" checkbox and one secondary line
+  per fan with its trim and the learner's reason ("CPU Optional Fan +2%: 1.4 C over target: +2%"), and, when the fan
+  task has not reported for 90 s, one secondary line saying a switch applies once it runs. No motion added: a switch
+  is a state change shown by the pill and the line (motion only where purposeful).
+- Settings > Profiles (segment glyph U+E8AB, 7 segments now; the glyph-only fallback covers the narrow panel): four
+  cards in the form grid (T-3, form.label, 40px rows, NumberBox from a Field each, X-1):
+  Switching (Default, Auto, Auto profile, Games, GPU load (%), Hold (s), Save switching, the hotkey line),
+  Edit profile (Profile picker; CPU, GPU and board targets; learn up and down; per role shift, offset, min, max; pump
+  speed behind a checkbox, 60 to 100%; on a laptop the rpm rows instead of radiator, case and pump; Save profile;
+  Delete, or Reset to built-in with a reason line when a built-in has no edits (F-10); New profile name + Add profile),
+  Hold a fan (per driven header a "Hold at a speed" checkbox and a 20 to 100% box; laptop: rpm 500 to 10000; Let every
+  fan go), Learning (the same checkbox, what it does in two sentences, per-fan lines, Forget what it learned).
+  Section buttons are standard buttons: the footer Save stays the one accent.
+- Tray: Profile > (Auto, then each profile, checked = pinned; its title says what runs) and "Adjust on the fly"
+  (checked = on); the tray tip adds the running profile ("Fan curve: Running, Game").
+- Hotkey Ctrl+Alt+F (RegisterHotKey, no repeat): pins the next profile and shows a 3 s balloon naming it; a key taken
+  by another app is said on the Switching card instead.
+- Glyphs: profiles U+E8AB, hard ceiling U+E7BA, learning U+E9D9 (Segoe Fluent Icons, one family and size with the rest).
+- Check: `--render` of the dashboard and `--render --expand --section profiles` at 480 and 900 px (1100 px at 150%),
+  light and dark, desktop (per-header) and laptop state: clip.json `[]`; contrast fails only on texts under the
+  overlay scrim (dimmed by design).
 
 ## Overrides (by base rule ID)
 | Rule | Change | Reason |

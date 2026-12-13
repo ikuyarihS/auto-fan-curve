@@ -25,3 +25,10 @@ dist/
 _update/
 # LibreHardwareMonitor folder the updater's split-layout swap copies next to the root fan-curve.ps1
 lhm/
+# v1.2.0 profiles and learning: the live choices (app), the script's report, what it learned, the thermal log
+fan-control.json
+fan-auto.json
+fan-learn.json
+fan-learn.json.bad
+thermal-log.csv
+thermal-log.csv.1

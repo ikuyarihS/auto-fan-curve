@@ -19,6 +19,11 @@ namespace FanCurveApp
         public string Id = "", Name = "", Hw = "", Role = "", RoleWhy = "", Mode = "", Note = "";
         public bool Enabled;
         public double? Rpm, Pct, SourceTemp, SmoothTemp;
+        // v1.1.1 (fan-curve.ps1 Get-HeaderHeld): the curve's percent at the source temp now, and why the percent set is not
+        // it ("" = on the curve; smoothing, hysteresis, easing, stalled, no-temp) with the script's own words; a 1.1.0
+        // script writes none of them (CurvePct null, Held and HeldWhy "")
+        public double? CurvePct, PumpFixedPct;
+        public string Held = "", HeldWhy = "";
         public double MinPct, MaxPct = 100;
         public string[] Source = new string[0];
         public List<double[]> Curve = new List<double[]>();
@@ -63,6 +68,8 @@ namespace FanCurveApp
         public bool DryRun;
         public List<HeaderRow> Headers = new List<HeaderRow>();
         public List<TempRow> Temps = new List<TempRow>();
+        // v1.1.1: the CPU package power in watts (cpuPowerW, additive; absent or null = no sensor gives it)
+        public double? CpuPowerW;
         // the script writes it every poll (3 s by default); older than this = the fan task is not running
         public const double StaleSec = 30;
         public bool Stale(DateTime now) => (now - At).TotalSeconds > StaleSec;
@@ -97,7 +104,7 @@ namespace FanCurveApp
                 var o = d.RootElement; var s = new FanStatus();
                 if (o.TryGetProperty("at", out var at) && at.ValueKind == JsonValueKind.String)
                     DateTime.TryParseExact(at.GetString(), "yyyy-MM-ddTHH:mm:ss", CultureInfo.InvariantCulture, DateTimeStyles.AssumeLocal, out s.At);
-                s.Backend = Str(o, "backend"); s.DryRun = o.TryGetProperty("dryRun", out var dr) && dr.ValueKind == JsonValueKind.True;
+                s.Backend = Str(o, "backend"); s.CpuPowerW = Num(o, "cpuPowerW"); s.DryRun = o.TryGetProperty("dryRun", out var dr) && dr.ValueKind == JsonValueKind.True;
                 if (o.TryGetProperty("headers", out var hs) && hs.ValueKind == JsonValueKind.Array)
                     foreach (var h in hs.EnumerateArray())
                     {
@@ -107,6 +114,7 @@ namespace FanCurveApp
                             Mode = Str(h, "mode"), Note = Str(h, "note"), Enabled = h.TryGetProperty("enabled", out var en) && en.ValueKind == JsonValueKind.True,
                             Rpm = Num(h, "rpm"), Pct = Num(h, "pct"), SourceTemp = Num(h, "sourceTemp"), SmoothTemp = Num(h, "smoothTemp"),
                             MinPct = Num(h, "minPct") ?? 0, MaxPct = Num(h, "maxPct") ?? 100,
+                            CurvePct = Num(h, "curvePct"), Held = Str(h, "held"), HeldWhy = Str(h, "heldWhy"), PumpFixedPct = Num(h, "pumpFixedPct"),
                         };
                         if (h.TryGetProperty("source", out var src))
                             r.Source = src.ValueKind == JsonValueKind.Array ? src.EnumerateArray().Where(x => x.ValueKind == JsonValueKind.String).Select(x => x.GetString()).ToArray()
@@ -259,6 +267,14 @@ namespace FanCurveApp
             if (srcN != null && !IsKind(srcN, JsonValueKind.String) && !(srcN is JsonArray sa && sa.All(x => x != null && IsKind(x, JsonValueKind.String)))) e.Add(who + "source must be a temp key or a list of temp keys");
             string role = Role(h);
             if (role.Length > 0 && !Roles.Contains(role)) e.Add(who + "role " + role + " is not one of " + string.Join(", ", Roles));
+            // v1.1.1 pumpFixedPct (the script's Get-HeaderErrors, same rule): a whole percent 60..100, on a pump only
+            if (h["pumpFixedPct"] != null)
+            {
+                var fv = Num(h, "pumpFixedPct");
+                if (!IsNum(h["pumpFixedPct"]) || fv == null || fv.Value != Math.Floor(fv.Value)) e.Add(who + "pumpFixedPct must be a whole percent from 60 to 100");
+                else if (fv.Value < 60 || fv.Value > 100) e.Add(who + "pumpFixedPct " + F(fv.Value) + "% is outside 60 to 100% (a pump is never run under 60%)");
+                if (role != "pump") e.Add(who + "pumpFixedPct is for a pump only (role pump)");
+            }
             if (role == "pump" || role == "empty" || role == "ignore") return e;
             var c = Curve(h);
             // every point exactly [temp, percent], two numbers (the script refuses the whole file on a bad point)

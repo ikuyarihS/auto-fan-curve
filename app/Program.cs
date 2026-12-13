@@ -99,6 +99,7 @@ namespace FanCurveApp
                 case "--simulate": return CliSimulate(args, cfg);
                 case "--find-config": Console.WriteLine(Path.GetFullPath(cfg)); return 0;
                 case "--headers": return HeaderConfig.Cli(args, cfg);
+                case "--profile": case "--pin": case "--unpin": case "--pin-rpm": case "--learning": return ProfileCli.Run(args, cfg);
                 case "--update": return UpdateService.Cli(args);
                 case "--save": return CliSave(args);
                 case "--preset": return args.Length > 1 && args[1] == "apply" ? ReactiveCli.ApplyPreset(args) : CliPreset(args);
@@ -173,6 +174,13 @@ Change:
   --preset list|save|load|delete <json> [name] [curve=...]
   --preset apply <json> ""Work (2026-12)""   the built-in preset
   --location show|detect|search <q>|manual <q> [--pick n] [--lat x --lon y --name n] [--config <json>]
+Profiles and smart control (written to fan-control.json; fan-curve.ps1 reads it within one poll):
+  --profile list [--json] | show   the profiles (built-in Quiet, Balanced, Cool, Game and your own); the active one and why
+  --profile <name> | next | auto   pin a profile (over auto switching) | pin the next one | back to automatic
+  --profile save <name> <json> | delete <name>   add or change a profile (checked first) | remove it (a built-in: back to its values)
+  --pin <fan> <pct> | --unpin <fan>|all   hold a fan header at 20 to 100% (never under its own min) | back on its curve
+  --pin-rpm <rpm>|off              hold the laptop fan at an rpm | back on its curve (the hard ceiling still wins)
+  --learning on|off|reset          the learned trims on | set aside | forgotten
 Test:
   --simulate <json> <temps> [--ambient <C>]   run fan-curve.ps1 -SimTemps on a temp copy of the config (dry-run,
                                    the fan is never written, the real log is untouched) and print its log

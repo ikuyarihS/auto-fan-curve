@@ -150,9 +150,12 @@ label whether About is open or not (`FanCurveApp.exe --update-ui --app-start` te
   one row per board fan header and the pump: the name, its role and source temp ("Radiator, CPU 65.5 °C"), the rpm,
   and the percent the script set as a thin bar (or "Board control" for the pump, an off header or one waiting on the
   pump guard); empty headers in one line under it; "Last status at HH:mm:ss: the fan task is not running" when the file
-  is older than 30 s. Fan curves card (shown while `fan-status.json` lists headers): one small chart per driven header,
+  is older than 30 s. Fan curves card (shown while `fan-status.json` lists headers): one chart per driven header,
   its curve (temp to percent) as the fan task runs it, the header's source temp named ("Radiator, follows CPU, now
-  60.0 °C, set 57%") and its live point ringed; the single rpm curve chart and the Fan stat card drive nothing in this
+  60.0 °C (smoothed 68.3 °C), set 57%"), drawn as the curve chart is (v1.1.1): numbered points, the dashed "now 60 °C"
+  line at the source temp, the curve's value there as a grey dot ("curve 38%"), the dashed set line and ring at the
+  percent set ("57% set (1,400 rpm actual)"), and when the two differ the fan task's reason under the chart ("Easing
+  down at 57%: 2% a poll at most, curve says 38%."; also hysteresis, the smoothed temp, a stall); the single rpm curve chart and the Fan stat card drive nothing in this
   mode and are hidden. Temperatures card: every temp the script reads (CPU, GPU, board and each board, CPU and GPU
   sensor) by its usual name (VRM MOS, VSoC MOS, PCH, PCIe x16, CCD1, GPU memory junction; never a raw key such as
   `board.vrmmos`, which is in the tooltip as the source key a header can use).
@@ -161,20 +164,22 @@ label whether About is open or not (`FanCurveApp.exe --update-ui --app-start` te
   Min / Max (%), hysteresis, smoothing, step down, and its curve points (temp, percent) with a small chart and the live
   point. Save writes `"headers"` in fan-curve.json (under `fan-curve.json.lock`, old file kept as `.bak`); the
   running fan task applies it within one poll, so a headers-only Save never restarts the task.
-- Dashboard stat cards: a grid of equal stat cards, label above, value with a smaller unit on one baseline. It shows only the values
-  that drive the fan: CPU, GPU, Avg (the value the curve reads: the hotter of CPU and GPU, averaged) and Fan are the
-  primary cards, each card with its icon; Room (est.) (the indoor estimate that sets the room-temp floor, logged by the
+- Dashboard stat cards: a grid of equal stat cards, label above, value with a smaller unit on one baseline. CPU, GPU, CPU power
+  (the CPU package watts from LibreHardwareMonitor, `cpuPowerW` in fan-status.json; v1.1.1, it replaced the Avg card,
+  which mostly equalled CPU) and Fan are the primary cards, each card with its icon; the CPU power card hides when the
+  fan task does not report the package power (no sensor, a laptop, the razer backend) and the row re-flows; Room (est.) (the indoor estimate that sets the room-temp floor, logged by the
   script as `ambient=indoor X C`) is the fifth card in the same row, the same size and dial as the others; its detail
   caption (your room temp, how far the outdoor temp moves it, and the Open-Meteo outdoor temp, location and updated time from
   ambient.json; no outdoor reading = your room temp alone) is in Settings under the task state line.
-  Each value is colour coded with a word under it (never colour alone): CPU, GPU and Avg on one scale from the saved
+  Each value is colour coded with a word under it (never colour alone): CPU and GPU on one scale from the saved
   curve, Cool (blue) below curve point 1's temp, Warm (orange) from it up to the temp where the curve reaches max fan,
   Hot (red) at or above that. Fan has its own rpm bands in the same three colours: Low (blue) at or below point 1's
   rpm (the curve's floor, where an idle fan sits), Mid (orange) above it and under max rpm, Max fan (red) at max rpm.
   The % in the word is the fan's own rpm as a share of max rpm (rpm / maxRpm, not (rpm - minRpm) / (maxRpm - minRpm)),
   and the idle point's share (point 1's rpm / maxRpm) is named as the band edge: 4000 of 5000 with point 1 at 2600 reads
   "Mid, 80% of max (idle 52%)", 2600 of 5000 reads "Low, 52% of max (idle 52%)". A cue too long for a narrow card
-  is trimmed; hover it for the whole line.
+  is trimmed; hover it for the whole line. CPU power has its own watt bands, the same three colours: Light (blue) under
+  45 W, Busy (orange) 45 to 100 W, Heavy (red) 100 W or more.
   Room (est.) is neutral
   unless above 30 °C (orange). The colours hold 4.5:1 on the card on the dark and light theme.
   The Room (est.) card and its caption hide while the Room-temp floor (`ambientEnabled`) is off, since the script then
@@ -182,8 +187,7 @@ label whether About is open or not (`FanCurveApp.exe --update-ui --app-start` te
   fan-curve.json: the app has no switch for it) the fan follows the CPU and GPU targets, not the curve. CPU is then
   banded on cpuTargetC and GPU on gpuTargetC, with the margin band = target - targetMarginC up to the target (the temps
   where the loop holds its rpm, see Target mode below): Cool (blue) under the margin band, At target (orange) inside it,
-  Hot (red) over the target. Avg and Fan are neutral (no colour, no curve scale): Avg reads "Target mode: floor only"
-  (the curve is only the fan's floor there) and Fan reads "Target mode: no curve band", or "Max fan" in red at max rpm.
+  Hot (red) over the target. Fan is neutral (no colour, no curve scale): it reads "Target mode: no curve band", or "Max fan" in red at max rpm.
   The "Last log line" never shows humidity (it drives nothing); the script logs the Open-Meteo reading as
   `ambient: outdoor=X C`.
   The five cards (Room the same size as the others, one dial size) sit in one row at about 900 px and up; narrower,
@@ -203,12 +207,14 @@ label whether About is open or not (`FanCurveApp.exe --update-ui --app-start` te
   FANCURVE_GEOCODE_STUB=<file>); `--render <png>` draws the dashboard offscreen (never shown), `--render <png> --expand`
   the dashboard with the Settings panel open (push or overlay by `--width`) and its Tuning groups open, every section
   unless `--section curve|fans|task|tuning|driver|about` picks one (`<png>.form.json`: the number box grid and the panel);
+  `--header <match>` opens Settings > Fans on that header (e.g. `--header "System Fan #4 / Pump"` for the pump view)
+  instead of the first driven one;
   `--scale 100|150` (default 150) the display scaling the PNG is drawn at;
   `--update-ui [--with-start-check]` clicks Check for updates headless
   (env FANCURVE_UPDATE_FEED=<json file>|fail, FANCURVE_UPDATE_DELAYMS=<ms>) and prints every status text it showed;
   `--render` writes its PNG
   and prints a render-info line. Test inputs: `--live <C>:<rpm>` sets the chart's live temp and fan rpm, `--stats
-  <cpu>,<gpu>,<avg>,<rpm>[,<room>]` the hero values (no room = the estimate from the config and ambient.json);
+  <cpu>,<gpu>,<cpu watts>,<rpm>[,<room>]` the hero values (no room = the estimate from the config and ambient.json);
   `<png>.bounds.json` gets the hero card and value boxes with each value's band, colour and cue word, and
   env FANCURVE_CHART_LAYOUT=<file> gets `<file>.texts.json` (every chart text box, the plot, the dots) and
   `<file>.fanline.json` (the fan line's y, label and segments).
@@ -272,6 +278,63 @@ label whether About is open or not (`FanCurveApp.exe --update-ui --app-start` te
   and never signals the running app. No arguments opens or shows the window.
 - Tray icon: Open, Turn on, Turn off, Exit. Closing the window hides it to the tray.
 
+## Profiles and smart control (v1.2.0)
+
+One click picks how the fans behave; the fan task can also pick for you, learn from what it logs and trim each fan a
+little, and you can override any of it.
+
+**Profiles.** Built in: Quiet, Balanced (the curves exactly as drawn, the default), Cool and Game. A profile never
+replaces a fan's own curve; it moves it: per role (radiator, case fans, the laptop fan) a temp shift (plus = the curve
+starts later, quieter), an offset (percent, or rpm on the laptop), an optional min and max, optionally its own curve,
+plus the pump speed (only for a pump you already hold at a fixed speed; it only raises that speed: the pump runs at the
+higher of the two) and the targets learning holds (CPU, GPU, board; Balanced holds the CPU at 75 °C, so learning never
+trims the radiator down while the CPU is warm; Game and Cool hold 75 °C too with more fan, Quiet 85 °C; a profile without
+`cpuTargetC` gets 75 °C). A profile `minPct` of 0 means the fan's own min, never 0%. Edit them or add your own in
+Settings > Profiles, or in `fan-curve.json`:
+
+```json
+"profile": "Balanced",
+"profiles": { "Night": { "cpuTargetC": 88, "case": { "shiftC": 5, "maxPct": 45 }, "laptop": { "maxRpm": 3800 } } },
+"autoProfile": { "enabled": true, "holdSec": 60, "rules": [ { "profile": "Game", "processes": ["cs2", "PathOfExile*"], "gpuLoadPct": 85 } ] },
+"hardCeilingC": 85, "gpuCeilingC": 87, "learning": true, "thermalLogEverySec": 10, "thermalLogMaxKB": 4096
+```
+
+A config entry with a built-in's name (any case) replaces that built-in; Settings > Profiles > Reset to built-in removes it.
+
+**Switching.** Which profile runs, highest first: the hard ceiling (below) > a fan you hold > a pinned profile >
+an auto rule > the default. Auto: the first rule whose game runs (process name, no `.exe`, `*` matches any ending) or
+whose GPU load stays at or over `gpuLoadPct` for 20 s; it stays `holdSec` after the game or load ends, then the default
+returns. Pin from the dashboard's Profile card (Auto, Quiet, Balanced, Cool, Game, your own), the tray menu (Profile >),
+the hotkey Ctrl+Alt+F (the next profile, pinned; a balloon says which) or `FanCurveApp.exe --profile <name>`.
+The card and `fan-auto.json` always say what runs and why ("auto: cs2.exe is running", "pinned", "default").
+
+**Hard ceiling.** CPU at or over `hardCeilingC` (85 °C), GPU at or over `gpuCeilingC` (87 °C), the CPU temp lost for
+2 polls after it was seen, or no temp at all: every driven fan (and a held pump) runs at full speed (the laptop fan at
+`maxRpm`, every poll, also with no temp readable at all), whatever the profile, a pin or learning says, until both
+temps are 5 °C under (`ceilingReleaseC`). It is logged and shown in red.
+
+**Learning (adjust on the fly).** Every `thermalLogEverySec` the fan task appends one row to `thermal-log.csv` beside
+fan-curve.json (time, profile, ceiling, CPU and GPU temp, CPU power, GPU load, then per fan: percent or rpm, rpm read,
+source temp, trim); at `thermalLogMaxKB` it moves to `thermal-log.csv.1` (one old file kept). From the same samples each
+fan learns how many degrees 10% more speed buys at this load (load bins of CPU watts or GPU load) and how long its temp
+takes to settle. Then, at most once per settle time, it trims its speed: +1 to +4% while its temp stays over the
+profile's target (but not when 10% more buys under 0.5 °C there: that is noise for nothing), -1% while it stays 3 °C
+or more under (quieter), never past the profile's `learnUpPct` / `learnDownPct` or the fan's min and max; a rise of 3 °C
+within 20 s drops a negative trim at once. Trims are kept per profile in `fan-learn.json`; a kept trim outside the
+active profile's `learnUpPct` / `learnDownPct` (learned before you lowered one) is clamped to them when used and as soon
+as the bound is lowered (logged `learn: trim ... -> ...: inside the profile limits`). Off: the dashboard's
+"Adjust on the fly" box, the tray, `--learning off`, `"learning": false` in a profile or in the config; reset:
+`--learning reset` or Settings > Profiles > Forget what it learned.
+
+**Hold a fan.** Settings > Profiles > Hold a fan (or `--pin "<header>" <pct>`, `--pin-rpm <rpm>` on a laptop) holds it at
+20 to 100% until you let it go, never under the fan's own `minPct` (a 20% pin on a fan with min 40% runs at 40%; a fan
+is never stopped this way); only the hard ceiling overrides it.
+
+Files beside fan-curve.json, all written by the fan task or the app, none needs editing: `fan-control.json` (the live
+choices: pinned profile, held fans, learning on or off, a reset stamp), `fan-auto.json` (the report the app shows),
+`fan-learn.json` (what was learned), `thermal-log.csv` (the log). The fan task reads a change to any of them or to
+the profile keys of fan-curve.json within one poll, no restart.
+
 ## Build from source
 
 Run these from the repo root (any drive):
@@ -293,6 +356,13 @@ Every command runs headless (no window) and exits 0 on success. `FanCurveApp.exe
 | check a config before using it | `FanCurveApp.exe --validate <fan-curve.json>` (exit 1 + one `invalid:` line per problem; plain JSON only: a comment or a trailing comma is invalid, as the script cannot read it) |
 | change values | `FanCurveApp.exe --apply <fan-curve.json> $.minRpm=2600 curve=50:2600,70:4000,85:5000` |
 | try a config without touching the fan | `FanCurveApp.exe --simulate <fan-curve.json> 60,70,80:72 [--ambient 32]` |
+| list the profiles (as the fan task reads them) | `FanCurveApp.exe --profile list [--json]` or `fan-curve.ps1 -ListProfiles` |
+| what runs now and why, holds, learning per fan | `FanCurveApp.exe --profile show` |
+| pin a profile, the next one, or back to automatic | `FanCurveApp.exe --profile Quiet`, `--profile next`, `--profile auto` |
+| add or change a profile (checked first), remove one | `FanCurveApp.exe --profile save Night "{\"cpuTargetC\":88,\"case\":{\"maxPct\":45}}"`, `--profile delete Night` |
+| hold a fan header, let it go | `FanCurveApp.exe --pin "System Fan #1" 45`, `--unpin "System Fan #1"`, `--unpin all` |
+| hold the laptop fan | `FanCurveApp.exe --pin-rpm 3500`, `--pin-rpm off` |
+| learning on, off, forget it | `FanCurveApp.exe --learning on`, `--learning off`, `--learning reset` |
 | a curve from nothing | `fan-curve.ps1 -Config <json> -Generate -DryRun` (prints it), then without `-DryRun` to write it |
 | measure the cooling | `fan-curve.ps1 -Calibrate` (admin; stop the scheduled task first, else it exits 4; aborts with exit 3 and restores auto at `calibrateMaxC` or after `calibrateNullMax` reads in a row with no temp) |
 | per-header status and config (desktop boards) | `FanCurveApp.exe --headers [--config <json>]` (the live `fan-status.json` and the config's `"headers"`, as JSON) |
@@ -335,7 +405,9 @@ Key schema (fan-curve.json; a missing key takes the default):
 
 Files the script writes next to the config (never edit them): `hardware.json` (on start: the detected headers, their
 rpm, role and why, every temp), `fan-status.json` (every poll: per header the name, role, rpm, percent set, mode,
-source temp, smoothed temp; every temp). Editing from outside (an LLM or the owner): change `"headers"` in
+source temp, smoothed temp, and since v1.1.1 `curvePct` (the curve at the source temp), `held` and `heldWhy` (why the
+percent set is not `curvePct`: `smoothing`, `hysteresis`, `easing`, `stalled`, `no-temp`, or `""` on the curve); every
+temp; since v1.1.1 `cpuPowerW`, the CPU package watts the CPU power card shows, `null` without a power sensor). Editing from outside (an LLM or the owner): change `"headers"` in
 fan-curve.json only, replace the whole file (write a new file, move it over), and check it with
 `FanCurveApp.exe --headers validate`; the running script picks it up within one poll.
 
@@ -418,6 +490,13 @@ LibreHardwareMonitor once the CPU temp driver is installed.
    on every header, turn the task off and on once (the new fan-curve.ps1 detects the headers, writes `hardware.json` and
    adds `"headers"` to fan-curve.json), then check each header once as admin (the pump excluded) that a written percent
    moves its rpm; tune the curves from idle and gaming data (HOW-TO-TUNE.md section 2a).
+9. v1.2.0 (profiles, auto switching, hard ceiling, learning, thermal log): replace the app and fan-curve.ps1, then turn
+   the task off and on once (step 1); until then the old script runs and the Profile card says the fan task has not
+   reported. No config change is needed (Balanced = your curves as before, auto switching to Game on, learning on,
+   hard ceiling 85 °C CPU, 87 °C GPU). No new scheduled task and no new admin step; the fan task creates
+   `fan-auto.json`, `fan-learn.json` and `thermal-log.csv` beside fan-curve.json, the app `fan-control.json`.
+   To start without learning, untick "Adjust on the fly" on the dashboard; to keep a game from switching, edit the
+   Games list in Settings > Profiles.
 
 ## License
 

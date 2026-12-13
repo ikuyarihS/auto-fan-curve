@@ -32,7 +32,7 @@ function Invoke-Script([string[]]$argv) {
     $out = Invoke-Script (@('-Config', $cp, '-SimHeaders', (Join-Path $fx $fixture)) + $extra)
     $st = $null; $hw = $null; $cf = $null
     if (Test-Path (Join-Path $d 'fan-status.json')) { $st = Get-Content -LiteralPath (Join-Path $d 'fan-status.json') -Raw | ConvertFrom-Json }
-    if (Test-Path (Join-Path $d 'hardware.json')) { $hw = Get-Content -LiteralPath (Join-Path $d 'hardware.json') -Raw | ConvertFrom-Json }
+    if (Test-Path (Join-Path $d 'hardware.json')) { try { $hw = Get-Content -LiteralPath (Join-Path $d 'hardware.json') -Raw | ConvertFrom-Json } catch { $hw = $null } }
     $cf = Get-Content -LiteralPath $cp -Raw | ConvertFrom-Json
     return @{ log = $out; status = $st; hw = $hw; cfg = $cf; dir = $d; cfgText0 = $cfgText0; cfgText1 = [System.IO.File]::ReadAllText($cp) }
 }
@@ -54,7 +54,13 @@ try {
     Test-That ($r.log -notmatch 'mock: default System Fan #4') 'pc: the pump never gets SetDefault either'
     $radSets = Get-Sets $r.log 'CPU Optional Fan'
     Test-That ($radSets.Count -ge 2 -and $radSets[0] -eq 39) "pc: radiator first write 39% at CPU 65 C (curve 40@35 .. 70@40; got $($radSets -join ','))"
-    Test-That (($radSets | Measure-Object -Maximum).Maximum -lt 100 -and ($radSets | Measure-Object -Maximum).Maximum -gt 50) "pc: radiator ramps on the 88 C polls through the EMA, not a jump to 100 (got $($radSets -join ','))"
+    # v1.2.0 hard ceiling (hardCeilingC, default 85 C): CPU 88 C runs every driven fan at 100% at once, whatever the curve;
+    # released at 80 C (5 C under), then the fan eases down stepDownPct a poll
+    Test-That (($radSets -join ',') -eq '39,100,98,96' -and $r.log -match 'ceiling: CPU 88\.0 C at or over 85 C' -and $r.log -match 'ceiling: released') "pc: CPU 88 C -> radiator 100% at once (hard ceiling 85 C), released at 60 C, eases down 2% a poll (got $($radSets -join ','))"
+    # with the ceiling raised past 88 C the 1.1 behaviour holds: the radiator ramps through the EMA, no jump to 100
+    $rEma = Invoke-Sim 'pc-ema' 'it8689e-idle-load.json' @{ hardCeilingC = 95 }
+    $emaSets = Get-Sets $rEma.log 'CPU Optional Fan'
+    Test-That (($emaSets | Measure-Object -Maximum).Maximum -lt 100 -and ($emaSets | Measure-Object -Maximum).Maximum -gt 50 -and $rEma.log -notmatch 'ceiling:') "pc: hardCeilingC 95 -> radiator ramps on the 88 C polls through the EMA, not a jump to 100 (got $($emaSets -join ','))"
     Test-That ($r.log -match 'mock: default CPU Optional Fan' -and $r.log -match 'mock: default System Fan #1') 'pc: exit puts every written header back to the board default'
     $s = $r.status
     Test-That ($null -ne $s -and @($s.headers).Count -eq 6) 'pc: fan-status.json lists all 6 headers'
@@ -62,12 +68,51 @@ try {
     Test-That ($pr.role -eq 'pump' -and $pr.mode -eq 'read-only' -and [int]$pr.rpm -eq 3190 -and $null -eq $pr.pct) "pc: status pump row read-only with its rpm and no percent (got $($pr.mode) $($pr.rpm) $($pr.pct))"
     $rr = Get-Row $s 'CPU Optional Fan'
     Test-That ($rr.mode -eq 'software' -and $null -ne $rr.pct -and [double]$rr.sourceTemp -eq 60 -and $null -ne $rr.smoothTemp) 'pc: status radiator row: software, percent, source temp, smoothed temp'
+    # v1.1.1: every driven row carries the curve's percent at its source temp and why the percent set differs (additive
+    # keys, version stays 1): on the curve = no reason, off it = a reason in words naming both numbers; the pump has none
+    $drv = @($s.headers | Where-Object { $null -ne $_.pct })
+    $odd = @($drv | Where-Object { $null -eq $_.curvePct -or ($_.held -eq '' -and [int]$_.pct -ne [int]$_.curvePct) -or ($_.held -ne '' -and ([int]$_.pct -eq [int]$_.curvePct -or $_.heldWhy -notmatch (' ' + [int]$_.pct + '%.*curve says ' + [int]$_.curvePct + '%'))) })
+    Test-That ([int]$s.version -eq 1 -and $drv.Count -eq 2 -and $odd.Count -eq 0) "pc: status rows carry curvePct, held and heldWhy that agree with pct (got $(($drv | ForEach-Object { '{0}: {1}% curve {2}% {3}: {4}' -f $_.name, $_.pct, $_.curvePct, $_.held, $_.heldWhy }) -join ' | '))"
+    Test-That ([int]$rr.curvePct -eq 38) "pc: radiator curvePct is the curve at CPU 60 C (40@35 .. 70@40: 38%; got $($rr.curvePct))"
+    Test-That ($pr.held -eq '' -and $pr.heldWhy -eq '' -and $null -eq $pr.curvePct) 'pc: the pump row has no curve value and no reason'
     # the curve the app draws per header: plain [temp, percent] pairs in fan-status.json (not PowerShell's {value, Count})
     $stRaw = [System.IO.File]::ReadAllText((Join-Path $r.dir 'fan-status.json'))
-    Test-That ($stRaw -notmatch '"Count"' -and @($rr.curve).Count -eq 4 -and @($rr.curve[0]).Count -eq 2 -and [double]$rr.curve[0][0] -eq 40 -and [double]$rr.curve[3][1] -eq 100) "pc: status curve is plain [temp, percent] pairs (got $(($rr.curve | ConvertTo-Json -Compress)))"
+    Test-That ($stRaw -notmatch '"Count"' -and @($rr.curve).Count -eq 5 -and @($rr.curve[0]).Count -eq 2 -and [double]$rr.curve[0][0] -eq 40 -and [double]$rr.curve[3][1] -eq 70 -and [double]$rr.curve[4][0] -eq 90 -and [double]$rr.curve[4][1] -eq 100) "pc: status curve is plain [temp, percent] pairs (got $(($rr.curve | ConvertTo-Json -Compress)))"
     Test-That (@($s.temps | Where-Object { $_.key -eq 'board.vrmmos' }).Count -eq 1 -and @($s.temps | Where-Object { $_.key -eq 'cpu' }).Count -eq 1) 'pc: status temps list every temp (cpu, board.vrmmos)'
     Test-That ($null -ne $r.hw -and @($r.hw.headers | Where-Object { $_.role -eq 'pump' }).Count -eq 1) 'pc: hardware.json written with the pump detected'
     Test-That (-not (Test-Path (Join-Path $r.dir 'fan-curve.json.lock'))) 'pc: no config lock file left behind'
+    # v1.1.1 cpuPowerW (the app's CPU power card): additive, null when no sensor gives it, the package watts at 0.1 when one does
+    Test-That (@($r.status.PSObject.Properties.Name) -contains 'cpuPowerW' -and $null -eq $r.status.cpuPowerW -and [int]$r.status.version -eq 1) "pc: no CPU power sensor -> fan-status.json cpuPowerW null, version still 1 (got '$($r.status.cpuPowerW)')"
+    $rpw = Invoke-Sim 'cpu-power' 'cpu-power.json'
+    Test-That ($null -ne $rpw.status -and [double]$rpw.status.cpuPowerW -eq 79.8) "cpu power: fan-status.json cpuPowerW is the package watts rounded to 0.1 (79.84375 -> 79.8; got '$($rpw.status.cpuPowerW)')"
+
+    # 1b v1.1.1 pumpFixedPct (opt in): the pc run's own headers with the pump at "pumpFixedPct": 100 write 100% every
+    # change and put it back to the board default on exit; the same file with an unreadable hardware.json writes no
+    # header at all (fail closed); the pc run above (no pumpFixedPct) never wrote the pump
+    $pfHdr = @((ConvertTo-Json -InputObject @($r.cfg.headers) -Depth 10 | ConvertFrom-Json) | ForEach-Object { $_ }); ($pfHdr | Where-Object { $_.role -eq 'pump' }) | Add-Member -NotePropertyName pumpFixedPct -NotePropertyValue 100 -Force
+    $rpf = Invoke-Sim 'pumpfixed' 'it8689e-idle-load.json' @{ headers = $pfHdr }
+    $pfSets = Get-Sets $rpf.log 'System Fan #4 / Pump'; $pfRow = Get-Row $rpf.status 'System Fan #4 / Pump'
+    Test-That ($pfSets.Count -ge 1 -and @($pfSets | Where-Object { $_ -ne 100 }).Count -eq 0 -and $rpf.log -match 'System Fan #4 / Pump -> 100% \(pump fixed, pumpFixedPct\)') "pumpFixedPct 100: the pump is written 100% and only 100% (got $($pfSets -join ','))"
+    Test-That ($pfRow.mode -eq 'fixed' -and [int]$pfRow.pct -eq 100 -and [int]$pfRow.pumpFixedPct -eq 100 -and $pfRow.held -eq '') "pumpFixedPct 100: status pump row mode fixed at 100% (got $($pfRow.mode) $($pfRow.pct))"
+    Test-That ($rpf.log -match 'mock: default System Fan #4 / Pump') 'pumpFixedPct 100: exit puts the pump back to the board default'
+    $badHw = Join-Path $work 'bad-hardware.json'; [System.IO.File]::WriteAllText($badHw, '{ not json')
+    $rpb = Invoke-Sim 'pumpfixed-badhw' 'it8689e-idle-load.json' @{ headers = $pfHdr } @() $badHw
+    Test-That ($rpb.log -notmatch 'mock: set ' -and (Get-Row $rpb.status 'System Fan #4 / Pump').mode -eq 'read-only') 'pumpFixedPct 100 with hardware.json unreadable: nothing written, the pump stays read-only (fail closed)'
+    # 1b2 v1.1.1 (gate note 6) -DryRun with pumpFixedPct: nothing written (the fixture's "dryRun": true runs the -DryRun
+    # write path on the mocked controls), the status pump row says dry-run with what it would hold, never fixed
+    $rpd = Invoke-Sim 'pumpfixed-dry' 'pump-dryrun.json' @{ headers = $pfHdr }
+    $pdRow = Get-Row $rpd.status 'System Fan #4 / Pump'
+    Test-That ($rpd.log -notmatch 'mock: set ' -and $rpd.log -notmatch 'mock: default ' -and $rpd.log -match 'dry-run: would set System Fan #4 / Pump 100%' -and $rpd.log -match 'System Fan #4 / Pump -> 100% \(pump fixed, pumpFixedPct\) \(dry-run, not written\)') "pumpFixedPct dry-run: nothing written, the would-set logged as dry-run (got $(([regex]::Matches($rpd.log, '(mock: \w+ [^\r\n]+|dry-run: [^\r\n]+)') | Select-Object -First 4 | ForEach-Object { $_.Value }) -join ' | '))"
+    Test-That ($pdRow.mode -eq 'dry-run' -and [string]$pdRow.note -match '^pump: dry-run, would hold fixed 100% \(pumpFixedPct\); nothing written$' -and [int]$pdRow.pct -eq 100 -and $pdRow.held -eq '' -and (Get-Row $rpd.status 'CPU Optional Fan').mode -eq 'dry-run') "pumpFixedPct dry-run: status pump row mode dry-run, not fixed; the fans dry-run too (got $($pdRow.mode): $($pdRow.note))"
+    # 1b3 v1.1.1 (gate note 7): an exit restore where one SetDefault fails says partly, with the header; a full one says back
+    $rpp = Invoke-Sim 'restore-partial' 'restore-partial.json'
+    Test-That ($rpp.log -match 'exit: fan headers partly back to the board default \(sim, per header\): 1 failed: CPU Optional Fan' -and $rpp.log -notmatch 'exit: fan headers back to the board default' -and $rpp.log -match 'mock: default System Fan #1') "partial exit restore: the exit line says partly and names the header (got $(([regex]::Matches($rpp.log, 'exit: [^\r\n]+') | ForEach-Object { $_.Value }) -join ' | '))"
+    Test-That ($r.log -match 'exit: fan headers back to the board default \(sim, per header\)' -and $r.log -notmatch 'partly back') 'full exit restore: the exit line says back to the board default'
+    # 1c v1.1.1 Turn off: the app's stop request (fan-curve.stop) before poll 3 ends the loop there, and the exit restore
+    # puts every written header back to the board default; the request file is gone after
+    $rst = Invoke-Sim 'stopreq' 'stop-request.json'
+    $iStop = $rst.log.IndexOf('stop: Turn off asked the fan task to stop'); $iDef = $rst.log.IndexOf('mock: default CPU Optional Fan')
+    Test-That ($iStop -ge 0 -and $iDef -gt $iStop -and $rst.log.IndexOf('mock: default System Fan #1') -gt $iStop -and (Get-Sets $rst.log 'CPU Optional Fan').Count -le 2 -and -not (Test-Path (Join-Path $rst.dir 'fan-curve.stop'))) "stop request: the loop ends at the request and the written headers go back to the board default (stop at $iStop, restore at $iDef)"
 
     # 2 a pump on a plainly named header: the rpm signature keeps it read-only, and an owner role "case" cannot unlock it
     $r2 = Invoke-Sim 'plainpump' 'plain-name-pump.json'
@@ -248,6 +293,38 @@ try {
     $p1 = Step-HeaderPct $st 80 $hc; $p2 = Step-HeaderPct $st 78 $hc; $p3 = Step-HeaderPct $st 60 $hc
     Test-That ($p1 -eq 100 -and $p2 -eq 100 -and $p3 -eq 98) "pure: hysteresis holds 100% at 78 C (curve +5 C), then steps down 2% per poll (got $p1 $p2 $p3)"
     Test-That ((Step-HeaderPct @{ ema = $null; pct = $null } $null $hc) -eq 100) 'pure: no source temp -> max'
+    # v1.1.1 the held reason (Get-HeaderHeld; fan-status.json curvePct, held, heldWhy): on the curve, a hysteresis hold,
+    # easing down, the smoothed temp behind a jump, a stall, no source temp, no percent set
+    $sh = @{ ema = $null; pct = $null }; $hh = ConvertTo-HeaderSettings ([pscustomobject]@{ curve = @(@(40, 30), @(80, 100)); minPct = 30; maxPct = 100; hysteresisC = 5; emaAlpha = 1; stepDownPct = 2 }) 'case'
+    $q = Step-HeaderPct $sh 60 $hh; $w0 = Get-HeaderHeld $sh 60 $hh $q
+    Test-That ($q -eq 65 -and $w0.curvePct -eq 65 -and $w0.held -eq '' -and $w0.heldWhy -eq '') "held: on the curve at 60 C (65%), no reason (got $q, curve $($w0.curvePct), '$($w0.held)')"
+    $q = Step-HeaderPct $sh 80 $hh; $q = Step-HeaderPct $sh 78 $hh; $w1 = Get-HeaderHeld $sh 78 $hh $q
+    Test-That ($q -eq 100 -and $w1.curvePct -eq 97 -and $w1.held -eq 'hysteresis' -and $w1.heldWhy -match '^held at 100%: hysteresis, curve says 97% \(on the way down the curve is read 5 .C higher\)$') "held: 78 C after 80 C holds 100% on hysteresis, curve says 97% (got $q, curve $($w1.curvePct), $($w1.held): $($w1.heldWhy))"
+    $q = Step-HeaderPct $sh 60 $hh; $w2 = Get-HeaderHeld $sh 60 $hh $q
+    Test-That ($q -eq 98 -and $w2.curvePct -eq 65 -and $w2.held -eq 'easing' -and $w2.heldWhy -eq 'easing down at 98%: 2% a poll at most, curve says 65%') "held: 60 C after the hold eases down 2% a poll, curve says 65% (got $q, $($w2.held): $($w2.heldWhy))"
+    $ss = @{ ema = $null; pct = $null }; $hs = ConvertTo-HeaderSettings ([pscustomobject]@{ curve = @(@(40, 30), @(80, 100)); minPct = 30; maxPct = 100; hysteresisC = 5; emaAlpha = 0.3; stepDownPct = 2 }) 'case'
+    $q = Step-HeaderPct $ss 60 $hs; $q = Step-HeaderPct $ss 80 $hs; $w3 = Get-HeaderHeld $ss 80 $hs $q
+    Test-That ($q -eq 76 -and $w3.curvePct -eq 100 -and $w3.held -eq 'smoothing' -and $w3.heldWhy -match '^catching up at 76%: follows the smoothed temp 66\.0 .C, curve says 100% at 80\.0 .C$') "held: a jump 60 -> 80 C is followed through the smoothed temp, below the curve (got $q, $($w3.held): $($w3.heldWhy))"
+    # v1.1.1 -RestoreAuto reads the task's own exit restore (Get-ExitRestored): newer than the last start = restored
+    $ge0 = $txt.IndexOf('function Get-ExitRestored'); $ge1 = $txt.IndexOf("`n}", $ge0) + 2
+    . ([scriptblock]::Create($txt.Substring($ge0, $ge1 - $ge0)))
+    $logPath = Join-Path $work 'restore.log'
+    [System.IO.File]::WriteAllText($logPath, "2026-12-11 10:00:00 start pid=1 cpuSource=lhm hwinfo=off`n2026-12-11 10:00:03 cpu=78.6 gpu=46.4 avg=71.0 -> 2800 rpm`n2026-12-11 10:00:05 stop: Turn off asked the fan task to stop`n2026-12-11 10:00:05 exit: fan headers back to the board default (lhm, per header)`n")
+    $er1 = Get-ExitRestored
+    [System.IO.File]::AppendAllText($logPath, "2026-12-11 10:05:00 start pid=2 cpuSource=lhm hwinfo=off`n2026-12-11 10:05:03 cpu=60.0 gpu=46.4 avg=60.0 -> 2400 rpm`n")
+    $er2 = Get-ExitRestored
+    Test-That ($er1.at -eq '2026-12-11 10:00:05' -and $er1.partial -eq $false -and $null -eq $er2) "pure: restore-auto sees the task's exit restore after its last start, not one before a newer start (got '$($er1.at)' '$er2')"
+    # v1.1.1 (gate note 7): a partial exit restore (a SetDefault failed) reads as partial with the header names, never as done
+    [System.IO.File]::AppendAllText($logPath, "2026-12-11 10:06:00 headers: CPU Optional Fan restore failed: refused`n2026-12-11 10:06:00 exit: fan headers partly back to the board default (lhm, per header): 1 failed: CPU Optional Fan`n")
+    $er3 = Get-ExitRestored
+    Test-That ($er3.partial -eq $true -and $er3.at -eq '2026-12-11 10:06:00' -and $er3.failed -eq 'CPU Optional Fan') "pure: restore-auto reads a partial exit restore as partial, with the header (got $($er3 | ConvertTo-Json -Compress))"
+    # v1.1.1 pumpFixedPct rules (the app's validator holds the same): 60..100 whole, a pump only; 59 never reaches a pump
+    $pfE = { param($v, $role) @(Get-HeaderErrors (@([pscustomobject]@{ match = 'P'; role = $role; pumpFixedPct = $v }))) }
+    Test-That ((& $pfE 59 'pump').Count -eq 1 -and ((& $pfE 59 'pump') -join '') -match 'pumpFixedPct 59% is outside 60 to 100%' -and (& $pfE 60 'pump').Count -eq 0 -and (& $pfE 100 'pump').Count -eq 0 -and (& $pfE 75.5 'pump').Count -eq 1 -and (& $pfE 100 'case').Count -eq 1) 'pure: pumpFixedPct 59 refused, 60 and 100 valid, 75.5 refused, on a case header refused'
+    Test-That ($null -eq (ConvertTo-HeaderSettings ([pscustomobject]@{ role = 'pump'; pumpFixedPct = 59 }) 'pump').pumpFixedPct -and (ConvertTo-HeaderSettings ([pscustomobject]@{ role = 'pump'; pumpFixedPct = 80 }) 'pump').pumpFixedPct -eq 80 -and $null -eq (ConvertTo-HeaderSettings ([pscustomobject]@{ role = 'pump' }) 'pump').pumpFixedPct) 'pure: a pump below 60% is never set (59 -> none), 80 kept, absent = never written'
+    $sh.why = 'stalled'; $w4 = Get-HeaderHeld $sh 60 $hh 100
+    $w5 = Get-HeaderHeld @{ ema = $null; pct = $null } $null $hh 100; $w6 = Get-HeaderHeld $sh 60 $hh $null
+    Test-That ($w4.held -eq 'stalled' -and $w4.heldWhy -eq 'stalled at 0 rpm: run at max 100%, curve says 65%' -and $w5.held -eq 'no-temp' -and $null -eq $w5.curvePct -and $w5.heldWhy -eq 'no source temp: run at max 100%' -and $w6.held -eq '' -and $null -eq $w6.curvePct) "held: stall, no source temp and no percent set (got $($w4.heldWhy) | $($w5.heldWhy) | '$($w6.held)')"
     # duplicate curve temps: refused by the validator (same rule as the app), deduped deterministically if they get through
     $dup = '[{"match":"X","role":"case","curve":[[40,30],[40,50],[80,100]]}]' | ConvertFrom-Json
     Test-That (@(@(Get-HeaderErrors $dup) -match 'must be above point 1').Count -eq 1) 'pure: a duplicate curve temp is an error'
@@ -365,8 +442,147 @@ try {
             return $q.ExitCode
         }
         function Get-Shown([string]$png) { return @((Get-Content -LiteralPath ($png + '.contrast.json') -Raw | ConvertFrom-Json) | ForEach-Object { [string]$_.text }) }
+        # v1.1.1 (gate B2) the pump view: --header lands Settings > Fans on the pump (without it, the first driven header);
+        # held at a fixed 80% it shows the Pump speed switch, the Fixed (%) box and the warning, no curve rows, nothing cut,
+        # at 1100 and 390 px; (gate note 4) every form field, Temp source too, starts on the one control column
+        $pvd = Join-Path $work 'pumpview'; New-Item -ItemType Directory -Path $pvd | Out-Null
+        Copy-Item -LiteralPath $stp -Destination (Join-Path $pvd 'fan-status.json'); Copy-Item -LiteralPath (Join-Path $r.dir 'hardware.json') -Destination $pvd
+        $pvc = Get-Content -LiteralPath (Join-Path $r.dir 'fan-curve.json') -Raw | ConvertFrom-Json
+        ($pvc.headers | Where-Object { $_.role -eq 'pump' }) | Add-Member -NotePropertyName pumpFixedPct -NotePropertyValue 80 -Force
+        [System.IO.File]::WriteAllText((Join-Path $pvd 'fan-curve.json'), ($pvc | ConvertTo-Json -Depth 10))
+        foreach ($pw in @(@('1100', 'dark', '100'), @('390', 'light', '150'))) {
+            foreach ($hv in @(@('pump', @('--header', '"System Fan #4 / Pump"')), @('default', @()))) {
+                $png = Join-Path $work ('pumpview-{0}-{1}.png' -f $hv[0], $pw[0])
+                $rc = Invoke-Render $png (Join-Path $pvd 'fan-curve.json') (@('--theme', $pw[1], '--width', $pw[0], '--scale', $pw[2], '--expand', '--section', 'fans') + $hv[1])
+                $sh = Get-Shown $png; $ff = @((Get-Content -LiteralPath ($png + '.fans.json') -Raw | ConvertFrom-Json).fields)
+                $clipRaw = [System.IO.File]::ReadAllText($png + '.clip.json').Trim()
+                $xs = @($ff | ForEach-Object { [double]$_.x } | Sort-Object -Unique)
+                if ($hv[0] -eq 'pump') {
+                    Test-That ($rc -eq 0 -and $clipRaw -eq '[]' -and ($sh -contains 'Pump speed') -and ($sh -contains 'Hold at a fixed speed') -and ($sh -contains 'Fixed (%)') -and @($sh | Where-Object { $_ -match '^Only when the board.s own pump curve' }).Count -eq 1 -and ($sh -notcontains 'Temp source') -and ($sh -notcontains 'Min (%)') -and $xs.Count -eq 1) "pump view $($pw[0]) px $($pw[1]) $($pw[2])%: --header shows the pump's fixed-speed form on the control column, nothing cut (exit $rc; $clipRaw; fields $(@($ff | ForEach-Object { '{0}@{1}' -f $_.label, $_.x }) -join ', '))"
+                } else {
+                    Test-That ($rc -eq 0 -and ($sh -notcontains 'Pump speed') -and ($sh -contains 'Temp source')) "pump view $($pw[0]) px: without --header Settings > Fans opens on a driven header (exit $rc)"
+                    Test-That ($xs.Count -eq 1 -and @($ff | Where-Object { $_.label -eq 'Temp source' }).Count -eq 1 -and @($ff).Count -ge 7) "fans form $($pw[0]) px: every field on one control column, Temp source too (got $(@($ff | ForEach-Object { '{0}@{1}' -f $_.label, $_.x }) -join ', '))"
+                }
+            }
+        }
+        # v1.1.1 (gate note 3) the Fan curves card with cells of unequal height (one cell's held reason line removed): no
+        # empty band under the shorter cell (a uniform grid gave every row the tallest cell's height, about 80 px of blank)
+        $uvd = Join-Path $work 'uneven'; New-Item -ItemType Directory -Path $uvd | Out-Null
+        Copy-Item -LiteralPath (Join-Path $r.dir 'fan-curve.json'), (Join-Path $r.dir 'hardware.json') -Destination $uvd
+        $uvs = Get-Content -LiteralPath $stp -Raw | ConvertFrom-Json
+        foreach ($hh in @($uvs.headers | Where-Object { $_.name -eq 'CPU Optional Fan' })) { $hh | Add-Member -NotePropertyName heldWhy -NotePropertyValue $null -Force; $hh | Add-Member -NotePropertyName held -NotePropertyValue $null -Force }
+        [System.IO.File]::WriteAllText((Join-Path $uvd 'fan-status.json'), ($uvs | ConvertTo-Json -Depth 10))
+        foreach ($w in '390', '1100') {
+            $png = Join-Path $work ('uneven-{0}.png' -f $w)
+            $rc = Invoke-Render $png (Join-Path $uvd 'fan-curve.json') @('--theme', 'dark', '--width', $w, '--scale', '100')
+            $fu = Get-Content -LiteralPath ($png + '.fans.json') -Raw | ConvertFrom-Json
+            Test-That ($rc -eq 0 -and $fu.curvesShown -and @($fu.curves).Count -eq 2 -and [double]$fu.curvesSlack -eq 0) "fan curves $w px, cells of unequal height: no empty band under a cell (slack $($fu.curvesSlack) px, exit $rc)"
+        }
+        # v1.1.1 pumpFixedPct in the app's validator: 59 refused (same words as the script), 100 on the pump valid
+        foreach ($pv in @(@(59, 1, 'pumpFixedPct 59% is outside 60 to 100%'), @(100, 0, 'errors 0'))) {
+            $pc = Get-Content -LiteralPath (Join-Path $r.dir 'fan-curve.json') -Raw | ConvertFrom-Json
+            ($pc.headers | Where-Object { $_.role -eq 'pump' }) | Add-Member -NotePropertyName pumpFixedPct -NotePropertyValue $pv[0] -Force
+            $pp = Join-Path $work ('pump-' + $pv[0] + '.json'); [System.IO.File]::WriteAllText($pp, ($pc | ConvertTo-Json -Depth 10))
+            $p = Start-Process -FilePath $exe.FullName -ArgumentList @('--headers', 'validate', '--config', ('"{0}"' -f $pp)) -RedirectStandardOutput $vo -Wait -PassThru -WindowStyle Hidden
+            $vt = [System.IO.File]::ReadAllText($vo)
+            Test-That ($p.ExitCode -eq $pv[1] -and $vt -match [regex]::Escape($pv[2])) "app: validate pumpFixedPct $($pv[0]) (exit $($p.ExitCode): $vt)"
+        }
+        # v1.1.1 one number formatter (Shown): raw sensor floats in the log (cpu=78.6250076293945) show as one decimal on
+        # the gauges and in the shown log line; rpm whole; never the raw digits anywhere on the page
+        $nd = Join-Path $work 'numbers'; New-Item -ItemType Directory -Path $nd | Out-Null
+        Copy-Item -LiteralPath (Join-Path $root 'fan-curve.example.json') -Destination (Join-Path $nd 'fan-curve.json')
+        [System.IO.File]::WriteAllText((Join-Path $nd 'fan-curve.log'), "2026-12-11 10:00:00 start pid=1 cpuSource=lhm hwinfo=off`n2026-12-11 10:00:03 cpu=78.6250076293945 gpu=46.35546875 avg=71.0 -> 2800 rpm fan=2812 curve=2800`n")
+        # the fan task's status with a raw CPU package power (79.84375 W) and no headers (the single-curve dashboard stays)
+        [System.IO.File]::WriteAllText((Join-Path $nd 'fan-status.json'), ('{"version":1,"at":"' + (Get-Date).ToString('yyyy-MM-ddTHH:mm:ss') + '","backend":"lhm","dryRun":false,"headers":[],"temps":[{"key":"cpu","name":"CPU","value":78.6250076293945}],"cpuPowerW":79.84375}'))
+        $png = Join-Path $nd 'dash.png'
+        $rc = Invoke-Render $png (Join-Path $nd 'fan-curve.json') @('--theme', 'dark', '--width', '900', '--expand')
+        $bst = @((Get-Content -LiteralPath ($png + '.bounds.json') -Raw | ConvertFrom-Json).stats); $all = [System.IO.File]::ReadAllText($png + '.alltext.txt')
+        $sv = @{}; foreach ($b in $bst) { $sv[[string]$b.name] = [string]$b.text }
+        Test-That ($rc -eq 0 -and $sv['CPU'] -eq '78.6 °C' -and $sv['GPU'] -eq '46.4 °C' -and $sv['CPU power'] -eq '80 W' -and -not $sv.ContainsKey('Avg') -and $sv['Fan'] -eq '2812 rpm' -and $all -match 'cpu=78\.6 gpu=46\.4 avg=71\.0' -and $all -notmatch '78\.625|46\.355|79\.84') "numbers: gauges and the shown log line at one decimal, no raw float on the page (got $($bst | ForEach-Object { $_.name + '=' + $_.text }))"
+        # v1.1.1 temperature bands on the Temperatures card and the Fans rows: the gauges' function for CPU and GPU (the
+        # same words as the gauge at the same scale), the SensorBands table for the rest; colour plus a word
+        $png = Join-Path $work 'bands.png'
+        $rc = Invoke-Render $png (Join-Path $r.dir 'fan-curve.json') @('--theme', 'dark', '--width', '900')
+        $fr = Get-Content -LiteralPath ($png + '.fans.json') -Raw | ConvertFrom-Json; $bs = @((Get-Content -LiteralPath ($png + '.bounds.json') -Raw | ConvertFrom-Json).stats)
+        $cpuCue = [string](@($bs | Where-Object { $_.name -eq 'CPU' })[0].cue) -replace '^(\w+).*', '$1'
+        $tc = @($fr.temps); $noBand = @($tc | Where-Object { $_ -notmatch ', (Cool|Warm|Hot|At target)' })
+        # v1.1.1 the CPU power card: its watt band and word at 79.84375 W (Busy, 45 to 100 W), and no card at all when the
+        # status has no cpuPowerW (the pc sim: no power sensor), so the row re-flows without it
+        $pwb = @((Get-Content -LiteralPath ((Join-Path $nd 'dash.png') + '.bounds.json') -Raw | ConvertFrom-Json).stats | Where-Object { $_.name -eq 'CPU power' })
+        Test-That ($pwb.Count -eq 1 -and [string]$pwb[0].band -eq 'Warm' -and [string]$pwb[0].cue -eq 'Busy, 45 to 100 W') "cpu power card: 80 W in the warm band with its word (got $($pwb | ConvertTo-Json -Compress))"
+        Test-That ($rc -eq 0 -and @($bs | Where-Object { $_.name -eq 'CPU power' -or $_.name -eq 'Avg' }).Count -eq 0) "cpu power card: hidden when the status has no cpuPowerW, no Avg card (got $(@($bs | ForEach-Object { $_.name }) -join ','))"
+        Test-That ($rc -eq 0 -and $tc.Count -ge 4 -and $noBand.Count -eq 0 -and ($tc -join '|') -match 'VRM MOS 45\.0 °C, Cool, under 70\.0 °C' -and ($tc -join '|') -match 'Board 40\.0 °C, Cool, under 45\.0 °C') "bands: every Temperatures cell names its band (got $($tc -join ' | '))"
+        $cpuCell = @($tc | Where-Object { $_ -match '^CPU \(fan source\)' })[0]
+        $gs = (Get-Content -LiteralPath ($png + '.bounds.json') -Raw | ConvertFrom-Json)
+        Test-That ($cpuCell -match ', (Cool|Warm|Hot), ' -and ($cpuCell -replace '^.*?°C, ', '') -match '^(Cool, under|Warm,|Hot,) ') "bands: the CPU cell reads on the gauge's own scale words (got $cpuCell; gauge cue $cpuCue)"
+        $rowsTxt = @($fr.rows)
+        Test-That (($rowsTxt -join '|') -match 'Radiator, CPU 60\.0 °C, (cool|warm|hot)' -and ($rowsTxt -join '|') -match 'Case fans, hotter of GPU and board 50\.0 °C, (cool|warm|hot)' -and ($rowsTxt -join '|') -match 'Pump, read only') "bands: the Fans rows name the source temp's band, the pump none (got $($rowsTxt -join ' | '))"
+        # 8a v1.1.1 the Fan curves charts and the Settings > Fans chart are the Curve chart's drawing: each has the "now N °C"
+        # label, the set label (with the curve value, merged, or short when narrow), every point number, the % and the
+        # source (°C) axis titles; no two texts overlap and no label crosses the curve line or the "now" line. At 900, 620
+        # and 360 px, Settings closed and open (the panel pushes or overlays the dashboard). The cell's words carry the
+        # script's heldWhy as written (the app never re-derives the reason)
+        $stj = Get-Content -LiteralPath $stp -Raw | ConvertFrom-Json
+        $heldRows = @($stj.headers | Where-Object { $null -ne $_.pct -and $_.heldWhy })
+        Test-That ($heldRows.Count -ge 1) "chart: the pc run has a header off its curve with a reason (got $($heldRows.Count))"
+        function Test-SegSeg($p1, $p2, $p3, $p4) {
+            $o = { param($p, $q, $s) ([double]$q[0] - [double]$p[0]) * ([double]$s[1] - [double]$p[1]) - ([double]$q[1] - [double]$p[1]) * ([double]$s[0] - [double]$p[0]) }
+            $o1 = & $o $p1 $p2 $p3; $o2 = & $o $p1 $p2 $p4; $o3 = & $o $p3 $p4 $p1; $o4 = & $o $p3 $p4 $p2
+            return ((($o1 -gt 0) -ne ($o2 -gt 0)) -and (($o3 -gt 0) -ne ($o4 -gt 0)))
+        }
+        function Test-SegBox($a, $b, $r) { for ($i = 0; $i -le 100; $i++) { $x = $a[0] + ($b[0] - $a[0]) * $i / 100; $y = $a[1] + ($b[1] - $a[1]) * $i / 100; if ($x -gt $r[0] -and $x -lt $r[0] + $r[2] -and $y -gt $r[1] -and $y -lt $r[1] + $r[3]) { return $true } }; return $false }
+        foreach ($cc in @(@('dash', '1100', @()), @('dash', '900', @()), @('dash', '620', @()), @('dash', '390', @()), @('dash', '360', @()), @('set', '900', @('--expand', '--section', 'fans')), @('set', '360', @('--expand', '--section', 'fans')))) {
+            $png = Join-Path $work ('chart-{0}-{1}.png' -f $cc[0], $cc[1])
+            $env:FANCURVE_CHART_LAYOUT = $png + '.layout'
+            $rc = Invoke-Render $png (Join-Path $r.dir 'fan-curve.json') (@('--theme', 'dark', '--width', $cc[1]) + $cc[2])
+            Remove-Item Env:FANCURVE_CHART_LAYOUT
+            $dumps = @(Get-ChildItem -LiteralPath $work -Filter ((Split-Path $png -Leaf) + '.layout.*.texts.json'))
+            $want = $(if ($cc[0] -eq 'set') { 3 } else { 2 })
+            Test-That ($rc -eq 0 -and $dumps.Count -eq $want) "chart $($cc[0]) $($cc[1]) px: $want per-header charts drawn (got $($dumps.Count), exit $rc)"
+            foreach ($dp in $dumps) {
+                $j = Get-Content -LiteralPath $dp.FullName -Raw | ConvertFrom-Json; $tx = @($j.texts); $nm = $dp.Name
+                $words = @($tx | ForEach-Object { [string]$_.text })
+                $nums = @(1..@($j.dots).Count | ForEach-Object { "$_" })
+                $miss = @(); if (-not ($words -match '^now \d+\.\d .C$')) { $miss += 'now' }; if (-not ($words -match '\d+% set')) { $miss += 'set label' }
+                if ($words -notcontains '%') { $miss += '% title' }; if (-not ($words -match '\(.C\)$')) { $miss += 'temp title' }
+                foreach ($n in $nums) { if ($words -notcontains $n) { $miss += "point $n" } }
+                $hits = @()
+                for ($a = 0; $a -lt $tx.Count; $a++) { for ($b = $a + 1; $b -lt $tx.Count; $b++) { $p1 = $tx[$a].box; $p2 = $tx[$b].box
+                    if ($p1[0] -lt $p2[0] + $p2[2] -and $p2[0] -lt $p1[0] + $p1[2] -and $p1[1] -lt $p2[1] + $p2[3] -and $p2[1] -lt $p1[1] + $p1[3]) { $hits += ('{0} x {1}' -f $tx[$a].text, $tx[$b].text) } } }
+                foreach ($t in @($tx | Where-Object { [string]$_.text -notmatch '^\d+$' })) {
+                    $ln = @($j.line); for ($i = 1; $i -lt $ln.Count; $i++) { if (Test-SegBox $ln[$i - 1] $ln[$i] $t.box) { $hits += ('{0} on the curve' -f $t.text); break } }
+                    if ($null -ne $j.now -and (Test-SegBox @([double]$j.now, $j.plot[1]) @([double]$j.now, ($j.plot[1] + $j.plot[3])) $t.box)) { $hits += ('{0} on the now line' -f $t.text) }
+                }
+                Test-That ($miss.Count -eq 0 -and $hits.Count -eq 0) "chart $($cc[0]) $($cc[1]) px ${nm}: the main chart's parts, nothing overlaps (missing: $($miss -join ', '); overlaps: $($hits -join '; '); texts: $($words -join ' | '))"
+                # v1.1.1 (gate notes 1, 2): the set label sits next to its own line (24 px or less from it, no leader); a
+                # leader never crosses the curve (counted from 9 px out of its marker) and never runs up or down the now line
+                $lj = Get-Content -LiteralPath ($dp.FullName -replace '\.texts\.json$', '') -Raw | ConvertFrom-Json; $lbad = @()
+                foreach ($lb in @($lj.labels)) {
+                    $b = $lb.box; $my = [double]$lb.my; $mx = [double]$lj.mx
+                    if ([string]$lb.text -match '^\d+% set') { $vd = [math]::Max(0, [math]::Max([double]$b.y - $my, $my - ([double]$b.y + [double]$b.h))); if ($vd -gt 24 -or $lb.leader) { $lbad += ('{0}: {1:0} px off its line' -f $lb.text, $vd) } }
+                    if ($lb.leader) {
+                        $ex = [math]::Max([double]$b.x, [math]::Min([double]$b.x + [double]$b.w, $mx)); $ey = [math]::Max([double]$b.y, [math]::Min([double]$b.y + [double]$b.h, $my)); $dx = $ex - $mx; $dy = $ey - $my; $len = [math]::Sqrt($dx * $dx + $dy * $dy)
+                        if ([math]::Abs($dx) -lt [math]::Max(4, [math]::Abs($dy) / 4)) { $lbad += ('{0}: leader along the now line' -f $lb.text) }
+                        $sx = $mx + $dx * 9 / $len; $sy = $my + $dy * 9 / $len; $ln = @($j.line)
+                        for ($i = 1; $i -lt $ln.Count; $i++) { if (Test-SegSeg @($sx, $sy) @($ex, $ey) $ln[$i - 1] $ln[$i]) { $lbad += ('{0}: leader crosses the curve' -f $lb.text); break } }
+                    }
+                }
+                Test-That ($lbad.Count -eq 0 -and @($lj.labels).Count -ge 1) "chart $($cc[0]) $($cc[1]) px ${nm}: the set label next to its line, no leader on the curve or the now line (got $($lbad -join '; '); labels $(@($lj.labels | ForEach-Object { $_.text }) -join ' | '))"
+                # v1.1.1 (design gate): the "now" label sits beside its own line (its near edge 8 px or less from it), never slid
+                # across the plot next to a point number where it reads as that point's temp
+                $nb = @($tx | Where-Object { [string]$_.text -match '^now ' })[0]; $nx = [double]$j.now
+                $ngap = $(if ($null -eq $nb) { 999 } else { [math]::Max(0, [math]::Max([double]$nb.box[0] - $nx, $nx - ([double]$nb.box[0] + [double]$nb.box[2]))) })
+                Test-That ($ngap -le 8) "chart $($cc[0]) $($cc[1]) px ${nm}: the now label beside its line ($([math]::Round($ngap, 1)) px off)"
+            }
+            # v1.1.1 (gate note 3): the Fan curves card has no empty band under a cell
+            if ($cc[0] -eq 'dash') { $fs3 = Get-Content -LiteralPath ($png + '.fans.json') -Raw | ConvertFrom-Json; Test-That ([double]$fs3.curvesSlack -eq 0) "chart dash $($cc[1]) px: no empty band in the Fan curves card (slack $($fs3.curvesSlack) px)" }
+            if ($cc[0] -eq 'dash' -and $cc[1] -eq '900') {
+                $fr = Get-Content -LiteralPath ($png + '.fans.json') -Raw | ConvertFrom-Json
+                foreach ($hr in $heldRows) { Test-That (($fr.curves -join '|').Contains($hr.heldWhy.Substring(1))) "chart dash: $($hr.name) shows the script's reason word for word ($($hr.heldWhy); got $($fr.curves -join ' | '))" }
+            }
+        }
         # 8b Settings at 360 / 620 / 720 / 900 / 1100 px, with headers (the PC: the Fans tab stays) and without (a desktop
-        # config before detection): no text or control cut (clip.json == []), all 6 tabs shown with their accessible name
+        # config before detection): no text or control cut (clip.json == []), all 7 tabs shown (v1.2.0: Profiles) with their accessible name
         # and tooltip; a narrow panel shows the glyphs only, the words come back once every one fits
         foreach ($cv in @(@('headers', (Join-Path $r.dir 'fan-curve.json')), @('noheaders', (Join-Path $d7 'fan-curve.json')))) {
             foreach ($w in 360, 620, 720, 900, 1100) {
@@ -375,7 +591,7 @@ try {
                 $clipRaw = [System.IO.File]::ReadAllText($png + '.clip.json').Trim()
                 Test-That ($rc -eq 0 -and $clipRaw -eq '[]') "settings $($cv[0]) $w px: nothing cut (exit $rc; $clipRaw)"
                 $tabs = @((Get-Content -LiteralPath ($png + '.form.json') -Raw | ConvertFrom-Json).tabs)
-                Test-That ($tabs.Count -eq 6 -and @($tabs | Where-Object { -not $_.shown }).Count -eq 0 -and @($tabs | Where-Object { -not $_.name -or -not $_.tip }).Count -eq 0) "settings $($cv[0]) $w px: all 6 tabs shown (Fans too), each with an accessible name and a tooltip"
+                Test-That ($tabs.Count -eq 7 -and @($tabs | Where-Object { -not $_.shown }).Count -eq 0 -and @($tabs | Where-Object { -not $_.name -or -not $_.tip }).Count -eq 0) "settings $($cv[0]) $w px: all 7 tabs shown (Fans and Profiles too), each with an accessible name and a tooltip"
                 if ($w -eq 360) { Test-That (@($tabs | Where-Object { $_.word }).Count -eq 0) "settings $($cv[0]) 360 px: the tabs show their glyphs only" }
                 if ($w -eq 1100) { Test-That (@($tabs | Where-Object { -not $_.word }).Count -eq 0) "settings $($cv[0]) 1100 px: the tabs show their words" }
             }
@@ -403,7 +619,7 @@ try {
                 $ft = @($fj.tabs | Where-Object { $_.key -eq 'fans' })[0]; $fs = @($fj.sections | Where-Object { $_.key -eq 'fans' })[0]
                 $seen = Get-Shown $png
                 $clipRaw = [System.IO.File]::ReadAllText($png + '.clip.json').Trim()
-                if ($fc[3]) { Test-That ($rc -eq 0 -and -not $ft.shown -and -not $fs.shown -and @($fj.tabs | Where-Object { $_.shown }).Count -eq 5 -and -not ($seen -match 'No fan headers yet') -and -not ($seen -contains 'Fan header') -and $clipRaw -eq '[]') "fans $($fc[0]) $w px: no Fans tab, no Fans card, 5 tabs, nothing cut ($clipRaw)" }
+                if ($fc[3]) { Test-That ($rc -eq 0 -and -not $ft.shown -and -not $fs.shown -and @($fj.tabs | Where-Object { $_.shown }).Count -eq 6 -and -not ($seen -match 'No fan headers yet') -and -not ($seen -contains 'Fan header') -and $clipRaw -eq '[]') "fans $($fc[0]) $w px: no Fans tab, no Fans card, 6 tabs (Profiles stays), nothing cut ($clipRaw)" }
                 else { Test-That ($rc -eq 0 -and $ft.shown -and $fs.shown -and $clipRaw -eq '[]') "fans $($fc[0]) $w px: the Fans tab and card stay, nothing cut ($clipRaw)" }
             }
             $env:FANCURVE_TEST_BATTERY = '0'

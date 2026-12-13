@@ -59,9 +59,13 @@ namespace FanCurveApp
         readonly Button detectBtn = new Button(), citySearchBtn = new Button(), cityUseBtn = new Button();
         readonly TextBlock locNameText = new TextBlock { FontSize = Tokens.TextBody, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, Tokens.S2, 0, Tokens.S0) };
 
-        // the hero values that drive the fan: avgText = the value the curve reads (the hotter of CPU and GPU, averaged);
+        // the hero values: powerText = CPU power, the package watts from fan-status.json cpuPowerW (v1.1.1, owner: the old
+        // Avg tile, the curve input, read as an average of the tiles beside it and mostly equalled CPU, so it was replaced);
         // roomText = Room (est.), the indoor estimate that sets the room-temp floor (the script logs it as ambient=indoor X C)
-        readonly TextBlock avgText = new TextBlock { Text = "-" }, roomText = new TextBlock { Text = "-" };
+        readonly TextBlock powerText = new TextBlock { Text = "-" }, roomText = new TextBlock { Text = "-" };
+        // the CPU power card: shown only when the fan task reports the package power (no sensor = no card, the row re-flows);
+        // powerOverride = --render --stats' third value (tests)
+        Border powerCard; double? powerOverride;
         // the Room (est.) card and its caption: shown only while the Room-temp floor is on (ambientEnabled in the config the
         // script reads), since with the floor off the script applies no room floor and the estimate drives nothing
         readonly StackPanel ambGroup = new StackPanel { Margin = new Thickness(0, 0, 0, Tokens.S2) };
@@ -69,7 +73,7 @@ namespace FanCurveApp
         readonly Dictionary<TextBlock, TextBlock> statCues = new Dictionary<TextBlock, TextBlock>();
         readonly Dictionary<TextBlock, Band> statBands = new Dictionary<TextBlock, Band>();
         bool? renderDark;
-        const string GlyphAvg = "", GlyphRoom = "";
+        const string GlyphPowerW = "", GlyphRoom = "";
         readonly TextBlock ambText = new TextBlock { FontSize = Tokens.TextDense, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 0, 0, Tokens.S2) };
         ReactiveSettings loadedReactive = new ReactiveSettings();
         Place uiManual = ReactiveStore.Unset(), uiAuto;
@@ -92,6 +96,9 @@ namespace FanCurveApp
                 case "Presets": return "";
                 case "Fans": return GlyphFans;
                 case "Temperatures": return GlyphTemps;
+                case "Profile": case "Switching": case "Edit profile": return GlyphProfiles;
+                case "Hold a fan": return GlyphFans;
+                case "Learning": return GlyphLearn;
                 default: return "";
             }
         }
@@ -143,11 +150,14 @@ namespace FanCurveApp
         bool panelPush; double widened;
         readonly List<StackPanel> sections = new List<StackPanel>(); readonly List<Button> sectionBtns = new List<Button>();
         System.Windows.Controls.Primitives.UniformGrid secHead; int curSection;
-        static readonly string[] SectionNames = { "Curve", "Fans", "Fan task", "Tuning", "Driver", "About" }, SectionKeys = { "curve", "fans", "task", "tuning", "driver", "about" };
-        // Segoe Fluent Icons: AreaChart, Fan, PowerButton, Equalizer, Component, Info
-        static readonly string[] SectionGlyphs = { "", GlyphFans, "", "", "", "" };
+        static readonly string[] SectionNames = { "Curve", "Fans", "Profiles", "Fan task", "Tuning", "Driver", "About" }, SectionKeys = { "curve", "fans", "profiles", "task", "tuning", "driver", "about" };
+        // Segoe Fluent Icons: AreaChart, Fan, Switch (profiles), PowerButton, Equalizer, Component, Info
+        static readonly string[] SectionGlyphs = { "", GlyphFans, GlyphProfiles, "", "", "", "" };
         // --render --section <key>: only that Settings section drawn; --render --width: the page width the panel sizes from
         public static string RenderSection; public static double RenderWidth, RenderDpi = 144;
+        // --render --header <name>: Settings > Fans opens on that header (its match or its name, e.g. the pump) instead of the
+        // first driven one, so a render (and a test) can land on the pump view
+        public static string RenderHeader;
         // --render --close-trace: headless stands in for the slide-out (the panel stays shown until EndClose, as during the
         // real animation), and every StatGrid arrange pass is recorded with its phase and page width
         static bool RenderSlide; static List<TracePass> LayoutTrace; static string TracePhase; static double TracePage;
@@ -176,10 +186,15 @@ namespace FanCurveApp
         // --render --live <C>:<rpm>: the chart's live temp and actual rpm come from the argument, not the log (tests only)
         bool liveFixed;
         public static string RenderLive;
-        // --render --stats <cpu>,<gpu>,<avg>,<rpm>[,<room>]: the hero values come from the argument (tests only)
+        // --render --stats <cpu>,<gpu>,<cpu watts>,<rpm>[,<room>]: the hero values come from the argument (tests only)
         public static string RenderStats;
         // every text the chart drew (AddLabel), with its box, for the FANCURVE_CHART_LAYOUT ".texts.json" dump
         readonly List<(string Text, Rect Box)> chartTexts = new List<(string Text, Rect Box)>();
+        // the chart PlotCurve is drawing now (the Curve chart, a Fan curves chart, the Settings > Fans header chart), its
+        // layout dump base and the lines a label keeps off (the curve's segments, the "now" line)
+        Canvas plotCanvas; string plotDump;
+        readonly List<(Point A, Point B)> plotSegs = new List<(Point A, Point B)>();
+        Canvas PlotCanvas => plotCanvas ?? chart;
         bool startupSync, entered;
         readonly bool liveConfig;
         Dictionary<string, string> loadedTexts = new Dictionary<string, string>();
@@ -232,6 +247,7 @@ namespace FanCurveApp
             if (headless) return;
             Loaded += (s, e) => Entrance();
             BuildTray();
+            RegisterProfileHotkey();
             if (Application.Current != null) Application.Current.SessionEnding += (s, e) => ExitApp();
             timer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(3) };
             timer.Tick += (s, e) => { tick++; RefreshLogs(); if (IsVisible || tick % 5 == 0) RefreshState(); };
@@ -1075,26 +1091,27 @@ namespace FanCurveApp
             frBtn.Click += (s, e) => { if (settingsEx != null) { settingsEx.IsExpanded = true; settingsEx.BringIntoView(); } citySearch.Focus(); };
             firstRunBox.Children.Add(frText); firstRunBox.Children.Add(frBtn);
 
-            // the stat cards show only what drives the fan: CPU, GPU, Avg (the value the curve reads) and Fan lead (the
+            // the stat cards: CPU, GPU, CPU power (package watts, when the fan task reports it) and Fan lead (the
             // primary row, larger numbers); Room (est.) (the indoor estimate that sets the floor) is its own group with its
             // detail caption (the outdoor temp moves it, up to 6 °C by default); equal wrapping columns (StatRow), so nothing overlaps at any width
             var cpuM = StatCard("CPU", GlyphCpu, cpuText, true);
             var gpuM = StatCard("GPU", GlyphGpu, gpuText, true);
-            var avgM = StatCard("Avg", GlyphAvg, avgText, true);
-            ToolTipService.SetToolTip(avgM, "The value the curve reads: the hotter of CPU and GPU, averaged over the last readings (avgSamples).");
+            var powerM = StatCard("CPU power", GlyphPowerW, powerText, true);
+            ToolTipService.SetToolTip(powerM, $"CPU package power from LibreHardwareMonitor (fan-status.json cpuPowerW). Light under {Shown.Watts(Tokens.PowerWarmW)} W, busy {Shown.Watts(Tokens.PowerWarmW)} to {Shown.Watts(Tokens.PowerHotW)} W, heavy {Shown.Watts(Tokens.PowerHotW)} W or more. Hidden when the fan task does not report it.");
+            powerCard = powerM; powerM.Visibility = Visibility.Collapsed;
             var fanM = StatCard("Fan", GlyphFan, rpmText, true);
             legacyFanCard = fanM;
             var roomM = StatCard("Room (est.)", GlyphRoom, roomText, false);
             // all five in one even grid (StatGrid): Room is the same card and dial size as the others and hides with
             // ambGroup (the Room-temp floor off) without leaving a gap; its detail caption (ambGroup) is in Settings
             roomM.SetBinding(VisibilityProperty, new System.Windows.Data.Binding("Visibility") { Source = ambGroup });
-            var primary = StatRow(cpuM, gpuM, avgM, fanM, roomM);
+            var primary = StatRow(cpuM, gpuM, powerM, fanM, roomM);
             primary.Margin = new Thickness(0, 0, 0, Tokens.S4);
             ToolTipService.SetToolTip(roomM, "Room (est.): the indoor estimate the Room-temp floor uses (the script logs it as ambient=indoor X C): your room temp (roomTempC, default 26 °C) moved toward the Open-Meteo outdoor temp by outdoorNudge (default 0.6) of the gap, at most outdoorNudgeMaxC (default 6 °C) either way: outdoor 18.5 °C gives 21.5 °C, 35 °C gives 31.4 °C. Orange above 30 °C.");
             ambText.SetResourceReference(TextBlock.ForegroundProperty, "TextFillColorSecondaryBrush");
             ambText.Margin = new Thickness(0, Tokens.S1, 0, 0);
             ambGroup.Children.Add(ambText);
-            SetStat(cpuText, "-", ""); SetStat(gpuText, "-", ""); SetStat(avgText, "-", ""); SetStat(rpmText, "-", ""); SetStat(roomText, "-", "");
+            SetStat(cpuText, "-", ""); SetStat(gpuText, "-", ""); SetStat(powerText, "-", ""); SetStat(rpmText, "-", ""); SetStat(roomText, "-", "");
 
             // the fan backend (or monitor-only) and, under the CPU source line, the CPU temp driver (PawnIO): its state and,
             // when it is missing or older than the latest release, Install / Update CPU temp driver (the only way it runs)
@@ -1113,6 +1130,8 @@ namespace FanCurveApp
             hero.Padding = new Thickness(Tokens.S5);
             root.Children.Add(hero);
             dash.Children.Add(primary);
+            // v1.2.0: the fan profile (Auto / Quiet / Balanced / Cool / Game / your own), what runs and why, learning
+            dash.Children.Add(BuildProfileCard());
             // v1.1.0: every board fan header and the pump (rpm, role, percent set, source temp) and every temp, from fan-status.json
             dash.Children.Add(BuildFansCards());
 
@@ -1251,6 +1270,7 @@ namespace FanCurveApp
             {
                 new UIElement[] { lede, curveCardEl },
                 new UIElement[] { BuildFansEditor() },
+                new UIElement[] { BuildProfilesEditor() },
                 new UIElement[] { hero, appCardEl, watchSecEl },
                 new UIElement[] { settingsEx },
                 new UIElement[] { drvCard },
@@ -2439,12 +2459,12 @@ namespace FanCurveApp
             double? outC = ok && a.TempC.HasValue ? a.TempC : null;
             double nud = outC.HasValue ? Math.Max(-ip.NudgeMax, Math.Min(ip.NudgeMax, (outC.Value - ip.Room) * ip.Nudge)) : 0;
             var ic = CultureInfo.InvariantCulture;
-            SetStat(roomText, Math.Round(ip.Room + nud, 1).ToString("0.0", ic), "°C");
-            string basis = $"Room (est.) sets the fan floor: your room temp {ip.Room.ToString("0.#", ic)} °C"
+            SetStat(roomText, Shown.Temp(ip.Room + nud), "°C");
+            string basis = $"Room (est.) sets the fan floor: your room temp {Shown.Temp(ip.Room)} °C"
                 + (outC.HasValue ? $", moved {nud.ToString("+0.0;-0.0;0.0", ic)} °C by the outdoor temp" : ", not moved by the outdoor temp");
             ambText.Text = basis + (a == null ? " (no outdoor reading yet: the script writes ambient.json next to the config)"
                 : a.Stale ? $" (the last outdoor reading, {a.Name} {a.At.ToLocalTime():HH:mm}, is over 2 h old)"
-                : outC.HasValue ? $" (outdoor {outC.Value.ToString("0.0", ic)} °C, {a.Name}, updated {a.At.ToLocalTime():HH:mm})"
+                : outC.HasValue ? $" (outdoor {Shown.Temp(outC.Value)} °C, {a.Name}, updated {a.At.ToLocalTime():HH:mm})"
                 : $" (no outdoor temp in the last reading, {a.Name})");
             ApplyBands();
         }
@@ -2720,13 +2740,14 @@ namespace FanCurveApp
             if (v != null) logBackend = v.Source.Backend;
             UpdateFansOff();
             RefreshFans();
+            RefreshProfiles();
             if (logErr != null) { lastText.Text = "Log read failed: " + logErr; return; }
             LastView = v;
             var r = v.Reading;
-            SetStat(cpuText, r == null ? "" : r.Cpu, "°C");
-            SetStat(gpuText, r == null ? "" : r.Gpu, "°C");
-            SetStat(avgText, r == null ? "" : r.Avg, "°C");
-            SetStat(rpmText, r == null ? "" : r.Rpm, "rpm");
+            // every shown number through Shown (temps one decimal, rpm whole): the log carries the sensor's raw float
+            SetStat(cpuText, r == null ? "" : Shown.Temp(r.Cpu), "°C");
+            SetStat(gpuText, r == null ? "" : Shown.Temp(r.Gpu), "°C");
+            SetStat(rpmText, r == null ? "" : Shown.Whole(r.Rpm), "rpm");
             UpdateAmbient();
             if (!liveFixed)
             {
@@ -2738,10 +2759,10 @@ namespace FanCurveApp
             whyText.Text = ""; whyText.Visibility = Visibility.Collapsed;
             DrawChart();
             metaText.Text = r == null ? "No reading in " + v.LogPath + " yet"
-                : r.State == "exit" ? $"The script exited at {r.Time} and left the fan at {r.Rpm} rpm"
-                : r.State == "fallback" ? $"Fallback fan {r.Rpm} rpm at {r.Time}, after repeated errors"
-                : r.State == "monitor" ? $"Monitor only: the curve asks for {r.Target} rpm, nothing was written (logged {r.Time})"
-                : $"Average {r.Avg} °C, logged {r.Time}";
+                : r.State == "exit" ? $"The script exited at {r.Time} and left the fan at {Shown.Whole(r.Rpm)} rpm"
+                : r.State == "fallback" ? $"Fallback fan {Shown.Whole(r.Rpm)} rpm at {r.Time}, after repeated errors"
+                : r.State == "monitor" ? $"Monitor only: the curve asks for {Shown.Whole(r.Target)} rpm, nothing was written (logged {r.Time})"
+                : $"Curve input {Shown.Temp(r.Avg)} °C (the hotter of CPU and GPU, smoothed), logged {r.Time}";
             sourceText.Text = SourceLine(v.Source);
             var cs = v.Source;
             // never a silent fall to GPU only: the source line says so, and a missing PawnIO driver shows its install step
@@ -2751,8 +2772,8 @@ namespace FanCurveApp
             fanCtlText.Text = BackendLine(cs);
 
             firstRunBox.Visibility = !loadedReactive.Location.IsSet && !loadedReactive.Manual.IsSet ? Visibility.Visible : Visibility.Collapsed;
-            lastText.Text = v.LastLine.Length == 0 ? "" : "Last log line: " + NoHumidity(v.LastLine);
-            watchBox.Text = v.Watch.Count == 0 ? "(no cpu watch entries)" : string.Join(Environment.NewLine, v.Watch);
+            lastText.Text = v.LastLine.Length == 0 ? "" : "Last log line: " + Shown.Line(NoHumidity(v.LastLine));
+            watchBox.Text = v.Watch.Count == 0 ? "(no cpu watch entries)" : string.Join(Environment.NewLine, v.Watch.Select(Shown.Line));
         }
 
         // the humidity strip and outdoor= relabel live in LogText (ConfigStore.cs), shared with the --tail CLI
@@ -2771,77 +2792,169 @@ namespace FanCurveApp
             double t0 = Math.Min(30, Math.Floor(pts[0][0] / 10) * 10), t1 = Math.Max(100, Math.Ceiling(pts[pts.Count - 1][0] / 10) * 10);
             double lo = Math.Min((double)ConfigStore.HwMinRpm, pts.Min(p => p[1])), hi = Math.Max((double)ConfigStore.HwMaxRpm, pts.Max(p => p[1]));
             lo = Math.Floor(lo / 500) * 500; hi = Math.Ceiling(hi / 500) * 500; if (hi - lo < 500) hi = lo + 500;
+            var spec = new PlotSpec
+            {
+                Canvas = chart, Dump = LayoutDumpPath, Pts = pts, T0 = t0, T1 = t1, Lo = lo, Hi = hi, Step = hi - lo > 3000 ? 1000 : 500,
+                YTitle = "rpm", XTitle = "Temperature (°C)", Now = liveTemp, Actual = liveRpm, SameWithin = 50,
+            };
+            if (liveRpm is int fr && liveTemp is double now && now >= t0 && now <= t1)
+            {
+                // the curve value at the live temp (as the script reads the curve) and the actual fan rpm, side by side
+                double mnR = ConfigStore.HwMinRpm, mxR = ConfigStore.HwMaxRpm;
+                try { var cur = Current(); if (cur.TryGetValue("$.minRpm", out var a1)) mnR = a1; if (cur.TryGetValue("$.maxRpm", out var a2)) mxR = a2; } catch { }
+                double cv = CurveRpmAt(pts, now, mnR, mxR);
+                Dictionary<string, double> cfgNow = null;
+                try { cfgNow = Current(); } catch { }
+                whyText.Text = WhyCaption(whyLine, fr, (int)Math.Round(cv), cfgNow);
+                whyText.Visibility = whyText.Text.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
+                if (!string.IsNullOrEmpty(LayoutDumpPath)) { try { File.WriteAllText(LayoutDumpPath + ".why.txt", whyText.Text); } catch { } }
+                spec.Curve = cv;
+                spec.ActualText = "fan " + Shown.Whole(fr) + " rpm (actual)";
+                spec.CurveText = "curve " + Shown.Whole(cv) + " rpm";
+                spec.MergedText = "curve " + Shown.Whole(cv) + " / fan " + Shown.Whole(fr) + " rpm";
+            }
+            else if (liveRpm is int fl) spec.LineText = "fan " + Shown.Whole(fl) + " rpm";
+            chartMap = PlotCurve(spec);
+        }
+
+        // one curve chart as every chart in the app draws it (the Curve chart's rpm curve, each Fan curves chart's percent
+        // curve, the Settings > Fans header chart): one copy of the drawing, so the charts never drift apart
+        sealed class PlotSpec
+        {
+            public Canvas Canvas;
+            // the FANCURVE_CHART_LAYOUT dump base for this chart (null: no dump)
+            public string Dump;
+            // the curve as drawn: [temp, value] with the value in the y axis unit (rpm, percent)
+            public List<double[]> Pts;
+            public double T0, T1, Lo, Hi, Step;
+            public string YTitle, XTitle;
+            // the live temp (the "now" line), the actual or set value (the ring and the dashed actual line through it) and
+            // the curve value at the live temp (the curve dot; null = none); one label when the two are within SameWithin
+            public double? Now, Actual, Curve;
+            public double SameWithin;
+            public string ActualText, CurveText, MergedText;
+            // the ring's last label when neither the two labels nor the merged one find a free spot (null = unlabelled then)
+            public string ShortText;
+            // the actual line's label when the live temp is not on the chart (null = no actual line then)
+            public string LineText;
+        }
+
+        // the chart: gridlines with their numbers and the unit title over them, x ticks every 10 °C (20 when tight) with the
+        // axis title on its own row, the dashed "now" line at the live temp with its "now N °C" label in the top margin, the
+        // curve dot and the actual ring on it with their labels, the dashed actual line through the ring (broken around every
+        // label and point number), then the curve with its numbered points on top. Labels keep off the dots, the point
+        // numbers, each other, the curve line and the "now" line. Returns the plot mapping { L, T, pw, ph, t0, t1, lo, hi },
+        // null when the canvas is too small or there is no curve
+        double[] PlotCurve(PlotSpec s)
+        {
+            var cvs = s.Canvas; plotCanvas = cvs; plotDump = s.Dump; plotSegs.Clear();
+            cvs.Children.Clear(); chartTexts.Clear();
+            double w = cvs.ActualWidth, h = cvs.ActualHeight > 0 ? cvs.ActualHeight : cvs.Height;
+            var pts = s.Pts;
+            if (w < 120 || h < 80 || pts == null || pts.Count == 0) return null;
+            var ci = CultureInfo.InvariantCulture;
+            double t0 = s.T0, t1 = s.T1, lo = s.Lo, hi = s.Hi;
             // B holds two rows under the plot: the tick numbers, then the axis title on its own line
             const double L = 48, R = 16, T = 24, B = 44;
             double pw = w - L - R, ph = h - T - B;
             Func<double, double> X = t => L + (t - t0) / (t1 - t0) * pw;
             Func<double, double> Y = r => T + (1 - (r - lo) / (hi - lo)) * ph;
-            chartMap = new double[] { L, T, pw, ph, t0, t1, lo, hi };
-            double step = hi - lo > 3000 ? 1000 : 500;
-            AddLabel("rpm", 0, 0, L - 8, TextAlignment.Right);
-            for (double r = lo; r <= hi + 0.5; r += step)
+            var map = new double[] { L, T, pw, ph, t0, t1, lo, hi };
+            // the unit title one row over the top gridline's number (its box ends where that number's begins)
+            AddLabel(s.YTitle, 0, Math.Min(0, T - 9 - LabelH), L - 8, TextAlignment.Right);
+            for (double r = lo; r <= hi + 0.5; r += s.Step)
             {
                 AddLine(L, Y(r), L + pw, Y(r), "DividerStrokeColorDefaultBrush", false);
-                AddLabel(r.ToString("0", ci), 0, Y(r) - 9, L - 8, TextAlignment.Right);
+                AddLabel(Shown.Whole(r), 0, Y(r) - 9, L - 8, TextAlignment.Right);
             }
             // x ticks: numbers only in 32 px boxes centred on the tick, every 10 °C (every 20 when 10 °C is under 40 px),
             // so neighbours keep a gap at 480 px; the unit goes in an axis title on the row below the ticks, centred
             // under the plot, so it never shares a line with the first or the last tick at any width
             double tStep = pw / ((t1 - t0) / 10) >= 40 ? 10 : 20;
             for (double t = t0; t <= t1 + 0.5; t += tStep)
-                AddLabel(t.ToString("0", ci), X(t) - 16, T + ph + 8, 32, TextAlignment.Center);
-            AddLabel("Temperature (°C)", L + pw / 2 - 70, T + ph + 26, 140, TextAlignment.Center);
-            if (liveTemp is double now && now >= t0 && now <= t1)
+                AddLabel(Shown.Whole(t), X(t) - 16, T + ph + 8, 32, TextAlignment.Center);
+            double xw = Math.Min(pw, Math.Max(140, LabelWidth(s.XTitle) + 2));
+            AddLabel(s.XTitle, L + pw / 2 - xw / 2, T + ph + 26, xw, TextAlignment.Center);
+            // the curve as drawn (flat to both edges): labels keep off its segments
+            var curvePts = new List<Point> { new Point(X(t0), Y(pts[0][1])) };
+            foreach (var p in pts) curvePts.Add(new Point(X(p[0]), Y(p[1])));
+            curvePts.Add(new Point(X(t1), Y(pts[pts.Count - 1][1])));
+            for (int i = 1; i < curvePts.Count; i++) plotSegs.Add((curvePts[i - 1], curvePts[i]));
+            var dots = pts.Select(p => new Point(X(p[0]), Y(p[1]))).ToList();
+            bool nowOn = s.Now is double nv && nv >= t0 && nv <= t1;
+            // the live markers (the set or actual ring, the curve dot): a point number never sits on one; it moves under its
+            // dot when the spot above is taken by a marker (a held header's ring sits right over a point)
+            var markRects = new List<Rect>();
+            if (nowOn && s.Actual is double fa0)
             {
+                markRects.Add(new Rect(X(s.Now.Value) - 9, Y(Math.Max(lo, Math.Min(hi, fa0))) - 9, 18, 18));
+                if (s.Curve is double cv0) markRects.Add(new Rect(X(s.Now.Value) - 6, Y(Math.Max(lo, Math.Min(hi, cv0))) - 6, 12, 12));
+            }
+            Rect NumBox(double x, double y)
+            {
+                var up = new Rect(x - 12, Math.Max(0, y - 26), 24, LabelH);
+                // above, else under, right, left of its dot, else further under; the first that no marker touches
+                foreach (var c in new[] { up, new Rect(x - 12, y + 8, 24, LabelH), new Rect(x + 7, y - LabelH / 2, 24, LabelH), new Rect(x - 31, y - LabelH / 2, 24, LabelH), new Rect(x - 12, y + 16, 24, LabelH), new Rect(x + 11, y - LabelH / 2, 24, LabelH), new Rect(x - 35, y - LabelH / 2, 24, LabelH), new Rect(x + 11, y + 4, 24, LabelH), new Rect(x - 35, y + 4, 24, LabelH) })
+                    if (c.Top >= 0 && c.Bottom <= T + ph && c.Left >= 0 && !markRects.Any(m => m.IntersectsWith(c)) && !OnNow(c)) return c;
+                return up;
+            }
+            // the dashed "now" line never runs through a point number: the number's ink (the middle 12 px of its box) keeps
+            // clear of the line inside the plot
+            bool OnNow(Rect c)
+            {
+                if (!nowOn) return false;
+                double xn = X(s.Now.Value);
+                return xn > c.X + 5 && xn < c.X + 19 && c.Bottom > T;
+            }
+            var nums = pts.Select(p => NumBox(X(p[0]), Y(p[1]))).ToList();
+            // the markers are drawn over the curve points (a curve dot under a point stays visible)
+            var front = new List<UIElement>();
+            if (nowOn)
+            {
+                double now = s.Now.Value;
                 AddLine(X(now), T, X(now), T + ph, "TextFillColorSecondaryBrush", true);
+                plotSegs.Add((new Point(X(now), T), new Point(X(now), T + ph)));
                 // "now N °C" in the top margin beside its line, never on a point number (a dot near the top has its number at y 0)
-                string nowText = "now " + now.ToString("0", ci) + " °C";
-                var nowBox = NowLabelBox(X(now), LabelWidth(nowText) + 2, L, pw, pts.Select(p => new Rect(X(p[0]) - 12, Math.Max(0, Y(p[1]) - 26), 24, LabelH)).ToList());
+                string nowText = "now " + Shown.TempC(now);
+                var nowBox = NowLabelBox(X(now), LabelWidth(nowText) + 2, L, pw, nums);
                 AddLabel(nowText, nowBox.Left, 0, nowBox.Width, TextAlignment.Left);
-                if (liveRpm is int fr && pts.Count > 0)
+                if (s.Actual is double fr)
                 {
-                    // the curve value at the live temp (as the script reads the curve) and the actual fan rpm, side by side
-                    double mnR = ConfigStore.HwMinRpm, mxR = ConfigStore.HwMaxRpm;
-                    try { var cur = Current(); if (cur.TryGetValue("$.minRpm", out var a1)) mnR = a1; if (cur.TryGetValue("$.maxRpm", out var a2)) mxR = a2; } catch { }
-                    double cv = CurveRpmAt(pts, now, mnR, mxR);
-                    Dictionary<string, double> cfgNow = null;
-                    try { cfgNow = Current(); } catch { }
-                    whyText.Text = WhyCaption(whyLine, fr, (int)Math.Round(cv), cfgNow);
-                    whyText.Visibility = whyText.Text.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
-                    if (!string.IsNullOrEmpty(LayoutDumpPath)) { try { File.WriteAllText(LayoutDumpPath + ".why.txt", whyText.Text); } catch { } }
-                    double yc = Y(Math.Max(lo, Math.Min(hi, cv))), ya = Y(Math.Max(lo, Math.Min(hi, fr)));
-                    var cdot = new SH.Ellipse { Width = 10, Height = 10 };
-                    cdot.SetResourceReference(SH.Shape.FillProperty, "TextFillColorSecondaryBrush");
-                    Canvas.SetLeft(cdot, X(now) - 5); Canvas.SetTop(cdot, yc - 5); chart.Children.Add(cdot);
+                    double ya = Y(Math.Max(lo, Math.Min(hi, fr)));
+                    var marks = new List<(string, double, double)> { (s.ActualText, ya, 8) };
+                    if (s.Curve is double cv)
+                    {
+                        double yc = Y(Math.Max(lo, Math.Min(hi, cv)));
+                        // on a curve point the curve dot shrinks to 6 px so the point's own dot still shows around it
+                        double cd = dots.Any(d => Math.Abs(d.X - X(now)) < 9 && Math.Abs(d.Y - yc) < 9) ? 6 : 10;
+                        var cdot = new SH.Ellipse { Width = cd, Height = cd };
+                        cdot.SetResourceReference(SH.Shape.FillProperty, "TextFillColorSecondaryBrush");
+                        Canvas.SetLeft(cdot, X(now) - cd / 2); Canvas.SetTop(cdot, yc - cd / 2); cvs.Children.Add(cdot); front.Add(cdot);
+                        if (Math.Abs(fr - cv) >= s.SameWithin) marks.Add((s.CurveText, yc, 5));
+                    }
                     var act = new SH.Ellipse { Width = 16, Height = 16, StrokeThickness = 3, Fill = System.Windows.Media.Brushes.Transparent };
                     act.SetResourceReference(SH.Shape.StrokeProperty, "SystemFillColorCautionBrush");
-                    Canvas.SetLeft(act, X(now) - 8); Canvas.SetTop(act, ya - 8); chart.Children.Add(act);
-                    bool same = Math.Abs(fr - cv) < 50;
-                    string fanText = "fan " + fr.ToString("0", ci) + " rpm (actual)";
-                    // the fan line (current fan rpm) runs through the fan ring; its label is the fan marker's label, and the
-                    // line breaks around every label and point number it would cross
-                    var fanBoxes = PlaceMarkerLabels(X(now), nowBox, L, T, pw, ph, pts.Select(p => new Point(X(p[0]), Y(p[1]))).ToList(), same
-                        ? new List<(string, double, double)> { (fanText, ya, 8) }
-                        : new List<(string, double, double)> { (fanText, ya, 8), ("curve " + cv.ToString("0", ci) + " rpm", yc, 5) },
-                        "curve " + cv.ToString("0", ci) + " / fan " + fr.ToString("0", ci) + " rpm");
-                    DrawFanLine(ya, L, pw, fanBoxes.Concat(pts.Select(p => new Rect(X(p[0]) - 12, Math.Max(0, Y(p[1]) - 26), 24, LabelH))), fanBoxes.Count > 0 ? fanBoxes[0] : (Rect?)null);
+                    Canvas.SetLeft(act, X(now) - 8); Canvas.SetTop(act, ya - 8); cvs.Children.Add(act); front.Add(act);
+                    // the actual line runs through the ring; its label is the ring's label, and the line breaks around
+                    // every label and point number it would cross
+                    var fanBoxes = PlaceMarkerLabels(X(now), nowBox, L, T, pw, ph, dots, marks, s.MergedText ?? s.ActualText, nums, s.ShortText);
+                    if (fanBoxes.Count == 0 && s.ShortText != null)
+                        fanBoxes = PlaceMarkerLabels(X(now), nowBox, L, T, pw, ph, dots, new List<(string, double, double)> { (s.ShortText, ya, 8) }, s.ShortText, nums);
+                    DrawFanLine(ya, L, pw, fanBoxes.Concat(nums), fanBoxes.Count > 0 ? fanBoxes[0] : (Rect?)null);
                 }
             }
-            // the current fan rpm (the final value of the last log line) as a dashed line across the whole plot, drawn
-            // whenever it is known; with no live temp on the chart it is labelled "fan N rpm" at a free end of the line
-            if (liveRpm is int fl && !(liveTemp is double ntx && ntx >= t0 && ntx <= t1 && pts.Count > 0))
+            // the actual value as a dashed line across the whole plot whenever it is known; with no live temp on the chart
+            // it is labelled at a free end of the line
+            if (s.Actual is double fl && !nowOn && s.LineText != null)
             {
                 double yl = Y(Math.Max(lo, Math.Min(hi, fl)));
-                var dl = pts.Select(p => new Point(X(p[0]), Y(p[1]))).ToList();
-                var lb = PlaceFanLineLabel("fan " + fl.ToString("0", ci) + " rpm", yl, L, T, pw, ph, dl);
-                DrawFanLine(yl, L, pw, dl.Select(d => new Rect(d.X - 12, Math.Max(0, d.Y - 26), 24, LabelH)).Concat(lb.IsEmpty ? new Rect[0] : new[] { lb }), lb.IsEmpty ? (Rect?)null : lb);
+                var lb = PlaceFanLineLabel(s.LineText, yl, L, T, pw, ph, dots);
+                DrawFanLine(yl, L, pw, nums.Concat(lb.IsEmpty ? new Rect[0] : new[] { lb }), lb.IsEmpty ? (Rect?)null : lb);
             }
             var line = new SH.Polyline { StrokeThickness = 2.5, StrokeLineJoin = PenLineJoin.Round };
             line.SetResourceReference(SH.Shape.StrokeProperty, "AccentFillColorDefaultBrush");
-            line.Points.Add(new Point(X(t0), Y(pts[0][1])));
-            foreach (var p in pts) line.Points.Add(new Point(X(p[0]), Y(p[1])));
-            line.Points.Add(new Point(X(t1), Y(pts[pts.Count - 1][1])));
-            chart.Children.Add(line);
+            foreach (var p in curvePts) line.Points.Add(p);
+            cvs.Children.Add(line);
             for (int i = 0; i < pts.Count; i++)
             {
                 double x = X(pts[i][0]), y = Y(pts[i][1]);
@@ -2849,22 +2962,29 @@ namespace FanCurveApp
                 dot.SetResourceReference(SH.Shape.FillProperty, "AccentFillColorDefaultBrush");
                 dot.SetResourceReference(SH.Shape.StrokeProperty, "SolidBackgroundFillColorBaseBrush");
                 Canvas.SetLeft(dot, x - 6); Canvas.SetTop(dot, y - 6);
-                chart.Children.Add(dot);
-                AddLabel((i + 1).ToString(ci), x - 12, Math.Max(0, y - 26), 24, TextAlignment.Center);
+                cvs.Children.Add(dot);
+                // the number's box is its measured width (1 px each side), centred over the dot: two points a few degrees
+                // apart keep their numbers apart (the label obstacles still keep the full 24 px around each number)
+                string num = (i + 1).ToString(ci); double nw = LabelWidth(num) - 2;
+                AddLabel(num, nums[i].Left + 12 - nw / 2, nums[i].Top, nw, TextAlignment.Center);
             }
+            foreach (var el in front) { cvs.Children.Remove(el); cvs.Children.Add(el); }
             // tests: every drawn text (axis labels, point numbers, "now", marker and fan-line labels) with its box, the
-            // plot and the curve dots, for the headless overlap probe
-            if (string.IsNullOrEmpty(LayoutDumpPath)) return;
+            // plot, the curve dots and the curve line, for the headless overlap probe
+            if (string.IsNullOrEmpty(s.Dump)) return map;
             try
             {
-                File.WriteAllText(LayoutDumpPath + ".texts.json", System.Text.Json.JsonSerializer.Serialize(new
+                File.WriteAllText(s.Dump + ".texts.json", System.Text.Json.JsonSerializer.Serialize(new
                 {
                     plot = new[] { L, T, pw, ph },
                     texts = chartTexts.Select(c => new { text = c.Text, box = new[] { c.Box.X, c.Box.Y, c.Box.Width, c.Box.Height } }).ToList(),
-                    dots = pts.Select(p => new[] { X(p[0]), Y(p[1]) }).ToList()
+                    dots = dots.Select(d => new[] { d.X, d.Y }).ToList(),
+                    line = curvePts.Select(d => new[] { d.X, d.Y }).ToList(),
+                    now = nowOn ? X(s.Now.Value) : (double?)null
                 }));
             }
             catch { }
+            return map;
         }
 
         // the caption under the chart ("Why the fan is not on the curve: ..."): fan = the actual rpm the chart's fan marker
@@ -2909,7 +3029,7 @@ namespace FanCurveApp
                 held = (int)Num(ct, curve); boost = (int)Num(Tok(line, "boost"), 0);
                 int floor = (int)Num(Tok(line, "floor"), 0);
                 step = Cf("$.rampDownStep", 100); every = Cf("$.rampDownEverySec", 15); poll = Cf("$.intervalSec", 3);
-                hc = Cf("$.hysteresisC", 3).ToString("0.#", ic);
+                hc = Shown.Temp(Cf("$.hysteresisC", 3));
                 var lm = System.Text.RegularExpressions.Regex.Match(line, @"up to (\d+) s more");
                 left = held > curve ? (lm.Success ? Num(lm.Groups[1].Value, 0) : Cf("$.hysteresisHoldSec", 60)) : 0;
                 var rm = System.Text.RegularExpressions.Regex.Match(line, @"(?:^|\s)ramp=(.*?) final=");
@@ -2936,18 +3056,18 @@ namespace FanCurveApp
                 return t;
             }
             string ab = approx ? "about " : "";
-            string F(double v) => v.ToString("0.#", ic);
+            string F(double v) => Shown.Short(v);
             var parts = new List<string>();
             bool down = boost == 0 && fan > settle;
             double eta = Eta(hl, rampOn);
             if (boost > 0) parts.Add($"boost: temp rising fast, +{boost} rpm");
             if (down && hl > 0 && eta > Eta(0, rampOn))
-                parts.Add($"hysteresis: the curve step stays at {held} rpm (the curve at this temp is {curve} rpm) for {ab}{Math.Ceiling(hl).ToString("0", ic)} s more"
+                parts.Add($"hysteresis: the curve step stays at {held} rpm (the curve at this temp is {curve} rpm) for {ab}{Shown.Whole(Math.Ceiling(hl))} s more"
                     + (string.IsNullOrEmpty(hc) ? "" : $" (temp within {hc} °C of the last step)"));
             // the room floor or target mode also when the fan already sits on it (fan = settle, nothing left to ramp down): a
             // hold of the same step changes nothing then, so the floor is the reason named (fan 3000, floor 3000, curve 2800)
             if (boost == 0 && settle > curve && fan >= settle) parts.Add($"the room floor or target mode keeps it at {settle} rpm, {settle - curve} over the curve");
-            if (down && rampOn && eta > Eta(hl, false)) parts.Add($"slow ramp-down: easing down from {fan} rpm, -{F(step)} rpm every {F(every)} s");
+            if (down && rampOn && eta > Eta(hl, false)) parts.Add($"slow ramp-down: easing down from {fan} rpm, -{Shown.Rpm(step)} rpm every {F(every)} s");
             if (down)
             {
                 double e = Math.Ceiling(eta / poll - 1e-9) * poll;
@@ -2979,7 +3099,7 @@ namespace FanCurveApp
             return Math.Max(minRpm, Math.Min(maxRpm, r));
         }
 
-        // the severity of each hero value: one scale for CPU, GPU and Avg from the saved curve (the one the script reads):
+        // the severity of each hero value: one scale for CPU and GPU from the saved curve (the one the script reads):
         // Cool below curve point 1's temp, Warm from it up to the temp where the curve reaches max fan, Hot at or above that;
         // Fan by its share of max rpm on the same bands (at or below point 1's rpm, the curve's floor where an idle fan sits,
         // so Cool is reachable; above it up to max fan; at max fan); Room (est.) neutral
@@ -3037,6 +3157,9 @@ namespace FanCurveApp
             public const double TargetMin = 32, SegmentedMax = 360;
             // CP-31 dials: diameter of the primary and the other stat dials, arc width; room dial range (HOW-TO-TUNE roomTempC)
             public const double DialStat = 72, DialStroke = 6, DialRoomMinC = 10, DialRoomMaxC = 40;
+            // the CPU power card (v1.1.1): band edges in watts (light under PowerWarmW, busy up to PowerHotW, heavy from it)
+            // and its dial range 0..DialPowerMaxW
+            public const double PowerWarmW = 45, PowerHotW = 100, DialPowerMaxW = 150;
             // card.min: the narrowest stat card; StatGrid picks its even column count from it (app/DESIGN.md, Layout)
             public const double CardMin = 140;
             // the Settings panel (Z-22): 40% of the page, never under 320 or over 440; the dashboard keeps dash.min beside a
@@ -3089,8 +3212,8 @@ namespace FanCurveApp
             {
                 var txt = StatText(kv.Key) ?? "";
                 var name = statCards.FirstOrDefault(s => s.Value == kv.Key).Name ?? "";
-                bool rpm = txt.Contains("rpm"), room = name.StartsWith("Room", StringComparison.OrdinalIgnoreCase);
-                double lo = rpm ? ConfigStore.HwMinRpm : room ? Tokens.DialRoomMinC : tf.Min, hi = rpm ? ConfigStore.HwMaxRpm : room ? Tokens.DialRoomMaxC : tf.Max;
+                bool rpm = txt.Contains("rpm"), room = name.StartsWith("Room", StringComparison.OrdinalIgnoreCase), watts = kv.Key == powerText;
+                double lo = rpm ? ConfigStore.HwMinRpm : room ? Tokens.DialRoomMinC : watts ? 0 : tf.Min, hi = rpm ? ConfigStore.HwMaxRpm : room ? Tokens.DialRoomMaxC : watts ? Tokens.DialPowerMaxW : tf.Max;
                 double f = StatNumber(kv.Key) is double v && hi > lo ? (v - lo) / (hi - lo) : 0;
                 kv.Value.Arc.Data = ArcGeometry(kv.Value.D, f);
             }
@@ -3189,6 +3312,79 @@ namespace FanCurveApp
 
         void ApplyBands()
         {
+            ApplyGaugeBands();
+            // the Temperatures card and the Fans rows wear the same bands (RepaintTemps, MainWindow.Fans.cs)
+            RepaintTemps(renderDark ?? WindowThemeDark());
+        }
+
+        // the gauges' temperature scale, read once per refresh: curve mode (warm = curve point 1's temp, hot = the temp
+        // where the curve reaches max fan) or target mode (the CPU and GPU targets and their hold margin)
+        internal sealed class TempScale { public bool Curve, Target; public double Warm, Hot, CpuTarget, GpuTarget, Margin; }
+        TempScale GaugeScale()
+        {
+            var s = new TempScale();
+            List<double[]> pts = null; double mn = ConfigStore.HwMinRpm, mx = ConfigStore.HwMaxRpm;
+            try
+            {
+                pts = ConfigStore.CurveOf(loaded);
+                if (loaded.TryGetValue("$.minRpm", out var a)) mn = a;
+                if (loaded.TryGetValue("$.maxRpm", out var b)) mx = b;
+            }
+            catch { pts = null; }
+            s.Curve = pts != null && pts.Count > 0;
+            if (s.Curve) { s.Warm = pts[0][0]; s.Hot = HotTempC(pts, mn, mx); }
+            var dp = DriveParams(cfgPath);
+            s.Target = dp.Target; s.CpuTarget = dp.CpuTarget; s.GpuTarget = dp.GpuTarget; s.Margin = dp.Margin;
+            return s;
+        }
+
+        // the gauges' temperature band and its words, one function for the CPU and GPU gauges and every CPU or GPU
+        // reading in the Temperatures card and the Fans rows (kind "cpu", "gpu"): target mode = over the target
+        // Hot, under target - margin Cool, between At target; curve mode =
+        // TempBand on the curve's warm and hot temps
+        internal static (Band Band, string Cue) GaugeTempBand(TempScale s, string kind, double? v)
+        {
+            if (!v.HasValue) return (Band.None, "No reading");
+            if (s.Target)
+            {
+                double tgt = kind == "gpu" ? s.GpuTarget : s.CpuTarget, lo = tgt - s.Margin;
+                string ts = Shown.Temp(tgt), ls = Shown.Temp(lo);
+                var b = v.Value > tgt ? Band.Hot : v.Value < lo ? Band.Cool : Band.Warm;
+                return (b, b == Band.Cool ? $"Cool, under {ls} °C" : b == Band.Warm ? $"At target, {ls} to {ts} °C" : $"Hot, over {ts} °C target");
+            }
+            if (!s.Curve) return (Band.None, "No curve to compare");
+            return BandWords(TempBand(v.Value, s.Warm, s.Hot), s.Warm, s.Hot);
+        }
+
+        // the words of a warm / hot band: "Cool, under W °C", "Warm, W to H °C", "Hot, H °C or more"
+        internal static (Band Band, string Cue) BandWords(Band b, double warm, double hot)
+        {
+            string ws = Shown.Temp(warm), hs = Shown.Temp(hot);
+            return (b, b == Band.Cool ? $"Cool, under {ws} °C" : b == Band.Warm ? $"Warm, {ws} to {hs} °C" : b == Band.Hot ? $"Hot, {hs} °C or more" : "No reading");
+        }
+
+        // the CPU power card's band: package watts against one table (Tokens.PowerWarmW, PowerHotW), colour plus a word
+        internal static (Band Band, string Cue) PowerBand(double? w)
+        {
+            if (!w.HasValue) return (Band.None, "No reading");
+            string ws = Shown.Watts(Tokens.PowerWarmW), hs = Shown.Watts(Tokens.PowerHotW);
+            return w.Value >= Tokens.PowerHotW ? (Band.Hot, $"Heavy, {hs} W or more")
+                : w.Value >= Tokens.PowerWarmW ? (Band.Warm, $"Busy, {ws} to {hs} W") : (Band.Cool, $"Light, under {ws} W");
+        }
+
+        // the CPU power card from the fan task's status (or --render --stats): its number, its band, shown only with a reading
+        void UpdatePowerStat()
+        {
+            double? w = powerOverride ?? fanStatus?.CpuPowerW;
+            SetStat(powerText, w.HasValue ? Shown.Watts(w.Value) : "", "W");
+            if (powerCard != null) powerCard.Visibility = w.HasValue ? Visibility.Visible : Visibility.Collapsed;
+            var (band, cue) = PowerBand(w);
+            SetBand(powerText, band, renderDark ?? WindowThemeDark(), cue);
+            UpdateDials();
+        }
+
+        void ApplyGaugeBands()
+        {
             bool dark = renderDark ?? WindowThemeDark();
             // a headless render applies them after its window theme is set (Render), never before it
             if (renderDark == null) ApplyThemeTokens(dark);
@@ -3204,47 +3400,45 @@ namespace FanCurveApp
             bool curve = pts != null && pts.Count > 0;
             var ic = CultureInfo.InvariantCulture;
             double warm = curve ? pts[0][0] : 0, hot = curve ? HotTempC(pts, mn, mx) : 0, rpm1 = curve ? CurveRpmAt(pts, warm, mn, mx) : 0;
-            string ws = warm.ToString("0.#", ic), hs = hot.ToString("0.#", ic);
+            string ws = Shown.Temp(warm), hs = Shown.Temp(hot);
             var dp = DriveParams(cfgPath);
             if (dp.Target)
             {
                 // target mode: the fan follows the CPU and GPU temp targets (above a target it steps up, under target - margin
-                // it steps down, inside the margin it holds); the curve is only the floor, so Avg and Fan get no curve band
-                foreach (var (t, tgt) in new[] { (cpuText, dp.CpuTarget), (gpuText, dp.GpuTarget) })
+                // it steps down, inside the margin it holds); the curve is only the floor, so Fan gets no curve band
+                var gs = GaugeScale();
+                SetBand(powerText, PowerBand(StatNumber(powerText)).Band, dark, PowerBand(StatNumber(powerText)).Cue);
+                foreach (var (t, kind) in new[] { (cpuText, "cpu"), (gpuText, "gpu") })
                 {
-                    var v = StatNumber(t); double lo = tgt - dp.Margin;
-                    string ts = tgt.ToString("0.#", ic), ls = lo.ToString("0.#", ic);
-                    var band = !v.HasValue ? Band.None : v.Value > tgt ? Band.Hot : v.Value < lo ? Band.Cool : Band.Warm;
-                    SetBand(t, band, dark, band == Band.Cool ? $"Cool, under {ls} °C" : band == Band.Warm ? $"At target, {ls} to {ts} °C"
-                        : band == Band.Hot ? $"Hot, over {ts} °C target" : "No reading");
+                    var (band, cue) = GaugeTempBand(gs, kind, StatNumber(t));
+                    SetBand(t, band, dark, cue);
                 }
-                SetBand(avgText, Band.None, dark, StatNumber(avgText).HasValue ? "Target mode: floor only" : "No reading");
                 var tr = StatNumber(rpmText);
                 var tfb = tr.HasValue && tr.Value >= mx ? Band.Hot : Band.None;
                 SetBand(rpmText, tfb, dark, tfb == Band.Hot ? "Max fan" : tr.HasValue ? "Target mode: no curve band" : "No reading");
                 var trm = StatNumber(roomText);
                 var trb = trm.HasValue && trm.Value > RoomWarmC ? Band.Warm : Band.None;
-                SetBand(roomText, trb, dark, trb == Band.Warm ? "Warm, over 30 °C" : trm.HasValue ? "Normal, 30 °C or less" : "No reading");
+                SetBand(roomText, trb, dark, trb == Band.Warm ? $"Warm, over {Shown.TempC(RoomWarmC)}" : trm.HasValue ? $"Normal, {Shown.TempC(RoomWarmC)} or less" : "No reading");
                 return;
             }
-            foreach (var t in new[] { cpuText, gpuText, avgText })
+            var cs = new TempScale { Curve = curve, Warm = warm, Hot = hot };
+            SetBand(powerText, PowerBand(StatNumber(powerText)).Band, dark, PowerBand(StatNumber(powerText)).Cue);
+            foreach (var (t, kind) in new[] { (cpuText, "cpu"), (gpuText, "gpu") })
             {
-                var v = StatNumber(t);
-                var band = v.HasValue && curve ? TempBand(v.Value, warm, hot) : Band.None;
-                SetBand(t, band, dark, band == Band.Cool ? $"Cool, under {ws} °C" : band == Band.Warm ? $"Warm, {ws} to {hs} °C"
-                    : band == Band.Hot ? $"Hot, {hs} °C or more" : v.HasValue ? "No curve to compare" : "No reading");
+                var (band, cue) = GaugeTempBand(cs, kind, StatNumber(t));
+                SetBand(t, band, dark, cue);
             }
             var r = StatNumber(rpmText);
             var fb = r.HasValue && curve ? FanBand(r.Value, rpm1, mx) : Band.None;
-            string p1 = mx > 0 ? Math.Round(rpm1 * 100 / mx).ToString("0", ic) : "0";
+            string p1 = mx > 0 ? Shown.Whole(rpm1 * 100 / mx) : "0";
             // the % the word names is the fan's own rpm / max fan (4000 of 5000 = 80%); the idle point's share (point 1's
             // rpm / max fan) is the band edge, named as such (v1.0.1 showed only the edge: "Mid, over 52% of max" at 80%)
-            string pf = r.HasValue && mx > 0 ? Math.Round((double)r.Value * 100 / mx).ToString("0", ic) : "0";
+            string pf = r.HasValue && mx > 0 ? Shown.Whole((double)r.Value * 100 / mx) : "0";
             SetBand(rpmText, fb, dark, fb == Band.Cool ? $"Low, {pf}% of max (idle {p1}%)" : fb == Band.Warm ? $"Mid, {pf}% of max (idle {p1}%)"
                 : fb == Band.Hot ? "Max fan" : r.HasValue ? "No curve to compare" : "No reading");
             var rm = StatNumber(roomText);
             var rb = rm.HasValue && rm.Value > RoomWarmC ? Band.Warm : Band.None;
-            SetBand(roomText, rb, dark, rb == Band.Warm ? "Warm, over 30 °C" : rm.HasValue ? "Normal, 30 °C or less" : "No reading");
+            SetBand(roomText, rb, dark, rb == Band.Warm ? $"Warm, over {Shown.TempC(RoomWarmC)}" : rm.HasValue ? $"Normal, {Shown.TempC(RoomWarmC)} or less" : "No reading");
         }
 
         void SetBand(TextBlock value, Band band, bool dark, string cue)
@@ -3350,12 +3544,22 @@ namespace FanCurveApp
             return true;
         }
 
+        // true when segment a-b and segment c-d cross or touch (a leader against a curve segment)
+        public static bool SegsCross(Point a, Point b, Point c, Point d)
+        {
+            static double O(Point p, Point q, Point r) => (q.X - p.X) * (r.Y - p.Y) - (q.Y - p.Y) * (r.X - p.X);
+            static bool On(Point p, Point q, Point r) => Math.Min(p.X, q.X) - 0.01 <= r.X && r.X <= Math.Max(p.X, q.X) + 0.01 && Math.Min(p.Y, q.Y) - 0.01 <= r.Y && r.Y <= Math.Max(p.Y, q.Y) + 0.01;
+            double o1 = O(a, b, c), o2 = O(a, b, d), o3 = O(c, d, a), o4 = O(c, d, b);
+            if (((o1 > 0 && o2 < 0) || (o1 < 0 && o2 > 0)) && ((o3 > 0 && o4 < 0) || (o3 < 0 && o4 > 0))) return true;
+            return (o1 == 0 && On(a, b, c)) || (o2 == 0 && On(a, b, d)) || (o3 == 0 && On(c, d, a)) || (o4 == 0 && On(c, d, b));
+        }
+
         // the text width of a chart label as AddLabel draws it (12 px, tabular figures, the chart's font)
         double LabelWidth(string s)
         {
             var t = new TextBlock { Text = s, FontSize = Tokens.TextDense };
             System.Windows.Documents.Typography.SetNumeralAlignment(t, FontNumeralAlignment.Tabular);
-            t.FontFamily = (FontFamily)chart.GetValue(System.Windows.Documents.TextElement.FontFamilyProperty);
+            t.FontFamily = (FontFamily)PlotCanvas.GetValue(System.Windows.Documents.TextElement.FontFamilyProperty);
             t.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
             return Math.Ceiling(t.DesiredSize.Width) + 4;
         }
@@ -3371,7 +3575,7 @@ namespace FanCurveApp
         // curve) and is drawn from there; it still crosses no dot, no text and no label from the marker's centre. When
         // even that finds nothing the markers stay unlabelled (the Fan card in the header still shows the rpm).
         // A label never sits on a dot, a text, a marker or a leader.
-        List<Rect> PlaceMarkerLabels(double mx, Rect nowBox, double L, double T, double pw, double ph, List<Point> dots, List<(string Text, double My, double R)> marks, string merged)
+        List<Rect> PlaceMarkerLabels(double mx, Rect nowBox, double L, double T, double pw, double ph, List<Point> dots, List<(string Text, double My, double R)> marks, string merged, IList<Rect> numBoxes = null, string shortSet = null)
         {
             Rect MarkBox(int k) => new Rect(mx - marks[k].R - 1, marks[k].My - marks[k].R - 1, 2 * marks[k].R + 2, 2 * marks[k].R + 2);
             bool Hit(Rect a, Rect b) => a.Left < b.Right && b.Left < a.Right && a.Top < b.Bottom && b.Top < a.Bottom;
@@ -3381,14 +3585,21 @@ namespace FanCurveApp
             // the "now" label grown 2 px down: a label is drawn 1 px above its box, so one right under "now" keeps clear of it
             keepOff.Add(new Rect(nowBox.X, nowBox.Y, nowBox.Width, nowBox.Height + 2));
             for (int k = 0; k < marks.Count; k++) keepOff.Add(MarkBox(k));
+            // a point number moved under its dot (NumBox) is kept off too
+            if (numBoxes != null) foreach (var nb in numBoxes) keepOff.Add(nb);
             // a leader keeps off every text: the point numbers, "now" and the labels placed before it
             var texts = new List<Rect> { nowBox };
             foreach (var d in dots) texts.Add(new Rect(d.X - 12, Math.Max(0, d.Y - 26), 24, LabelH));
+            if (numBoxes != null) foreach (var nb in numBoxes) texts.Add(nb);
             double Dist(Rect c, double my)
             {
                 double dx = Math.Max(0, Math.Max(c.Left - mx, mx - c.Right)), dy = Math.Max(0, Math.Max(c.Top - my, my - c.Bottom));
                 return Math.Sqrt(dx * dx + dy * dy);
             }
+            // v1.1.1 (gate note 1): marks[0] is the set (actual) line, drawn across the whole plot: a label of its own just
+            // above or under it anywhere along it sits next to its line (the vertical distance only), so it never needs a
+            // leader; the curve dot's label (and a merged one) measures to its marker
+            double LineDist(Rect c, int k, bool single) => single && k == 0 ? Math.Max(0, Math.Max(c.Top - marks[0].My, marks[0].My - c.Bottom)) : Dist(c, marks[k].My);
             Point LeaderEnd(Rect c, double my) => new Point(Math.Max(c.Left, Math.Min(c.Right, mx)), Math.Max(c.Top, Math.Min(c.Bottom, my)));
             // the leader from marker k to box c crosses no dot (one within 4 px of its start excepted), no text, no placed
             // label and no other marker; a start inside another marker or a number text has no clear leader
@@ -3410,6 +3621,15 @@ namespace FanCurveApp
                 foreach (var p in boxes) if (SegHitsRect(a, e, p)) return false;
                 var s = rim ? Rim(k, e) : a;
                 for (int j = 0; j < marks.Count; j++) if (j != k && SegHitsRect(s, e, MarkBox(j))) return false;
+                // v1.1.1 (gate notes 1, 2): a leader never crosses the curve (counted from where it leaves its own marker:
+                // the curve dot sits on the curve) and never runs up or down the "now" line, where it would read as that line
+                if (Math.Abs(e.X - a.X) < Math.Max(4, Math.Abs(e.Y - a.Y) / 4)) return false;
+                var r0 = Rim(k, e);
+                foreach (var sg in plotSegs)
+                {
+                    if (Math.Abs(sg.A.X - mx) < 0.5 && Math.Abs(sg.B.X - mx) < 0.5) continue;
+                    if (SegsCross(r0, e, sg.A, sg.B)) return false;
+                }
                 return true;
             }
             // one plan: each item (text, the markers it may name) takes a free box within 24 px of one of its markers,
@@ -3421,13 +3641,31 @@ namespace FanCurveApp
                 foreach (var it in items)
                 {
                     double w = LabelWidth(it.Text);
+                    bool single = it.Of.Length == 1;
                     var boxes = placed.Select(p => p.Box).ToList();
                     bool Free(Rect c)
                     {
                         if (c.Left < L || c.Right > L + pw || c.Top < 0 || c.Bottom > T + ph) return false;
-                        foreach (var o in keepOff) if (Hit(c, o)) return false;
+                        // a label is drawn 1 px above its box: the checks below hold for the drawn text too
+                        var cd = new Rect(c.X, c.Y - 1, c.Width, c.Height + 1);
+                        foreach (var o in keepOff) if (Hit(cd, o)) return false;
+                        foreach (var l in plotSegs) if (SegHitsRect(l.A, l.B, cd)) return false;
                         foreach (var b in boxes) { var gb = b; gb.Inflate(2, 1); if (Hit(c, gb)) return false; }
                         foreach (var l in legs) if (SegHitsRect(l.A, l.B, c)) return false;
+                        foreach (var l in plotSegs) if (SegHitsRect(l.A, l.B, c)) return false;
+                        // a label beside its marker (no leader) reads as that marker's: its middle is nearer its marker's y
+                        // than any other marker's; and a curve label never straddles the actual or set line (marks[0],
+                        // drawn across the plot)
+                        if (it.Of.Length == 1)
+                        {
+                            int own = it.Of[0]; double cy = c.Top + c.Height / 2; bool beside = LineDist(c, own, true) <= LabelNear;
+                            for (int j = 0; j < marks.Count; j++)
+                            {
+                                if (j == own) continue;
+                                if (beside && Math.Abs(cy - marks[j].My) < Math.Abs(cy - marks[own].My)) return false;
+                                if (j == 0 && c.Top - 2 < marks[0].My && c.Bottom + 2 > marks[0].My) return false;
+                            }
+                        }
                         return true;
                     }
                     Rect? best = null; int bestK = -1; double bestD = double.MaxValue;
@@ -3445,7 +3683,12 @@ namespace FanCurveApp
                         }
                         near.Add(new Rect(xc, m.My - m.R - 2 - LabelH, w, LabelH));
                         near.Add(new Rect(xc, m.My + m.R + 2, w, LabelH));
-                        foreach (var c in near) if (Free(c) && Dist(c, m.My) <= LabelNear) { best = c; bestK = k; bestD = Dist(c, m.My); break; }
+                        foreach (var c in near) if (Free(c) && LineDist(c, k, single) <= LabelNear) { best = c; bestK = k; bestD = LineDist(c, k, single); break; }
+                        // the set line's own label: next along its line, above then under it, the nearest to the marker first
+                        if (best == null && single && k == 0)
+                            for (double dx = 2; best == null && dx <= pw; dx += 2)
+                                foreach (var c in new[] { new Rect(xr + dx, m.My - 2 - LabelH, w, LabelH), new Rect(xr + dx, m.My + 2, w, LabelH), new Rect(xl - dx, m.My - 2 - LabelH, w, LabelH), new Rect(xl - dx, m.My + 2, w, LabelH) })
+                                    if (Free(c)) { best = c; bestK = k; bestD = LineDist(c, k, single); break; }
                     }
                     if (best == null)
                         for (double y = 0; y + LabelH <= T + ph; y += 2)
@@ -3455,7 +3698,7 @@ namespace FanCurveApp
                                 bool tested = false, free = false;
                                 foreach (int k in it.Of)
                                 {
-                                    double dk = Dist(c, marks[k].My);
+                                    double dk = LineDist(c, k, single);
                                     if (dk >= bestD) continue;
                                     if (!tested) { free = Free(c); tested = true; }
                                     if (!free) break;
@@ -3473,6 +3716,11 @@ namespace FanCurveApp
             for (int k = 0; k < marks.Count; k++) one.Add((marks[k].Text, new[] { k }));
             var plan = Plan(one);
             if (plan == null && marks.Count == 2) plan = Plan(new List<(string Text, int[] Of)> { one[1], one[0] });
+            // v1.1.1 (gate note 1): a narrow chart first keeps the two labels apart, each next to its own line, with the
+            // short set text ("N% set"), before one merged label that sits by one marker only
+            var two = shortSet != null && marks.Count == 2 ? new List<(string Text, int[] Of)> { (shortSet, new[] { 0 }), one[1] } : null;
+            if (plan == null && two != null) plan = Plan(two);
+            if (plan == null && two != null) plan = Plan(new List<(string Text, int[] Of)> { two[1], two[0] });
             if (plan == null && marks.Count == 2) plan = Plan(new List<(string Text, int[] Of)> { (merged, new[] { 0, 1 }) });
             // nothing free with a clear leader: the same tries with the leader counted from the marker's rim for the other marker
             bool rimPlan = false;
@@ -3481,6 +3729,8 @@ namespace FanCurveApp
                 rimPlan = true;
                 plan = Plan(one, true);
                 if (plan == null && marks.Count == 2) plan = Plan(new List<(string Text, int[] Of)> { one[1], one[0] }, true);
+                if (plan == null && two != null) plan = Plan(two, true);
+                if (plan == null && two != null) plan = Plan(new List<(string Text, int[] Of)> { two[1], two[0] }, true);
                 if (plan == null && marks.Count == 2) plan = Plan(new List<(string Text, int[] Of)> { (merged, new[] { 0, 1 }) }, true);
             }
             // still nothing: no label at all rather than one on a dot, a number, "now" or a marker
@@ -3496,7 +3746,7 @@ namespace FanCurveApp
                 AddLabel(p.Text, p.Box.Left, p.Box.Top - 1, p.Box.Width, TextAlignment.Left);
             }
             var drawn = plan.Select(p => p.Box).ToList();
-            if (string.IsNullOrEmpty(LayoutDumpPath)) return drawn;
+            if (string.IsNullOrEmpty(plotDump)) return drawn;
             // the dump: obstacles are the dots, the "now" label, then the marker each label names (one per label, in
             // label order, as the sweeps read them); every drawn label with its box, marker y, distance and leader
             var obst = dots.Select(d => new Rect(d.X - 14, d.Y - 26, 28, 34)).Concat(new[] { nowBox }).Concat(plan.Select(p => MarkBox(p.Of))).ToList();
@@ -3512,7 +3762,7 @@ namespace FanCurveApp
                 sb.Append(string.Join(",", plan.Select(p => string.Format(ic, "{{\"text\":{0},\"box\":{1},\"my\":{2:0.##},\"dist\":{3:0.##},\"leader\":{4}}}",
                     J(p.Text), R(p.Box), marks[p.Of].My, p.Dist, p.Leader ? "true" : "false"))));
                 sb.Append("]}");
-                File.WriteAllText(LayoutDumpPath, sb.ToString());
+                File.WriteAllText(plotDump, sb.ToString());
             }
             catch { }
             return drawn;
@@ -3520,20 +3770,30 @@ namespace FanCurveApp
 
         // the "now" label's box in the top margin (y 0): right of the now line (4 px gap) when it fits in the plot, else left
         // of it; when that spot meets a point number it slides away from the line, both sides in turn, 2 px a step, to the
-        // nearest clear spot inside the plot's width (none clear: the first spot)
+        // nearest clear spot inside the plot's width; when neither side has one (a narrow chart, a point number at the top
+        // on the free side) the clear spot nearest the line anywhere in the top margin, over the line included (the line
+        // starts under the margin); none clear: the first spot
+        // v1.1.1 (design gate): the left spot may start in the top margin left of the plot up to 2 px past the y-axis title
+        // box (it ends at L - 8, right-aligned), so a now line near the left edge keeps its label beside it instead of the
+        // label sliding far right past a point number, where it read as that point's
         static Rect NowLabelBox(double x, double w, double L, double pw, List<Rect> nums)
         {
+            double xMin = L - 6;
             bool rightFirst = x + 4 + w <= L + pw;
             Rect? first = null;
+            bool Clear(Rect c) => !nums.Any(n => c.Left < n.Right + 2 && n.Left - 2 < c.Right && c.Top < n.Bottom && n.Top < c.Bottom);
             for (double d = 0; d <= pw; d += 2)
                 foreach (bool right in rightFirst ? new[] { true, false } : new[] { false, true })
                 {
                     double cx = right ? x + 4 + d : x - 4 - w - d;
-                    if (cx < L || cx + w > L + pw) continue;
+                    if (cx < xMin || cx + w > L + pw) continue;
                     var c = new Rect(cx, 0, w, LabelH);
                     first ??= c;
-                    if (!nums.Any(n => c.Left < n.Right + 2 && n.Left - 2 < c.Right && c.Top < n.Bottom && n.Top < c.Bottom)) return c;
+                    if (Clear(c)) return c;
                 }
+            var any = Enumerable.Range(0, (int)Math.Max(0, Math.Floor((pw - w) / 2)) + 1).Select(i => new Rect(L + 2 * i, 0, w, LabelH))
+                .Where(Clear).OrderBy(c => Math.Abs(c.Left + w / 2 - x)).ToList();
+            if (any.Count > 0) return any[0];
             return first ?? new Rect(Math.Max(L, Math.Min(L + pw - w, x + 4)), 0, w, LabelH);
         }
 
@@ -3546,6 +3806,7 @@ namespace FanCurveApp
             double w = LabelWidth(text) + 2;
             var keepOff = dots.Select(d => new Rect(d.X - 14, d.Y - 26, 28, 34)).ToList();
             bool Hit(Rect a, Rect b) => a.Left < b.Right && b.Left < a.Right && a.Top < b.Bottom && b.Top < a.Bottom;
+            bool Off(Rect c) => !keepOff.Any(k => Hit(c, k)) && !plotSegs.Any(sg => SegHitsRect(sg.A, sg.B, c));
             Rect Box(double x, double top) => new Rect(Math.Max(L, Math.Min(L + pw - w, x)), Math.Max(T, Math.Min(T + ph - LabelH, top)), w, LabelH);
             var xs = new List<double> { L + pw - w - 4, L + 4 };
             for (double x = L + pw - w - 12; x > L + 4; x -= 8) xs.Add(x);
@@ -3555,7 +3816,7 @@ namespace FanCurveApp
                 foreach (double top in new[] { y - LabelH - 2, y + 2 })
                 {
                     var c = Box(x, top);
-                    if (!keepOff.Any(k => Hit(c, k))) { box = c; break; }
+                    if (Off(c)) { box = c; break; }
                 }
                 if (box != null) break;
             }
@@ -3563,7 +3824,7 @@ namespace FanCurveApp
                 foreach (double top in new[] { y - LabelH - 2 - dy, y + 2 + dy })
                 {
                     if (top < T || top + LabelH > T + ph) continue;
-                    foreach (double x in xs) { var c = Box(x, top); if (!keepOff.Any(k => Hit(c, k))) { box = c; break; } }
+                    foreach (double x in xs) { var c = Box(x, top); if (Off(c)) { box = c; break; } }
                     if (box != null) break;
                 }
             if (box == null) return Rect.Empty;
@@ -3587,12 +3848,12 @@ namespace FanCurveApp
             }
             if (x < L + pw) segs.Add((x, L + pw));
             foreach (var s in segs.Where(s => s.B - s.A > 0.5)) AddLine(s.A, y, s.B, y, "SystemFillColorCautionBrush", true);
-            if (string.IsNullOrEmpty(LayoutDumpPath)) return;
+            if (string.IsNullOrEmpty(plotDump)) return;
             var ic = CultureInfo.InvariantCulture;
             string R(Rect r) => string.Format(ic, "[{0:0.##},{1:0.##},{2:0.##},{3:0.##}]", r.X, r.Y, r.Width, r.Height);
             try
             {
-                File.WriteAllText(LayoutDumpPath + ".fanline.json", string.Format(ic, "{{\"y\":{0:0.##},\"plotLeft\":{1:0.##},\"plotRight\":{2:0.##},\"label\":{3},\"segments\":[{4}]}}",
+                File.WriteAllText(plotDump + ".fanline.json", string.Format(ic, "{{\"y\":{0:0.##},\"plotLeft\":{1:0.##},\"plotRight\":{2:0.##},\"label\":{3},\"segments\":[{4}]}}",
                     y, L, L + pw, label is Rect lr ? R(lr) : "null", string.Join(",", segs.Select(s => string.Format(ic, "[{0:0.##},{1:0.##}]", s.A, s.B)))));
             }
             catch { }
@@ -3603,7 +3864,7 @@ namespace FanCurveApp
             var l = new SH.Line { X1 = x1, Y1 = y1, X2 = x2, Y2 = y2, StrokeThickness = 1, SnapsToDevicePixels = true };
             if (dashed) l.StrokeDashArray = new DoubleCollection { 4, 4 };
             l.SetResourceReference(SH.Shape.StrokeProperty, brush);
-            chart.Children.Add(l);
+            PlotCanvas.Children.Add(l);
         }
 
         void AddLabel(string text, double x, double y, double width, TextAlignment align)
@@ -3613,7 +3874,7 @@ namespace FanCurveApp
             System.Windows.Documents.Typography.SetNumeralAlignment(t, FontNumeralAlignment.Tabular);
             t.SetResourceReference(TextBlock.ForegroundProperty, "TextFillColorSecondaryBrush");
             Canvas.SetLeft(t, x); Canvas.SetTop(t, y);
-            chart.Children.Add(t);
+            PlotCanvas.Children.Add(t);
         }
 
         // the checkbox shows the real registry state each time the window opens
@@ -3792,12 +4053,13 @@ namespace FanCurveApp
                     {
                         string png = Opt("--render"), theme = (Opt("--theme") ?? "system").ToLowerInvariant();
                         if (string.IsNullOrWhiteSpace(png) || (theme != "dark" && theme != "light" && theme != "system"))
-                        { Console.Error.WriteLine("usage: --render <png> [--config <json>] [--theme dark|light|system] [--width <px>] [--live <C>:<rpm>] [--stats <cpu>,<gpu>,<avg>,<rpm>[,<room>]]"); return 2; }
+                        { Console.Error.WriteLine("usage: --render <png> [--config <json>] [--theme dark|light|system] [--width <px>] [--live <C>:<rpm>] [--stats <cpu>,<gpu>,<cpu watts>,<rpm>[,<room>]] [--section <name>] [--header <fan header>]"); return 2; }
                         int width = int.TryParse(Opt("--width"), out var wd) && wd >= 360 ? wd : 640;
                         RenderExpand = args.Any(a => a == "--expand");
                         // --section draws one Settings section; the render width sizes the panel (not under --ui-probe, which
                         // drives the Settings controls at the page width)
                         RenderSection = Opt("--section")?.ToLowerInvariant();
+                        RenderHeader = Opt("--header");
                         RenderWidth = Opt("--ui-probe") == null ? width : 0;
                         RenderDashboard = !RenderExpand;
                         RenderLive = Opt("--live");
@@ -3941,8 +4203,9 @@ namespace FanCurveApp
                 var sv = RenderStats.Split(',');
                 if (sv.Length == 4 || sv.Length == 5)
                 {
-                    SetStat(w.cpuText, sv[0], "°C"); SetStat(w.gpuText, sv[1], "°C"); SetStat(w.avgText, sv[2], "°C"); SetStat(w.rpmText, sv[3], "rpm");
-                    if (sv.Length == 5) SetStat(w.roomText, sv[4], "°C");
+                    SetStat(w.cpuText, Shown.Temp(sv[0]), "°C"); SetStat(w.gpuText, Shown.Temp(sv[1]), "°C");
+                    if (double.TryParse(sv[2], NumberStyles.Float, CultureInfo.InvariantCulture, out var pw)) { w.powerOverride = pw; w.UpdatePowerStat(); } SetStat(w.rpmText, Shown.Whole(sv[3]), "rpm");
+                    if (sv.Length == 5) SetStat(w.roomText, Shown.Temp(sv[4]), "°C");
                 }
             }
             w.ApplyBands();
@@ -4010,8 +4273,8 @@ namespace FanCurveApp
             Console.WriteLine($"rendered {full} {rtb.PixelWidth}x{rtb.PixelHeight} theme={(dark ? "dark" : "light")} errors={w.ErrorCount}");
             string bandOf(TextBlock t) => w.statBands.TryGetValue(t, out var b) ? b.ToString().ToLowerInvariant() : "none";
             Console.WriteLine($"render-info height={Math.Round(rtb.PixelHeight * 96.0 / dpi)} settings={(RenderExpand ? "open" : "closed")} cpu=\"{StatText(w.cpuText)}\" gpu=\"{StatText(w.gpuText)}\"" +
-                $" avg=\"{StatText(w.avgText)}\" fan=\"{StatText(w.rpmText)}\" room=\"{StatText(w.roomText)}\"" +
-                $" bands=\"cpu:{bandOf(w.cpuText)} gpu:{bandOf(w.gpuText)} avg:{bandOf(w.avgText)} fan:{bandOf(w.rpmText)} room:{bandOf(w.roomText)}\"" +
+                $" power=\"{StatText(w.powerText)}\" fan=\"{StatText(w.rpmText)}\" room=\"{StatText(w.roomText)}\"" +
+                $" bands=\"cpu:{bandOf(w.cpuText)} gpu:{bandOf(w.gpuText)} power:{bandOf(w.powerText)} fan:{bandOf(w.rpmText)} room:{bandOf(w.roomText)}\"" +
                 $" ambient=\"{w.ambText.Text}\" switches={w.reSwitch.Count} numbers={w.reNum.Count} location=\"{w.locNameText.Text}\"");
             w.Close();
             return w.LoadFailed ? 1 : 0;
@@ -4085,6 +4348,7 @@ namespace FanCurveApp
             menu.Items.Add(new WF.ToolStripSeparator());
             menu.Items.Add("Exit", null, (s, e) => ExitApp());
             tray.ContextMenuStrip = menu;
+            BuildTrayProfile(menu);
             tray.DoubleClick += (s, e) => ShowFromTray();
             UpdateTray();
         }
@@ -4094,7 +4358,8 @@ namespace FanCurveApp
             if (tray == null) return;
             // the tray tip says the same friendly word as the pill (PillWord), never the raw TaskState name
             string st = PillWord(task.Running ? "Running" : task.State);
-            tray.Text = ("Fan curve: " + st).Length > 63 ? "Fan curve" : "Fan curve: " + st;
+            string tip = "Fan curve: " + st + TrayProfileWord();
+            tray.Text = tip.Length > 63 ? ("Fan curve: " + st).Length > 63 ? "Fan curve" : "Fan curve: " + st : tip;
             trayOn.Enabled = !actionBusy && task.CanToggle && !task.Running;
             trayOff.Enabled = !actionBusy && task.Running;
         }
@@ -4137,6 +4402,7 @@ namespace FanCurveApp
             if (exiting) return;
             exiting = true;
             timer?.Stop();
+            UnregisterProfileHotkey();
             if (tray != null) { tray.Visible = false; tray.Dispose(); }
             Close();
             Application.Current?.Shutdown();

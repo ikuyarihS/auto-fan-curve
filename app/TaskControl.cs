@@ -55,15 +55,52 @@ namespace FanCurveApp
 
         // Turn off = the fan back to auto: Stop-ScheduledTask ends the script, so its own exit restore never runs; once the
         // task is stopped, fan-curve.ps1 -RestoreAuto (hidden) puts the backend in its auto mode
+        // v1.1.1: first the task is asked to stop (fan-curve.stop next to the config): the running script, which has admin,
+        // leaves its loop within one poll and puts every fan header it wrote back to the board default on its way out (the
+        // app cannot write LHM fan controls without admin). Only a task that does not end within StopWaitMs is ended with
+        // Stop-ScheduledTask. -RestoreAuto then reads the task's own exit restore from the log and says so
+        public const int StopWaitMs = 20000;
         public static TaskState Stop()
         {
-            var s = Act("Stop-ScheduledTask", "Ready");
-            if (s.State == "Error" || s.Running) return s;
-            WaitLockFree(15000);   // the killed script holds its lock for about a second after the task reads Ready
+            bool asked = AskStop();
+            TaskState s = null;
+            if (asked)
+            {
+                var sw = Stopwatch.StartNew();
+                while (sw.ElapsedMilliseconds < StopWaitMs)
+                {
+                    Thread.Sleep(500);
+                    var q = Query();
+                    if (!q.Running && q.State != "Queued") { s = q; break; }
+                }
+            }
+            bool byItself = s != null && s.State != "Error";
+            if (!byItself)
+            {
+                s = Act("Stop-ScheduledTask", "Ready");
+                // an unread request (a script that predates it, or one stuck) must not stop the next start
+                try { var c0 = Program.FindConfig(); if (c0 != null) File.Delete(Path.Combine(Path.GetDirectoryName(Path.GetFullPath(c0)) ?? "", "fan-curve.stop")); } catch { }
+                if (s.State == "Error" || s.Running) return s;
+            }
+            WaitLockFree(15000);   // a killed script holds its lock for about a second after the task reads Ready
             var err = RestoreAuto(null);
             if (err != null) return new TaskState { State = "Error", Detail = "the task stopped, but fan auto is not confirmed: " + err };
-            s.Detail = "fan back to auto";
+            s.Detail = byItself ? "the fan task put the fans back to board control as it stopped" : "fan back to auto";
             return s;
+        }
+
+        // the stop request the running script reads every poll; false when there is no config or the folder is not writable
+        static bool AskStop()
+        {
+            try
+            {
+                var cfg = Program.FindConfig();
+                if (cfg == null || !File.Exists(cfg)) return false;
+                if (!Query().Running) return false;
+                File.WriteAllText(Path.Combine(Path.GetDirectoryName(Path.GetFullPath(cfg)) ?? "", "fan-curve.stop"), "stop");
+                return true;
+            }
+            catch { return false; }
         }
 
         // Save's restart: the new script takes the fan over at once, so no auto restore in between; when the task does not

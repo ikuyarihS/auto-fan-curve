@@ -105,14 +105,16 @@ case fans, MIK BARBATOS case. How the headers map (from the rpm the board report
 | (GPU card) | - | the RTX 5070's own fans | the GPU keeps them; not a board header |
 
 On a splitter all fans get the same percent but only one reports rpm, so the stall check (0 rpm two polls in a row)
-sees that one fan only. The radiator reaches 100% at 85 C, per the approved design.
+sees that one fan only. The radiator reaches 70% at 85 C and 100% only at 90 C (v1.1.1, from the measured example below; 1.1.0 reached
+100% at 85 C).
 
 What the script does on start (no LLM, no app needed):
 1. Lists every board fan header LibreHardwareMonitor sees, with its rpm, and gives each a role:
    - `pump`: the name holds pump, AIO, liquid, coolant, cooler or water; or `"role": "pump"` in the config; or an
      earlier run detected it (`hardware.json`); or its rpm signature: at or above `pumpRpmMin` (default 2500 rpm)
      while every other spinning header is at or below `fanRpmMax` (default 1800 rpm). A pump is never written, not
-     even SetDefault, for the whole run, whatever the config says. A pump on a plainly named header ("System Fan #2")
+     even SetDefault, for the whole run, whatever the config says; the one opt-in exception is
+     `headers[].pumpFixedPct` (v1.1.1, below). A pump on a plainly named header ("System Fan #2")
      is caught by the signature at idle and by `hardware.json` on every later start. A header caught as a pump during
      a run (the signature, or `"role": "pump"` added by a reload) is written to `hardware.json` as a pump at once, so
      it stays read-only from every later start on, even when it then reads below `pumpRpmMin` and even when the config
@@ -129,8 +131,15 @@ What the script does on start (no LLM, no app needed):
 3. When `fan-curve.json` has no `"headers"` key, adds a generated `"headers"` array (old file kept as
    `fan-curve.json.bak`). A `"headers"` key already there is never overwritten.
 4. Every poll writes `fan-status.json` next to the config: per header the name, role, rpm, percent set, mode,
-   source temp and smoothed temp, plus every temp it reads. The app's Fans, Fan curves (each driven header's curve,
-   temp to percent, on its own source temp, with its live point) and Temperatures cards show it; while it lists
+   source temp and smoothed temp, plus every temp it reads. Since v1.1.1 each header also has `curvePct` (the curve's
+   percent at the source temp now, in minPct..maxPct), `held` and `heldWhy` (why the percent set differs: `smoothing`
+   = the curve reads the smoothed temp, which lags the source temp; `hysteresis` = on the way down the curve is read
+   `hysteresisC` higher, so the step holds; `easing` = at most `stepDownPct` down per poll; `stalled` = a stopped fan
+   runs at max; `no-temp` = no source temp, max; `""` = on the curve), and the file has `cpuPowerW` (the CPU package
+   power in watts from LibreHardwareMonitor's CPU Package or Package power sensor, 0.1 W; `null` when no sensor gives
+   it); `version` stays 1. The app's Fans, Fan curves
+   (each driven header's curve, temp to percent, on its own source temp, drawn as the curve chart is: "now" line, set
+   line and ring, curve value, `heldWhy` under it) and Temperatures cards show it; while it lists
    headers the dashboard hides the single rpm curve chart and the Fan card, which drive nothing in this mode.
 
 Pump guard: a header is first written only after its rpm was seen below `pumpRpmMin`, so a pump the signature missed
@@ -167,13 +176,23 @@ entry keeps its own curve, and the log names every problem. A `null` element in 
 | `headers[].hysteresisC` | number, 0..20 | 3 | on the way down the curve is read this many C higher (no hunting) |
 | `headers[].emaAlpha` | number, 0.05..1 | 0.3 | smoothing: the weight of each new reading (1 = no smoothing; 0.3 settles in about 10 s at 3 s polls) |
 | `headers[].stepDownPct` | number, 0.5..100 | 2 | most percent it slows per poll; speeding up is at once |
+| `headers[].pumpFixedPct` | whole number, 60..100 | absent | a pump only (v1.1.1, opt in; Settings > Fans, Pump speed, Hold at a fixed speed): the fan task holds the pump at this percent every poll, no curve; absent = the pump is never written. Under 60 or not whole is refused. Put back to the board default when the task stops cleanly (Turn off, the end of a run). With `-DryRun` nothing is written: the log says "dry-run: would set" and `fan-status.json` shows the pump in mode `dry-run`, never `fixed`. A killed task: see below the table |
 | `pumpRpmMin`, `fanRpmMax` | number (rpm) | 2500, 1800 | the pump rpm signature (top-level keys, hot reloaded with the headers; within a run only a tighter value applies, a looser one waits for the next start) |
+
+A killed fan task and `pumpFixedPct` (fail-safe high, kept on purpose): a task that is killed (Task Manager, End task,
+a crash) never runs its exit restore, so a pump held at `pumpFixedPct` stays at that percent, not
+the board's own pump curve. That is the safe side: a pump that runs too fast is louder, never hotter. Its fans go on at
+their last percent too. It stays so until the PC restarts (the board takes every header back at boot) or a fan task run
+that wrote it stops cleanly: start the task once with `pumpFixedPct` still set and turn it off (a run without the key
+never wrote the pump, so it does not put it back). `-RestoreAuto` (the app's Turn off) reports the task's own exit
+restore only when the log shows it complete: a partial one (a header whose SetDefault failed) is reported as partial,
+with the header names, never as done.
 
 Starting curves (generated for the roles above; values from this PC, see the parts list above):
 
 | Header | Role | Source | Curve (C: %) | Why |
 |---|---|---|---|---|
-| CPU Optional Fan (the 3 radiator fans) | radiator | `cpu` (Core (Tctl/Tdie), smoothed) | 40: 35, 70: 40, 78: 65, 85: 100 | quiet floor at idle, ramp from about 70 C, full from 85 C |
+| CPU Optional Fan (the 3 radiator fans) | radiator | `cpu` (Core (Tctl/Tdie), smoothed) | 40: 35, 70: 40, 78: 55, 85: 70, 90: 100 | quiet floor at idle, ramp from about 70 C, 70% at 85 C, full only from 90 C (measured example below) |
 | System Fan #1 (the 4 case fans) | case | `gpu`, `board` (the hotter) | 35: 35, 55: 40, 65: 70, 75: 100 | floor 35%, ramp from about 55 C GPU, full from 75 C |
 | System Fan #4 / Pump | pump | - | - | never written: the BIOS keeps the pump |
 | CPU Fan, System Fan #2, #3 | empty | - | - | 0 rpm, never written |
@@ -186,9 +205,30 @@ Example entry:
 
 ```json
 { "match": "CPU Optional Fan", "role": "radiator", "enabled": true, "source": ["cpu"],
-  "curve": [[40, 35], [70, 40], [78, 65], [85, 100]], "minPct": 35, "maxPct": 100,
+  "curve": [[40, 35], [70, 40], [78, 55], [85, 70], [90, 100]], "minPct": 35, "maxPct": 100,
   "hysteresisC": 3, "emaAlpha": 0.3, "stepDownPct": 2 }
 ```
+
+Measured example (this PC, radiator only; the source of the radiator default above). A fixed 8-thread CPU load, about
+80 W package power, each radiator speed held 3 minutes and the last 60 s averaged, the pump and case fans unchanged
+(`E:/Projects/auto-fan-curve-tune/radtest-summary.txt`). At 50% and 35% the CPU temp was still rising about 0.5 C over
+those last 60 s (84.6 to 85.1 C, 86.3 to 86.8 C), so those two rows read a little low:
+
+| Radiator | rpm | CPU (Tctl) |
+|---|---|---|
+| 100% | 1604 | 82.8 C |
+| 70% | 1222 | 83.7 C |
+| 50% | 924 | 84.8 C |
+| 35% | 677 | 86.3 C |
+
+What it says: on this AIO the CPU temp under a steady load is set mostly by the CPU and the cold plate, not by the
+radiator fans. 100% against 70% buys under 1 C (0.9 C) for about 380 rpm more noise; 70% against 35% buys 2.6 C.
+So the default curve reaches 70% around the temp this load settles at (85 C) and keeps 100% for the last few degrees
+above it (100% at 90 C). To repeat it on your PC: run one fixed load (the same thread count every time), set
+the radiator header's curve flat at one percent (e.g. `[[30, 70], [100, 70]]` for 70%; `minPct` at or under it), wait until the CPU temp
+holds for a few minutes, note the temp and rpm from `fan-status.json`, then the next percent. The point where a higher
+percent stops buying a degree is the top of your useful curve. This example does not change your fan-curve.json: the
+default applies only to headers the script generates (a config with no `headers` yet).
 
 The LLM contract (edit from outside): `fan-curve.json` is plain JSON: no comments (`//`, `/* */`) and no trailing
 commas. The script reads it with PowerShell's `ConvertFrom-Json`, which refuses both, and a file it cannot read stops the
@@ -210,6 +250,35 @@ Test without hardware: `fan-curve.ps1 -Config <copy of fan-curve.json> -SimHeade
 
 Before the first real run on a GIGABYTE board: set GCC Smart Fan to Default on every header (section 2), then check
 each header once (admin, the pump excluded) that a written percent moves its rpm.
+
+## 2b. Profiles, switching and learning (v1.2.0)
+
+Tune the curves first (sections 2a and 4) with Balanced pinned and learning off (`--profile Balanced`,
+`--learning off`): Balanced runs your curves exactly. Then let the profiles and learning work on top.
+
+| Want | Do |
+|---|---|
+| quieter at light load | Quiet, or raise its `shiftC` (the curve starts later) and lower `case.maxPct` |
+| cooler while gaming | Game (auto while a listed game runs or the GPU is at 85% or more), or lower its `cpuTargetC` so learning adds speed sooner |
+| a game is not detected | add its process name (Task Manager > Details, without `.exe`) to Settings > Profiles > Games |
+| the profile flips back and forth | raise `autoProfile.holdSec` (60 s by default) |
+| learning adds speed you do not want | lower the profile's `learnUpPct` (0 = never up), or turn learning off |
+| learning makes it too quiet and warm | lower the profile's `cpuTargetC` / `gpuTargetC`, or `learnDownPct` to 0 |
+| start learning over (new cooler, new paste) | `FanCurveApp.exe --learning reset` |
+
+Rules the script keeps whatever a profile says: Balanced holds the CPU at 75 °C (`cpuTargetC`; Game and Cool 75 °C with
+more fan, Quiet 85 °C; a profile without `cpuTargetC` gets 75 °C), so learning adds radiator speed while the CPU is warm
+instead of trimming it down. A trim is always inside the active profile's `learnUpPct` / `learnDownPct`: one learned
+under a wider bound is clamped when used and as soon as you lower the bound (logged). A profile's pump speed only raises
+the pump's own fixed speed (`pumpFixedPct`): the pump runs at the higher of the two. A profile `minPct` of 0 = the fan's
+own min, never 0%. A held fan (`--pin`) never runs under 20% or under the header's own `minPct`. With no temp readable at
+all the hard ceiling runs every driven fan at 100% and the laptop fan at `maxRpm`, every poll.
+
+How to read it: `thermal-log.csv` (one row every 10 s) opens in Excel; the `fans` column holds per fan
+`name=percent/rpm/source temp/trim`. A trim that sits at the profile's limit for a long time means the curve itself is
+too low or too high there: move the curve point and reset learning. `fan-curve.log` says each trim and why
+(`learn: CPU Optional Fan (Game): 2.1 C over target: +2%; trim now +2%`), each switch (`profile: Balanced -> Game (auto: cs2.exe is running)`) and each
+hard ceiling (`ceiling: CPU 86.0 C ...`).
 
 ## 3. The knobs
 
@@ -331,7 +400,9 @@ maxRpm the ceiling; boost, room floor and ramp-down still apply on top.
    `hysteresisHoldSec` and the lhm keys are not in `fan-curve.example.json`, so add them by hand first (then turn
    the task off and on).
 5. What to watch on the app's dashboard (the stat cards and the curve chart):
-   - CPU, GPU and Avg cards: Cool (blue) below curve point 1's temp, Warm (orange) up to the temp where the curve reaches
+   - CPU power card: the CPU package watts (Light under 45 W, Busy 45 to 100 W, Heavy 100 W or more); it shows how hard
+     the CPU works, which the temperature follows. Hidden when the fan task does not report it.
+   - CPU and GPU cards: Cool (blue) below curve point 1's temp, Warm (orange) up to the temp where the curve reaches
      max fan, Hot (red) at or above it. In target mode CPU and GPU are banded on their targets: At target (orange)
      inside the margin band, Hot (red) over the target.
    - Fan card: Low (blue) at or below point 1's rpm, Mid (orange), Max fan (red) at max rpm.

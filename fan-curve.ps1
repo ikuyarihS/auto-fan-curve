@@ -20,7 +20,7 @@
 #                    or after calibrateNullMax (default 3) temp reads in a row with no temp (sensor loss)
 #   -RestoreAuto     puts the fan back in the backend's auto mode (the app runs it hidden after Turn off) and exits
 #   -Help            lists every switch and exits 0 (reads and writes nothing)
-param([switch]$Once, [switch]$DryRun, [string]$Config = '', [switch]$AmbientOnce, [string]$SimTemps = '', [int]$SimStepSec = 0, [string]$SimAmbientC = '', [switch]$Generate, [switch]$Calibrate, [switch]$RestoreAuto, [switch]$Help, [string]$SimHeaders = '')
+param([switch]$Once, [switch]$DryRun, [string]$Config = '', [switch]$AmbientOnce, [string]$SimTemps = '', [int]$SimStepSec = 0, [string]$SimAmbientC = '', [switch]$Generate, [switch]$Calibrate, [switch]$RestoreAuto, [switch]$Help, [string]$SimHeaders = '', [switch]$ListProfiles, [string]$SimLoad = '')
 
 $ErrorActionPreference = 'Stop'
 if ($Help) {
@@ -45,6 +45,10 @@ Usage: powershell -NoProfile -ExecutionPolicy Bypass -File fan-curve.ps1 [switch
   -SimTemps "70,-"       a "-" token is a poll with no temp (sensor loss)
   -SimHeaders <json>     test mode: mocked board fan headers and temps per poll (per-header control, no hardware);
                          with -Config the status and profile files are written next to that copy
+  -ListProfiles          print the profiles (built-ins merged with fan-curve.json "profiles"), the auto rules, the hard
+                         ceiling and the learning switch as JSON, then exit 0 (reads no sensor, writes nothing)
+  -SimLoad <json>        test mode: per poll "load" (processes, gpuLoad) for auto switching and "control" edits of
+                         fan-curve.json's sibling fan-control.json (a -SimHeaders fixture may carry the same keys)
   -Help                  this list
 Config keys: app/README.md, section "Driving it from Claude Code / scripts".
 Per-header control (desktop boards): fan-curve.json "headers" (hot reload), hardware.json (detected), fan-status.json (live);
@@ -128,20 +132,32 @@ if ($Generate) {
     exit 0
 }
 
+# v1.2.0: the line is appended through a shared handle (a reader that opened the log without write sharing no longer
+# drops it silently); 3 tries 50 ms apart, then the line is counted as dropped and the next line that gets through first
+# says how many were lost and since when (1.1.1 lost 20 minutes of lines with no trace: Add-Content's failure was swallowed)
+$script:logDropped = 0; $script:logDropAt = ''; $script:logDropWhy = ''
 function Write-Log([string]$msg) {
     $line = '{0} {1}' -f ((Get-Now).ToString('yyyy-MM-dd HH:mm:ss')), $msg
     Write-Output $line
-    try {
-        if ((Test-Path $logPath) -and (Get-Item $logPath).Length -gt 1MB) {
-            Move-Item $logPath "$logPath.1" -Force
-        }
-        Add-Content -Path $logPath -Value $line -Encoding utf8
-    } catch {}
+    if ($ListProfiles) { return }
+    for ($try = 0; $try -lt 3; $try++) {
+        try {
+            if ((Test-Path -LiteralPath $logPath) -and (Get-Item -LiteralPath $logPath).Length -gt 1MB) { Move-Item -LiteralPath $logPath -Destination "$logPath.1" -Force }
+            $txt = $line + "`r`n"
+            if ($script:logDropped -gt 0) { $txt = ('{0} log: {1} line(s) could not be written since {2} ({3})' -f ((Get-Now).ToString('yyyy-MM-dd HH:mm:ss')), $script:logDropped, $script:logDropAt, $script:logDropWhy) + "`r`n" + $txt }
+            $fs = New-Object System.IO.FileStream($logPath, [System.IO.FileMode]::Append, [System.IO.FileAccess]::Write, ([System.IO.FileShare]::ReadWrite -bor [System.IO.FileShare]::Delete))
+            try { $b = (New-Object System.Text.UTF8Encoding($false)).GetBytes($txt); $fs.Write($b, 0, $b.Length) } finally { $fs.Dispose() }
+            $script:logDropped = 0
+            return
+        } catch { $err = $_.Exception.Message; Start-Sleep -Milliseconds 50 }
+    }
+    if ($script:logDropped -eq 0) { $script:logDropAt = (Get-Now).ToString('HH:mm:ss'); $script:logDropWhy = $err }
+    $script:logDropped++
 }
 
 # Single instance (skip for -Once so a test can run beside the service).
 $mutex = $null
-if (-not $Once -and -not $sim -and -not $AmbientOnce) {
+if (-not $Once -and -not $sim -and -not $AmbientOnce -and -not $ListProfiles) {
     $created = $false
     # env FANCURVE_TEST_MUTEX=<name>: tests use their own lock, never the live task's
     $mutexName = if ($env:FANCURVE_TEST_MUTEX) { 'Global\FanCurveTest-' + $env:FANCURVE_TEST_MUTEX } else { 'Global\RazerFanCurve' }
@@ -322,7 +338,7 @@ function Restore-FanOnExit {
     $mode = if ($cfg.onExit) { ([string]$cfg.onExit).Trim().ToLower() } else { 'auto' }
     if ($script:fan.name -notin @('razer', 'lhm')) { return }
     # v1.1.0 per-header mode: every written header back to the board default (onExit fallback too: one rpm means nothing per header)
-    if ($script:perHeader -and -not $Calibrate -and $script:fan.name -eq 'lhm') { Restore-Headers; Write-Log 'exit: fan headers back to the board default (lhm, per header)'; return }
+    if ($script:perHeader -and -not $Calibrate -and $script:fan.name -eq 'lhm') { Restore-HeadersOnExit 'lhm, per header'; return }
     if ($mode -ne 'fallback' -and $script:fan.hasAuto) {
         if ($script:fan.name -eq 'razer') { Invoke-Razer @('fan', 'auto') | Out-Null }
         else { foreach ($c in $script:lhmControls) { $c.Control.SetDefault() } }
@@ -378,7 +394,10 @@ Set-HdrLimits $cfg
 # the starting curve per role (percent by temp); the radiator follows the CPU, the case fans the hotter of GPU and board
 function Get-HdrDefault([string]$role) {
     switch ($role) {
-        'radiator' { return [ordered]@{ source = @('cpu'); curve = @(@(40, 35), @(70, 40), @(78, 65), @(85, 100)); minPct = 35; maxPct = 100; hysteresisC = 3; emaAlpha = 0.3; stepDownPct = 2 } }
+        # v1.1.1: the top of the radiator curve from measured data on this PC (HOW-TO-TUNE.md, measured example): at a
+        # fixed 8-thread load (about 80 W package, steady state) 100% held the CPU at 82.8 C, 70% at 83.7 C, 50% at 84.8 C,
+        # 35% at 86.3 C; above about 70% buys under 1 C, so the curve reaches 70% at 85 C and 100% only at 90 C
+        'radiator' { return [ordered]@{ source = @('cpu'); curve = @(@(40, 35), @(70, 40), @(78, 55), @(85, 70), @(90, 100)); minPct = 35; maxPct = 100; hysteresisC = 3; emaAlpha = 0.3; stepDownPct = 2 } }
         default { return [ordered]@{ source = @('gpu', 'board'); curve = @(@(35, 35), @(55, 40), @(65, 70), @(75, 100)); minPct = 35; maxPct = 100; hysteresisC = 3; emaAlpha = 0.3; stepDownPct = 2 } }
     }
 }
@@ -416,11 +435,44 @@ function Step-HeaderPct($st, $raw, $hc) {
     if ($null -eq $st.ema) { $st.ema = [double]$raw } else { $st.ema = $st.ema + $hc.emaAlpha * ([double]$raw - $st.ema) }
     $up = Get-PctOnCurve $hc.curve $st.ema
     $down = Get-PctOnCurve $hc.curve ($st.ema + $hc.hysteresisC)
-    if ($null -eq $st.pct -or $up -ge $st.pct) { $new = $up }
-    elseif ($down -lt $st.pct) { $new = [math]::Max($down, $st.pct - $hc.stepDownPct) }
-    else { $new = $st.pct }
+    # $st.why = the branch taken (Get-HeaderHeld reads it): up = the curve at the smoothed temp, hold = the hysteresis
+    # band keeps the last percent, down = the curve read hysteresisC higher, easing = capped at stepDownPct per poll
+    if ($null -eq $st.pct -or $up -ge $st.pct) { $new = $up; $st.why = 'up' }
+    elseif ($down -lt $st.pct) { if ($st.pct - $hc.stepDownPct -gt $down) { $new = $st.pct - $hc.stepDownPct; $st.why = 'easing' } else { $new = $down; $st.why = 'down' } }
+    else { $new = $st.pct; $st.why = 'hold' }
     $st.pct = [int][math]::Round([math]::Max($hc.minPct, [math]::Min($hc.maxPct, $new)), [MidpointRounding]::AwayFromZero)
     return $st.pct
+}
+# v1.1.1: why the percent set is not the curve's at the source temp now, for fan-status.json (curvePct, held, heldWhy;
+# the app's per-header chart puts curvePct on its "now" line and shows heldWhy under the chart, word for word).
+# curvePct = the curve at the source temp, held in minPct..maxPct and rounded as the percent set is; held = '' (on the
+# curve), 'smoothing' (the curve reads the smoothed temp, emaAlpha, which lags the source temp), 'hysteresis' (on the
+# way down the curve is read hysteresisC higher, so the step holds), 'easing' (at most stepDownPct down per poll),
+# 'stalled' (a stopped fan runs at max), 'no-temp' (no source temp: max). Below the curve only smoothing can hold it
+# (the smoothed temp is behind a rising source temp). Pure: every number from this poll's own values ($st after
+# Step-HeaderPct, $raw the source temp, $hc the header's settings, $pct the percent set; $null = none set)
+function Get-HeaderHeld($st, $raw, $hc, $pct) {
+    if ($null -eq $pct) { return @{ curvePct = $null; held = ''; heldWhy = '' } }
+    $pct = [int]$pct
+    if ($null -eq $raw) { return @{ curvePct = $null; held = 'no-temp'; heldWhy = ('no source temp: run at max {0}%' -f $pct) } }
+    $deg = [string][char]0x00B0 + 'C'
+    $ic = [System.Globalization.CultureInfo]::InvariantCulture
+    $onCurve = { param($t) [int][math]::Round([math]::Max($hc.minPct, [math]::Min($hc.maxPct, (Get-PctOnCurve $hc.curve ([double]$t)))), [MidpointRounding]::AwayFromZero) }
+    $c = & $onCurve $raw
+    $o = @{ curvePct = $c; held = ''; heldWhy = '' }
+    if ($pct -eq $c) { return $o }
+    $atEma = $(if ($null -ne $st.ema) { & $onCurve $st.ema } else { $c })
+    $emaText = $(if ($null -ne $st.ema) { ([double]$st.ema).ToString('0.0', $ic) } else { '-' })
+    if ([string]$st.why -eq 'ceiling') { $o.held = 'ceiling'; $o.heldWhy = ('hard ceiling ({0}): run at {1}%, curve says {2}%' -f $script:ceilWhy, $pct, $c); return $o }
+    if ([string]$st.why -eq 'pinned') { $o.held = 'pinned'; $o.heldWhy = ('pinned at {0}% in the app, curve says {1}%' -f $pct, $c); return $o }
+    if ([string]$st.why -eq 'stalled') { $o.held = 'stalled'; $o.heldWhy = ('stalled at 0 rpm: run at max {0}%, curve says {1}%' -f $pct, $c) }
+    elseif ($pct -lt $c -or $pct -eq $atEma -or [string]$st.why -notin @('easing', 'hold', 'down')) {
+        $o.held = 'smoothing'
+        $o.heldWhy = ('{0} {1}%: follows the smoothed temp {2} {3}, curve says {4}% at {5} {3}' -f $(if ($pct -lt $c) { 'catching up at' } else { 'easing down at' }), $pct, $emaText, $deg, $c, ([double]$raw).ToString('0.0', $ic))
+    }
+    elseif ([string]$st.why -eq 'easing') { $o.held = 'easing'; $o.heldWhy = ('easing down at {0}%: {1}% a poll at most, curve says {2}%' -f $pct, ([double]$hc.stepDownPct).ToString('0.#', $ic), $c) }
+    else { $o.held = 'hysteresis'; $o.heldWhy = ('held at {0}%: hysteresis, curve says {1}% (on the way down the curve is read {2} {3} higher)' -f $pct, $c, ([double]$hc.hysteresisC).ToString('0.#', $ic), $deg) }
+    return $o
 }
 # the config entry of a header, normalized (defaults by role, limits held), or $null when none matches
 function Get-HeaderCfg($h, $list) {
@@ -465,6 +517,13 @@ function ConvertTo-HeaderSettings($e, [string]$role) {
     $o.emaAlpha = Get-HdrNum $e 'emaAlpha' $d.emaAlpha 0.05 1
     $o.stepDownPct = Get-HdrNum $e 'stepDownPct' $d.stepDownPct 0.5 100
     if (-not $o.source -or @($o.source).Count -eq 0) { $o.source = @('cpu', 'gpu') }
+    # v1.1.1 pumpFixedPct (opt in, pumps only): a whole percent 60..100 the pump header is held at; anything else (absent,
+    # not a whole number, under 60, over 100) = $null = the pump is never written, as before
+    $o.pumpFixedPct = $null
+    if ($e -and $null -ne $e.pumpFixedPct) {
+        $fv = $e.pumpFixedPct
+        if (($fv -is [int] -or $fv -is [long] -or $fv -is [double] -or $fv -is [decimal]) -and [double]$fv -eq [math]::Floor([double]$fv) -and [double]$fv -ge 60 -and [double]$fv -le 100) { $o.pumpFixedPct = [int]$fv }
+    }
     return $o
 }
 # the rules of the app's validator (HeaderConfig.Errors in app/FanHeaders.cs, same limits): every reason a "headers"
@@ -487,6 +546,13 @@ function Get-HeaderErrors($list) {
         if ($null -ne $h.source -and $h.source -isnot [string] -and -not ($h.source -is [array] -and @($h.source | Where-Object { $_ -isnot [string] }).Count -eq 0)) { $e += ($who + 'source must be a temp key or a list of temp keys') }
         $role = $(if ($h.role -is [string]) { $h.role.Trim().ToLower() } else { '' })
         if ($role -and $role -notin $roles) { $e += ('{0}role {1} is not one of {2}' -f $who, $role, ($roles -join ', ')) }
+        # v1.1.1 pumpFixedPct: a whole percent 60..100 (a pump is never run under 60%), on a pump only
+        if ($null -ne $h.pumpFixedPct) {
+            $fv = $h.pumpFixedPct
+            if (-not (& $isNum $fv) -or [double]$fv -ne [math]::Floor([double]$fv)) { $e += ($who + 'pumpFixedPct must be a whole percent from 60 to 100') }
+            elseif ([double]$fv -lt 60 -or [double]$fv -gt 100) { $e += ('{0}pumpFixedPct {1}% is outside 60 to 100% (a pump is never run under 60%)' -f $who, $fv) }
+            if ($role -ne 'pump') { $e += ($who + 'pumpFixedPct is for a pump only (role pump)') }
+        }
         if ($role -in @('pump', 'empty', 'ignore')) { continue }
         if ($null -ne $h.curve) {
             $c = @($h.curve); $prev = $null
@@ -553,7 +619,7 @@ function Get-TempMap($cpu, $gpu) {
         }
     }
     if (-not $m.Contains('board')) {
-        $bk = if ($m.Contains('board.system')) { 'board.system' } else { @($m.Keys | Where-Object { $_ -like 'board.*' }) | Select-Object -First 1 }
+        $bk = if ($m.Contains('board.system')) { 'board.system' } else { @($m.get_Keys() | Where-Object { $_ -like 'board.*' }) | Select-Object -First 1 }
         if ($bk) { $m['board'] = $m[$bk]; $names['board'] = 'Board (' + $names[$bk] + ')' }
     }
     return @{ map = $m; names = $names }
@@ -599,7 +665,9 @@ function New-SimHeaders($spec) {
         if ($e.control -ne $false) {
             $k = [pscustomobject]@{ ControlMode = 'Undefined'; SoftwareValue = 0.0; Name = $nm }
             $k | Add-Member -MemberType ScriptMethod -Name SetSoftware -Value { param($v) $this.ControlMode = 'Software'; $this.SoftwareValue = [double]$v; Write-Log ('mock: set {0} {1}%' -f $this.Name, $v) }
-            $k | Add-Member -MemberType ScriptMethod -Name SetDefault -Value { $this.ControlMode = 'Default'; Write-Log ('mock: default {0}' -f $this.Name) }
+            # fixture "failDefault": [names]: that mocked SetDefault throws (an exit restore that fails part way)
+            $k | Add-Member -NotePropertyName FailDefault -NotePropertyValue (@($spec.failDefault) -contains $nm)
+            $k | Add-Member -MemberType ScriptMethod -Name SetDefault -Value { if ($this.FailDefault) { throw ('mock: {0} SetDefault refused' -f $this.Name) }; $this.ControlMode = 'Default'; Write-Log ('mock: default {0}' -f $this.Name) }
             $ctl = [pscustomobject]@{ Name = $nm; Control = $k }
         }
         $out += [pscustomobject]@{ id = ('SIM/{0}' -f $nm); name = $nm; hw = 'SIM'; fan = $fan; ctl = $ctl }
@@ -661,7 +729,7 @@ function Write-JsonAtomic([string]$path, $obj, [int]$depth = 8) {
     Move-Item -LiteralPath $tmp -Destination $path -Force
 }
 $script:hdrs = @(); $script:hdrCfgTime = [datetime]::MinValue; $script:perHeader = $false; $script:hdrFail = 0
-$script:simHdr = $null; $script:simHdrIdx = 0
+$script:simHdr = $null; $script:simHdrIdx = 0; $script:hdrRestoreFail = @()
 # a battery (Win32_Battery present) = a laptop; $null when the query fails. FANCURVE_TEST_BATTERY=1 or 0 is the tests' mock
 function Test-Battery {
     if ($env:FANCURVE_TEST_BATTERY -in @('0', '1')) { return ($env:FANCURVE_TEST_BATTERY -eq '1') }
@@ -709,7 +777,7 @@ function Initialize-Headers {
     $script:hdrs = @(foreach ($h in $raw) {
         [pscustomobject]@{ id = $h.id; name = $h.name; hw = $h.hw; fan = $h.fan; ctl = $h.ctl; rpm = $null; minRpm = $null; seen = $false; below = $false
             pump = ($known -contains '*' -or $known -contains $h.name -or $known -contains $h.id); pumpWhy = $(if ($known -contains '*') { 'hardware.json unreadable: read-only' } elseif ($known -contains $h.name -or $known -contains $h.id) { 'config or earlier detection' } else { '' })
-            role = ''; roleWhy = ''; set = $null; written = $false; lastPct = $null; st = @{ ema = $null; pct = $null }; raw = $null; zeroRun = 0; mode = ''; note = '' }
+            role = ''; roleWhy = ''; set = $null; written = $false; lastPct = $null; st = @{ ema = $null; pct = $null }; raw = $null; zeroRun = 0; mode = ''; note = ''; eff = $null; lr = $null }
     })
     Update-HeaderRpm
     # first detection: roles, hardware.json, and a generated "headers" array in the config when it has none
@@ -873,17 +941,29 @@ function Read-HeaderConfig {
     # a pump named by the config is remembered in hardware.json too: it stays a pump even if the config role is edited away
     if ($newPump) { Write-HardwareProfile }
 }
+# a header write that is only logged: -DryRun on real controls; a -SimHeaders run writes its mocked controls unless its
+# fixture says "dryRun": true (the test hook: the same -DryRun path with mocked controls)
+function Test-DryWrite { return [bool]($DryRun -and (-not $script:simHdr -or $script:simHdr.dryRun -eq $true)) }
 function Set-HeaderPct($h, [int]$p) {
-    if ($DryRun -and -not $script:simHdr) { Write-Log ('dry-run: would set {0} {1}%' -f $h.name, $p); return }
+    if (Test-DryWrite) { Write-Log ('dry-run: would set {0} {1}%' -f $h.name, $p); return }
     $h.ctl.Control.SetSoftware([single]$p)
 }
 function Restore-Header($h) {
     if (-not $h.written) { return }
     $h.written = $false
-    if ($DryRun -and -not $script:simHdr) { Write-Log ('dry-run: would put {0} back to the board default' -f $h.name); return }
-    try { $h.ctl.Control.SetDefault() } catch { Write-Log ('headers: {0} restore failed: {1}' -f $h.name, $_.Exception.Message) }
+    if (Test-DryWrite) { Write-Log ('dry-run: would put {0} back to the board default' -f $h.name); return }
+    # v1.1.1 (gate note 7): a failed SetDefault is remembered, so the exit line says partly, never done
+    try { $h.ctl.Control.SetDefault() } catch { $script:hdrRestoreFail += $h.name; Write-Log ('headers: {0} restore failed: {1}' -f $h.name, $_.Exception.Message) }
 }
 function Restore-Headers { foreach ($h in $script:hdrs) { Restore-Header $h } }
+# the exit restore of every written header and its one exit line: "back to the board default" only when every SetDefault
+# worked, else "partly back ...: N failed: <names>" (Get-ExitRestored reads the line; -RestoreAuto reports a partial as one)
+function Restore-HeadersOnExit([string]$via) {
+    $script:hdrRestoreFail = @()
+    Restore-Headers
+    if (@($script:hdrRestoreFail).Count -gt 0) { Write-Log ('exit: fan headers partly back to the board default ({0}): {1} failed: {2}' -f $via, @($script:hdrRestoreFail).Count, (@($script:hdrRestoreFail) -join ', ')) }
+    else { Write-Log ('exit: fan headers back to the board default ({0})' -f $via) }
+}
 # config lhmControls [names]: the only fan controls the script may write (the legacy writer and -RestoreAuto read the same
 # list in Test-LhmFanControl); a header outside it is never written per header either, so the write set stays inside
 # the -RestoreAuto set. Matched on the control name, as Test-LhmFanControl does; empty list = every header
@@ -936,9 +1016,36 @@ function Invoke-Headers($cpu, $gpu, [bool]$verify) {
     $tm = Get-TempMap $cpu $gpu
     $canWrite = ($script:fan.name -in @('lhm', 'sim'))
     foreach ($h in $script:hdrs) {
-        $s = $h.set; $h.note = ''
+        # v1.2.0: the settings under the active profile and the learned trim (Get-EffSettings); $h.set stays the config's
+        $h.eff = Get-EffSettings $h; $s = $h.eff; $h.note = ''
         $h.raw = Get-SourceTemp $s.source $tm.map
-        if ($h.pump) { $h.mode = 'read-only'; $h.note = 'pump: never written'; Restore-Header $h; continue }
+        if ($h.pump) {
+            # v1.1.1 pumpFixedPct (opt in): the owner's fixed pump speed, written every poll (no curve, no ramp, no
+            # hysteresis) and put back to the board default on exit like every written header (Restore-Headers). Never
+            # with hardware.json unreadable (fail closed), never outside lhmControls, never without a control or a
+            # writable backend; absent = never written (1.1.0)
+            $fx = $s.pumpFixedPct
+            # v1.2.0: the hard ceiling runs an opted-in pump at 100% too
+            if ($null -ne $fx -and $script:ceil) { $fx = 100 }
+            if ($null -ne $fx -and [int]$fx -ge 60 -and -not $script:hdrProfileBad -and $h.ctl -and $canWrite -and (Test-HeaderAllowed $h)) {
+                $fx = [int]$fx; $re = $false
+                if ($h.written -and $verify -and -not $DryRun) {
+                    $k = $h.ctl.Control
+                    if ([string]$k.ControlMode -ne 'Software' -or [math]::Abs([double]$k.SoftwareValue - [double]$h.lastPct) -gt 1) { $re = $true }
+                }
+                if (-not $h.written -or $fx -ne $h.lastPct -or $re) {
+                    Set-HeaderPct $h $fx
+                    if (-not $h.written -or $fx -ne $h.lastPct) { Write-Log ('headers: {0} -> {1}% (pump fixed, pumpFixedPct){2}{3}' -f $h.name, $fx, $(if ($re) { ' (re-assert)' } else { '' }), $(if (Test-DryWrite) { ' (dry-run, not written)' } else { '' })) }
+                    $h.written = $true
+                }
+                $h.lastPct = $fx; $h.st.pct = $fx
+                # v1.1.1 (gate note 6): -DryRun wrote nothing, so the status says dry-run (the app: "80% (dry run)"), never fixed
+                if (Test-DryWrite) { $h.mode = 'dry-run'; $h.note = ('pump: dry-run, would hold fixed {0}% (pumpFixedPct); nothing written' -f $fx) }
+                else { $h.mode = 'fixed'; $h.note = ('pump: fixed {0}% (pumpFixedPct)' -f $fx) }
+                continue
+            }
+            $h.mode = 'read-only'; $h.note = 'pump: never written'; Restore-Header $h; continue
+        }
         if ($h.role -in @('empty', 'ignore') -or -not $s.enabled) { $h.mode = $(if ($h.role -eq 'empty') { 'empty' } else { 'off' }); Restore-Header $h; continue }
         if (-not (Test-HeaderAllowed $h)) { $h.mode = 'off'; $h.note = 'not in lhmControls: the board keeps it'; Restore-Header $h; continue }
         if (-not $h.seen) { $h.mode = 'empty'; $h.note = 'never spun: not written'; continue }
@@ -947,7 +1054,28 @@ function Invoke-Headers($cpu, $gpu, [bool]$verify) {
         if ($null -eq $h.raw) { $h.note = 'no source temp: max' }
         # a written fan that stops (0 rpm two polls in a row) runs at its max: a stall is never left at a low percent
         if ($h.written -and $null -ne $h.rpm -and $h.rpm -le 0) { $h.zeroRun++ } else { $h.zeroRun = 0 }
-        if ($h.zeroRun -ge 2) { $pct = [int]$s.maxPct; $h.st.pct = $pct; $h.note = 'stalled at 0 rpm: max' }
+        if ($h.zeroRun -ge 2) { $pct = [int]$s.maxPct; $h.st.pct = $pct; $h.st.why = 'stalled'; $h.note = 'stalled at 0 rpm: max' }
+        # v1.2.0: a pin from the app (fan-control.json "pins") holds this fan at its percent (20..100); the hard ceiling beats
+        # it and everything else: 100%. A stalled fan keeps its max either way
+        $pin = $script:ctl.pins[[string]$h.name]
+        # a pin is held at the higher of 20% and the header's own min (fan-curve.json minPct): a pin never runs a fan under it
+        if ($null -ne $pin -and $h.zeroRun -lt 2) {
+            $pinLo = [int][math]::Ceiling([math]::Max(20, [double]$h.set.minPct))
+            $pct = [int][math]::Min(100, [math]::Max([int]$pin, $pinLo)); $h.st.pct = $pct; $h.st.why = 'pinned'
+            $h.note = $(if ($pct -gt [int]$pin) { 'pinned at {0}% in the app, held at the fan''s min {1}%' -f $pin, $pct } else { 'pinned at {0}% in the app' -f $pct })
+        }
+        if ($script:ceil) { $pct = 100; $h.st.pct = 100; $h.st.why = 'ceiling'; $h.note = ('hard ceiling ({0}): 100%' -f $script:ceilWhy) }
+        # the learner: not while pinned, at the ceiling, stalled or with no source temp; its load bin is the CPU package W
+        # for a fan with a CPU source, else the GPU load
+        if ($null -ne $h.raw -and [string]$h.st.why -notin @('pinned', 'ceiling', 'stalled') -and (Test-LearnOn)) {
+            if (-not $h.lr) { $h.lr = New-LearnState }
+            $err = Get-SourceErr $s.source $tm.map
+            if ($null -ne $err) {
+                $ld = $(if (@($s.source | Where-Object { [string]$_ -like 'cpu*' }).Count -gt 0) { $script:cpuWNow } else { $script:gpuLoadNow })
+                $cur = Get-PctOnCurve $s.curve $h.st.ema
+                Step-Learn $h.lr ([string]$h.name) $err $pct $h.raw $ld ($cur -ge $s.maxPct) ($cur -le $s.minPct) (Get-Now)
+            }
+        }
         if (-not $canWrite) { $h.mode = 'monitor'; $h.note = 'monitor-only: would set {0}%' -f $pct; continue }
         if (-not $h.written -and -not $h.below) { $h.mode = 'default'; $h.note = ('waiting: not yet seen below {0} rpm (pump guard)' -f $script:hdrPumpRpmMin); continue }
         $re = $false
@@ -957,31 +1085,609 @@ function Invoke-Headers($cpu, $gpu, [bool]$verify) {
         }
         if (-not $h.written -or $pct -ne $h.lastPct -or $re) {
             Set-HeaderPct $h $pct
-            if (-not $h.written -or $pct -ne $h.lastPct) { Write-Log ('headers: {0} -> {1}% ({2} {3}){4}' -f $h.name, $pct, ($s.source -join '+'), $(if ($null -ne $h.raw) { $h.raw.ToString('0.0', $invC) + ' C' } else { '-' }), $(if ($re) { ' (re-assert)' } else { '' })) }
+            if (-not $h.written -or $pct -ne $h.lastPct) { Write-Log ('headers: {0} -> {1}% ({2} {3}){4}{5}' -f $h.name, $pct, ($s.source -join '+'), $(if ($null -ne $h.raw) { $h.raw.ToString('0.0', $invC) + ' C' } else { '-' }), $(if ($re) { ' (re-assert)' } else { '' }), $(if (Test-DryWrite) { ' (dry-run, not written)' } else { '' })) }
             $h.written = $true
         }
         $h.lastPct = $pct
-        $h.mode = $(if ($DryRun -and -not $script:simHdr) { 'dry-run' } else { 'software' })
+        $h.mode = $(if (Test-DryWrite) { 'dry-run' } else { 'software' })
     }
     Write-HeaderStatus $tm
+}
+# v1.1.1: the CPU package power (W) for fan-status.json cpuPowerW (the app's CPU power tile): LibreHardwareMonitor's
+# Power sensor 'CPU Package' (Intel) or 'Package' (AMD); null when there is no LHM CPU or no such sensor. The CPU is
+# read again only when Get-CpuTemp has not just done it (a ThrottleStop or HWiNFO CPU source skips the LHM read).
+# -SimHeaders: the fixture's top-level cpuPowerW (absent = null)
+function Get-CpuPowerW {
+    if ($script:simHdr) { if ($null -ne $script:simHdr.cpuPowerW) { return [double]$script:simHdr.cpuPowerW }; return $null }
+    if (-not $cpuHw) { return $null }
+    try {
+        if ($null -eq $script:cpuHwAt -or ((Get-Date) - $script:cpuHwAt).TotalSeconds -gt 2) { $cpuHw.Update(); $script:cpuHwAt = Get-Date }
+        foreach ($sn in @('CPU Package', 'Package')) {
+            $s = $cpuHw.Sensors | Where-Object { [string]$_.SensorType -eq 'Power' -and $_.Name -eq $sn } | Select-Object -First 1
+            if ($s -and $null -ne $s.Value -and $s.Value -ge 0 -and $s.Value -lt 1000) { return [double]$s.Value }
+        }
+    } catch {}
+    return $null
 }
 function Write-HeaderStatus($tm) {
     if ($sim -and -not $Config) { return }
     $o = [ordered]@{
         version = 1; at = (Get-Now).ToString('yyyy-MM-ddTHH:mm:ss'); pid = $PID; backend = $script:fan.name; dryRun = [bool]$DryRun
         pumpRpmMin = $script:hdrPumpRpmMin; fanRpmMax = $script:hdrFanRpmMax
+        # v1.1.1 adds curvePct, held and heldWhy per header (Get-HeaderHeld); version stays 1, a 1.1.0 reader ignores them
+        # v1.2.0: the active profile and the ceiling (fan-auto.json has the why); per header the curve and limits are the
+        # ones in force (profile and trim applied) plus trimPct and learnWhy
+        profile = $script:profName; ceiling = [bool]$script:ceil
         headers = @($script:hdrs | ForEach-Object {
-            $s = $_.set
+            $s = $(if ($_.eff) { $_.eff } else { $_.set })
+            $pctNow = $(if ($_.mode -in @('software', 'dry-run', 'monitor', 'fixed')) { $_.st.pct } else { $null })
+            $hdw = Get-HeaderHeld $_.st $_.raw $s $(if ($_.mode -eq 'fixed' -or $_.pump) { $null } else { $pctNow })
             [ordered]@{ id = $_.id; name = $_.name; hw = $_.hw; role = $_.role; roleWhy = $_.roleWhy; enabled = [bool]$s.enabled
-                rpm = $(if ($null -ne $_.rpm) { [math]::Round($_.rpm) } else { $null }); pct = $(if ($_.mode -in @('software', 'dry-run', 'monitor')) { $_.st.pct } else { $null })
+                rpm = $(if ($null -ne $_.rpm) { [math]::Round($_.rpm) } else { $null }); pct = $pctNow
                 mode = $_.mode; note = $_.note; source = @($s.source); sourceTemp = $(if ($null -ne $_.raw) { [math]::Round($_.raw, 1) } else { $null })
-                smoothTemp = $(if ($null -ne $_.st.ema) { [math]::Round($_.st.ema, 1) } else { $null }); curve = @($s.curve); minPct = $s.minPct; maxPct = $s.maxPct }
+                smoothTemp = $(if ($null -ne $_.st.ema) { [math]::Round($_.st.ema, 1) } else { $null }); curve = @($s.curve); minPct = $s.minPct; maxPct = $s.maxPct
+                curvePct = $hdw.curvePct; held = $hdw.held; heldWhy = $hdw.heldWhy; pumpFixedPct = $s.pumpFixedPct
+                trimPct = $(if ($null -ne $s.trim) { [math]::Round([double]$s.trim, 1) } else { $null }); learnWhy = $(if ($_.lr) { [string]$_.lr.why } else { '' }) }
         })
+        # v1.1.1: the CPU package power in watts (Get-CpuPowerW; null when no sensor gives it), additive like the fields above
+        cpuPowerW = $(try { $pw = Get-CpuPowerW; if ($null -ne $pw) { [math]::Round($pw, 1) } else { $null } } catch { $null })
         temps = @($tm.map.Keys | ForEach-Object { [ordered]@{ key = $_; name = $tm.names[$_]; value = [math]::Round($tm.map[$_], 1) } })
     }
     try { Write-JsonAtomic $script:hdrStatePath $o } catch {}
 }
 
+
+# ---- v1.2.0: profiles, the hard ceiling, pins, learning, the thermal log ----
+# Profiles: fan-curve.json "profiles" (the built-ins Quiet, Balanced, Cool and Game are merged in; an entry with a built-in's
+# name replaces it, any other name adds a profile). A profile = temp targets (cpuTargetC, gpuTargetC, boardTargetC) plus,
+# per role, a change of the fan's own curve: radiator and case { shiftC, offsetPct, minPct, maxPct, curve }, pump
+# { fixedPct } (only for a pump the owner opted in with pumpFixedPct, and it only raises it: the pump runs at the higher
+# of the two), laptop { shiftC, offsetRpm, minRpm, maxRpm, curve }.
+# shiftC moves the curve along the temp axis (+5 = the same speed 5 C later, quieter), offsetPct / offsetRpm adds to every
+# point, minPct / maxPct (minRpm / maxRpm) replace the fan's limits (minPct 0 = the fan's own min, never 0%), curve
+# replaces the fan's curve. learn, learnUpPct and learnDownPct bound what the learner may add or take away (a stored trim
+# outside the active profile's bounds is clamped to them when used and when a bound is lowered). The active profile: a
+# pin (fan-control.json "pin", written by
+# the app, the tray, the hotkey and FanCurveApp --profile), else the first "autoProfile" rule that matches (a listed game
+# process runs, or GPU load at or over gpuLoadPct for loadSec; held holdSec after it ends), else fan-curve.json "profile"
+# (default Balanced = the fans' own curves). Over everything: the hard ceiling (CPU >= hardCeilingC, default 85 C, GPU >=
+# gpuCeilingC, default 87 C, or no CPU temp for 2 polls in a row): every driven fan at 100% and the laptop fan at maxRpm,
+# whatever the profile, a pin or the learning says, held until both temps are ceilingReleaseC (5 C) under their limits.
+$script:ctlPath = Join-Path $cfgDir 'fan-control.json'
+$script:learnPath = Join-Path $cfgDir 'fan-learn.json'
+$script:autoPath = Join-Path $cfgDir 'fan-auto.json'
+$script:tlogPath = Join-Path $cfgDir 'thermal-log.csv'
+function Get-BuiltInProfiles {
+    return [ordered]@{
+        Quiet = [ordered]@{ cpuTargetC = 85; gpuTargetC = 80; boardTargetC = 60; learnUpPct = 10; learnDownPct = 15
+            radiator = [ordered]@{ shiftC = 5; offsetPct = -5; maxPct = 75 }; case = [ordered]@{ shiftC = 5; offsetPct = -10; maxPct = 70 }
+            laptop = [ordered]@{ shiftC = 5; offsetRpm = -300; maxRpm = 4200 } }
+        Balanced = [ordered]@{ cpuTargetC = 75; gpuTargetC = 78; boardTargetC = 55; learnUpPct = 10; learnDownPct = 10 }
+        Cool = [ordered]@{ cpuTargetC = 75; gpuTargetC = 70; boardTargetC = 50; learnUpPct = 20; learnDownPct = 5
+            radiator = [ordered]@{ shiftC = -5; offsetPct = 10; minPct = 45 }; case = [ordered]@{ shiftC = -5; offsetPct = 10; minPct = 45 }
+            pump = [ordered]@{ fixedPct = 100 }; laptop = [ordered]@{ shiftC = -5; offsetRpm = 400 } }
+        Game = [ordered]@{ cpuTargetC = 75; gpuTargetC = 75; boardTargetC = 55; learnUpPct = 15; learnDownPct = 5
+            radiator = [ordered]@{ shiftC = -3; offsetPct = 5; minPct = 50 }; case = [ordered]@{ shiftC = -3; offsetPct = 5; minPct = 55 }
+            pump = [ordered]@{ fixedPct = 100 }; laptop = [ordered]@{ offsetRpm = 200; minRpm = 3500 } }
+    }
+}
+# the built-in auto rule (used while fan-curve.json has no "autoProfile" rules): Game while a listed game runs or the GPU
+# is at 85% load or more for 20 s
+function Get-DefaultAutoRules {
+    return @([pscustomobject]@{ profile = 'Game'; gpuLoadPct = 85
+            processes = @('PathOfExile*', 'cs2', 'dota2', 'VALORANT-Win64-Shipping', 'FortniteClient-Win64-Shipping', 'r5apex*', 'eldenring', 'Cyberpunk2077', 'bg3*', 'GTA5', 'RDR2', 'witcher3', 'Overwatch', 'Diablo IV', 'helldivers2') })
+}
+function Test-IsNum($v) { return ($v -is [int] -or $v -is [long] -or $v -is [double] -or $v -is [decimal]) }
+# a number key of a profile part, held inside lo..hi; $def when absent or not a number
+function Get-PNum($o, [string]$k, $def, [double]$lo, [double]$hi) {
+    if ($null -eq $o) { return $def }
+    $v = $o.$k
+    if ($null -eq $v -or -not (Test-IsNum $v)) { return $def }
+    return [double][math]::Max($lo, [math]::Min($hi, [double]$v))
+}
+# a profile's own curve: 2 to 16 [temp, value] points, temps 0..120 rising, values inside lo..hi never falling; else $null
+function ConvertTo-PCurve($c, [double]$lo, [double]$hi) {
+    if ($null -eq $c -or $c -isnot [array]) { return $null }
+    $pts = New-Object System.Collections.Generic.List[object]; $prev = $null
+    foreach ($p in @($c)) {
+        if ($p -isnot [array] -or @($p).Count -ne 2 -or -not (Test-IsNum $p[0]) -or -not (Test-IsNum $p[1])) { return $null }
+        $t = [double]$p[0]; $v = [double]$p[1]
+        if ($t -lt 0 -or $t -gt 120 -or $v -lt $lo -or $v -gt $hi) { return $null }
+        if ($null -ne $prev -and ($t -le $prev[0] -or $v -lt $prev[1])) { return $null }
+        $a = [Array]::CreateInstance([double], 2); $a[0] = $t; $a[1] = $v; $pts.Add($a); $prev = @($t, $v)
+    }
+    if ($pts.Count -lt 2 -or $pts.Count -gt 16) { return $null }
+    return , $pts.ToArray()
+}
+function ConvertTo-PRole($r, [bool]$rpm) {
+    if ($rpm) { return @{ shiftC = (Get-PNum $r 'shiftC' 0.0 -20 20); offset = (Get-PNum $r 'offsetRpm' 0.0 -3000 3000); min = (Get-PNum $r 'minRpm' $null 500 10000); max = (Get-PNum $r 'maxRpm' $null 500 10000); curve = $(if ($r) { ConvertTo-PCurve $r.curve 500 10000 } else { $null }) } }
+    return @{ shiftC = (Get-PNum $r 'shiftC' 0.0 -20 20); offset = (Get-PNum $r 'offsetPct' 0.0 -50 50); min = (Get-PNum $r 'minPct' $null 0 100); max = (Get-PNum $r 'maxPct' $null 0 100); curve = $(if ($r) { ConvertTo-PCurve $r.curve 0 100 } else { $null }) }
+}
+function ConvertTo-Profile([string]$name, $p) {
+    $fx = $null
+    if ($p -and $p.pump -and (Test-IsNum $p.pump.fixedPct)) { $v = [double]$p.pump.fixedPct; if ($v -eq [math]::Floor($v) -and $v -ge 60 -and $v -le 100) { $fx = [int]$v } }
+    return @{ name = $name; cpuTargetC = (Get-PNum $p 'cpuTargetC' 75.0 40 95); gpuTargetC = (Get-PNum $p 'gpuTargetC' 78.0 40 95); boardTargetC = (Get-PNum $p 'boardTargetC' 55.0 30 90)
+        learn = $(if ($p -and $null -ne $p.learn) { $p.learn -eq $true } else { $true })
+        learnUpPct = (Get-PNum $p 'learnUpPct' 10.0 0 50); learnDownPct = (Get-PNum $p 'learnDownPct' 10.0 0 50)
+        radiator = (ConvertTo-PRole $(if ($p) { $p.radiator } else { $null }) $false); case = (ConvertTo-PRole $(if ($p) { $p.case } else { $null }) $false)
+        laptop = (ConvertTo-PRole $(if ($p) { $p.laptop } else { $null }) $true); pumpFixedPct = $fx }
+}
+# an auto rule's process name as a -like pattern that never throws: * and ? are wildcards; a name the wildcard parser
+# refuses (an unbalanced [, e.g. "MyGame[x64") is matched as plain text instead (escaped); noted in $script:procPatBad and
+# logged by Read-ProfileConfig after the rules are built (Write-Log writes to the output stream, so never inside the pipeline)
+$script:procPatBad = New-Object System.Collections.Generic.List[string]
+function ConvertTo-ProcPattern([string]$p) {
+    try { [void]((New-Object System.Management.Automation.WildcardPattern($p, [System.Management.Automation.WildcardOptions]::IgnoreCase)).IsMatch('x')); return $p } catch {
+        $script:procPatBad.Add($p)
+        return [System.Management.Automation.WildcardPattern]::Escape($p)
+    }
+}
+function Test-ProcMatch([string]$name, [string]$pat) {
+    try { return ($name -like $pat) } catch { return ($name -ieq $pat) }
+}
+function Find-ProfileName([string]$n) {
+    if (-not $n) { return $null }
+    return @($script:profiles.get_Keys() | Where-Object { $_ -ieq $n.Trim() } | Select-Object -First 1)[0]
+}
+$script:profiles = [ordered]@{}; $script:profDefault = 'Balanced'; $script:autoCfg = @{ enabled = $false; rules = @() }
+$script:ceilC = 85.0; $script:gpuCeilC = 87.0; $script:ceilRelC = 5.0; $script:learnCfg = $true; $script:tlogEvery = 10.0; $script:tlogMaxKB = 4096.0
+$script:profCfgTime = [datetime]::MinValue; $script:profCfgBad = ''
+# the profile keys of a config object: profiles, profile, autoProfile, hardCeilingC, gpuCeilingC, ceilingReleaseC, learning,
+# thermalLogEverySec, thermalLogMaxKB (every number held inside its range; a profile curve that breaks a rule is ignored, logged)
+function Read-ProfileConfig($c, [switch]$Quiet) {
+    $bi = Get-BuiltInProfiles; $m = [ordered]@{}
+    foreach ($k in $bi.Keys) { $m[$k] = $bi[$k] }
+    if ($c.profiles -is [System.Management.Automation.PSCustomObject]) {
+        foreach ($pp in $c.profiles.PSObject.Properties) {
+            $nm = ([string]$pp.Name).Trim()
+            if (-not $nm -or $pp.Value -isnot [System.Management.Automation.PSCustomObject]) { continue }
+            $hit = @($m.get_Keys() | Where-Object { $_ -ieq $nm } | Select-Object -First 1)[0]
+            if ($hit) { $m[$hit] = $pp.Value } else { $m[$nm] = $pp.Value }
+            foreach ($r in 'radiator', 'case', 'laptop') {
+                $pr = $pp.Value.$r
+                if ($pr -and $null -ne $pr.curve -and $null -eq (ConvertTo-PCurve $pr.curve $(if ($r -eq 'laptop') { 500 } else { 0 }) $(if ($r -eq 'laptop') { 10000 } else { 100 }))) {
+                    if (-not $Quiet) { Write-Log ('profile {0}: the {1} curve is not valid (2 to 16 [temp, value] points, temps rising, values never falling): ignored, the fan''s own curve runs' -f $nm, $r) }
+                }
+            }
+        }
+    }
+    $script:profiles = [ordered]@{}
+    foreach ($k in $m.get_Keys()) { $script:profiles[$k] = ConvertTo-Profile $k $m[$k] }
+    $d = [string]$c.profile
+    $hit = Find-ProfileName $d
+    $script:profDefault = $(if ($hit) { $hit } else { 'Balanced' })
+    if ($d -and -not $hit -and -not $Quiet) { Write-Log ('profile: {0} (fan-curve.json "profile") is not a profile: Balanced is the default' -f $d) }
+    $a = $c.autoProfile
+    $src = $(if ($a -and $null -ne $a.rules) { @($a.rules) } else { @(Get-DefaultAutoRules) })
+    $rules = @(); $script:procPatBad.Clear()
+    foreach ($r in $src) {
+        if (-not $r) { continue }
+        $ph = Find-ProfileName ([string]$r.profile)
+        if (-not $ph) { if (-not $Quiet) { Write-Log ('profile: auto rule for {0} skipped (no such profile)' -f [string]$r.profile) }; continue }
+        $rules += @{ profile = $ph; processes = @(@($r.processes) | Where-Object { $_ } | ForEach-Object { ([string]$_).Trim() -replace '(?i)\.exe$', '' } | Where-Object { $_ } | ForEach-Object { ConvertTo-ProcPattern $_ })
+            gpuLoadPct = (Get-PNum $r 'gpuLoadPct' $null 1 100) }
+    }
+    if (-not $Quiet) { foreach ($bp in $script:procPatBad) { Write-Log ('profile: auto rule process {0} is not a valid wildcard ([ ] unbalanced): matched as plain text' -f $bp) } }
+    $script:autoCfg = @{ enabled = $(if ($a -and $null -ne $a.enabled) { $a.enabled -eq $true } else { $true }); rules = $rules
+        holdSec = (Get-PNum $a 'holdSec' 60.0 0 3600); everySec = (Get-PNum $a 'everySec' 5.0 2 60); loadSec = (Get-PNum $a 'loadSec' 20.0 0 600) }
+    $script:ceilC = Get-PNum $c 'hardCeilingC' 85.0 60 100
+    $script:gpuCeilC = Get-PNum $c 'gpuCeilingC' 87.0 60 100
+    $script:ceilRelC = Get-PNum $c 'ceilingReleaseC' 5.0 1 20
+    $script:learnCfg = $(if ($null -ne $c.learning) { $c.learning -eq $true } else { $true })
+    $script:tlogEvery = Get-PNum $c 'thermalLogEverySec' 10.0 0 3600
+    if ($script:tlogEvery -gt 0 -and $script:tlogEvery -lt 3) { $script:tlogEvery = 3.0 }
+    $script:tlogMaxKB = Get-PNum $c 'thermalLogMaxKB' 4096.0 1 102400
+}
+# the profile keys read so that no value of an unexpected shape (a hand edit) ever stops the script: when Read-ProfileConfig
+# throws, the last good profile settings stay (at start: the built-ins, as with no profile keys), logged; -RestoreAuto,
+# -Calibrate, -AmbientOnce, the loop and the hard ceiling always run
+function Read-ProfileConfigSafe($c, [switch]$Quiet) {
+    $names = @('profiles', 'profDefault', 'autoCfg', 'ceilC', 'gpuCeilC', 'ceilRelC', 'learnCfg', 'tlogEvery', 'tlogMaxKB')
+    $keep = @{}; foreach ($n in $names) { $keep[$n] = (Get-Variable -Scope Script -Name $n -ValueOnly -ErrorAction SilentlyContinue) }
+    try { Read-ProfileConfig $c -Quiet:$Quiet }
+    catch {
+        $msg = $_.Exception.Message
+        if ($keep.profiles -and $keep.profiles.get_Count() -gt 0) { foreach ($n in $names) { Set-Variable -Scope Script -Name $n -Value $keep[$n] }; $was = 'the last good profile settings stay' }
+        else { Read-ProfileConfig ([pscustomobject]@{}) -Quiet; $was = 'the built-in profiles run' }
+        if (-not $Quiet) { Write-Log ('profile: the profile keys of fan-curve.json could not be read ({0}): {1}' -f $msg, $was) }
+    }
+}
+# hot reload of the profile keys: fan-curve.json changed on disk -> read again (a file that does not parse keeps the last good)
+function Update-ProfileConfig {
+    if ($sim -and -not $Config) { return }
+    try { $t = (Get-Item -LiteralPath $cfgPath).LastWriteTimeUtc } catch { return }
+    if ($t -eq $script:profCfgTime) { return }
+    try { $raw = [System.IO.File]::ReadAllText($cfgPath) | ConvertFrom-Json } catch {
+        if ($script:profCfgBad -ne $_.Exception.Message) { $script:profCfgBad = $_.Exception.Message; Write-Log ('profile: fan-curve.json unreadable, the last good profiles stay: {0}' -f $_.Exception.Message) }
+        return
+    }
+    $script:profCfgTime = $t; $script:profCfgBad = ''
+    if ($raw -isnot [System.Management.Automation.PSCustomObject]) { return }
+    Read-ProfileConfigSafe $raw
+    Limit-Trims
+    Write-Log ('profile: settings read: profiles {0}; default {1}; auto {2}; ceiling CPU {3} C, GPU {4} C; learning {5}' -f (@($script:profiles.get_Keys()) -join ', '), $script:profDefault,
+        $(if ($script:autoCfg.enabled) { 'on (' + (@($script:autoCfg.rules | ForEach-Object { $_.profile }) -join ', ') + ')' } else { 'off' }), $script:ceilC, $script:gpuCeilC, $(if ($script:learnCfg) { 'on' } else { 'off' }))
+}
+
+# fan-control.json (the app, the tray, the hotkey and FanCurveApp --profile write it; read again within one poll):
+# { "pin": "<profile>" or null, "learning": true/false, "pins": { "<fan header>": percent 20..100 }, "pinRpm": rpm or null
+# (laptop), "resetLearnAt": "<any new text clears what was learned>" }
+$script:ctl = @{ pin = $null; learning = $true; pins = @{}; pinRpm = $null; resetLearnAt = '' }; $script:ctlTime = [datetime]::MinValue; $script:ctlBad = ''; $script:pinWarn = ''
+function Read-ControlFile {
+    if ($sim -and -not $Config) { return }
+    if (-not (Test-Path -LiteralPath $script:ctlPath)) {
+        if ($script:ctlTime -ne [datetime]::MinValue) { $script:ctlTime = [datetime]::MinValue; $script:ctl = @{ pin = $null; learning = $true; pins = @{}; pinRpm = $null; resetLearnAt = $script:ctl.resetLearnAt }; Write-Log 'control: fan-control.json removed: no pins, learning on' }
+        return
+    }
+    try { $t = (Get-Item -LiteralPath $script:ctlPath).LastWriteTimeUtc } catch { return }
+    if ($t -eq $script:ctlTime) { return }
+    try { $raw = [System.IO.File]::ReadAllText($script:ctlPath) | ConvertFrom-Json; if ($raw -isnot [System.Management.Automation.PSCustomObject]) { throw 'not a JSON object' } } catch {
+        if ($script:ctlBad -ne $_.Exception.Message) { $script:ctlBad = $_.Exception.Message; Write-Log ('control: fan-control.json unreadable, the last settings stay: {0}' -f $_.Exception.Message) }
+        return
+    }
+    $script:ctlTime = $t; $script:ctlBad = ''
+    $n = @{ pin = $null; learning = $true; pins = @{}; pinRpm = $null; resetLearnAt = '' }
+    if ($raw.pin -is [string] -and $raw.pin.Trim()) { $n.pin = $raw.pin.Trim() }
+    if ($null -ne $raw.learning) { $n.learning = ($raw.learning -eq $true) }
+    if ($raw.pins -is [System.Management.Automation.PSCustomObject]) {
+        foreach ($pp in $raw.pins.PSObject.Properties) { if (Test-IsNum $pp.Value) { $n.pins[[string]$pp.Name] = [int][math]::Round([math]::Max(20, [math]::Min(100, [double]$pp.Value))) } }
+    }
+    $n.pinRpm = Get-PNum $raw 'pinRpm' $null 500 10000
+    if ($raw.resetLearnAt) { $n.resetLearnAt = [string]$raw.resetLearnAt }
+    Write-Log ('control: pin {0}; learning {1}; fan pins {2}{3}' -f $(if ($n.pin) { $n.pin } else { 'none' }), $(if ($n.learning) { 'on' } else { 'off' }),
+        $(if ($n.pins.get_Count() -gt 0) { (@($n.pins.get_Keys() | Sort-Object | ForEach-Object { '{0}={1}%' -f $_, $n.pins[$_] }) -join ', ') } else { 'none' }), $(if ($null -ne $n.pinRpm) { '; laptop fan pinned at {0} rpm' -f $n.pinRpm } else { '' }))
+    $script:ctl = $n
+    if ($n.resetLearnAt -and $n.resetLearnAt -ne $script:learn.resetAt) { Reset-Learning $n.resetLearnAt }
+}
+
+# what auto switching reads: the running process names (no .exe), the GPU load (%); -SimHeaders / -SimLoad: the fixture's
+# "load": [ { "processes": [...], "gpuLoad": N }, ... ] per poll
+function Get-GpuLoad {
+    if ($script:simLd) { return $null }
+    foreach ($g in @($script:gpuHw)) {
+        try { $s = $g.Sensors | Where-Object { [string]$_.SensorType -eq 'Load' -and $_.Name -eq 'GPU Core' } | Select-Object -First 1; if ($s -and $null -ne $s.Value) { return [double]$s.Value } } catch {}
+    }
+    return $null
+}
+function Get-LoadNow {
+    # a test run never reads the real process list (a game running on the test machine must not switch a test's profile)
+    if ($sim -or $script:simLd) {
+        $rows = @($(if ($script:simLd) { $script:simLd.load } else { $null }) | Where-Object { $null -ne $_ })
+        if ($rows.Count -eq 0) { return @{ procs = @(); gpuLoad = $null } }
+        $r = $rows[[math]::Min($script:simPoll, $rows.Count - 1)]
+        return @{ procs = @(@($r.processes) | Where-Object { $_ } | ForEach-Object { ([string]$_) -replace '(?i)\.exe$', '' }); gpuLoad = $(if (Test-IsNum $r.gpuLoad) { [double]$r.gpuLoad } else { $null }) }
+    }
+    $names = New-Object System.Collections.Generic.List[string]
+    try { foreach ($p in [System.Diagnostics.Process]::GetProcesses()) { try { $names.Add($p.ProcessName) } catch {}; $p.Dispose() } } catch {}
+    return @{ procs = $names.ToArray(); gpuLoad = $script:gpuLoadNow }
+}
+$script:prof = $null; $script:profName = ''; $script:profWhy = ''; $script:autoHit = $null; $script:autoUntil = [datetime]::MinValue; $script:autoAt = [datetime]::MinValue; $script:autoHeld = $false
+$script:loadSince = @{}; $script:simPoll = 0; $script:simLd = $null; $script:gpuLoadNow = $null; $script:cpuWNow = $null
+function Select-Profile($now) {
+    Read-ControlFile
+    $name = $null; $why = ''
+    if ($script:ctl.pin) {
+        $hit = Find-ProfileName $script:ctl.pin
+        if ($hit) { $name = $hit; $why = 'pinned (app, tray, hotkey or command line)' }
+        elseif ($script:pinWarn -ne $script:ctl.pin) { $script:pinWarn = $script:ctl.pin; Write-Log ('control: pin {0} is not a profile: ignored' -f $script:ctl.pin) }
+    }
+    if (-not $name -and $script:autoCfg.enabled -and @($script:autoCfg.rules).Count -gt 0) {
+        if ($script:simLd -or ($now - $script:autoAt).TotalSeconds -ge $script:autoCfg.everySec) {
+            $script:autoAt = $now
+            $ld = Get-LoadNow; $hit = $null
+            for ($i = 0; $i -lt @($script:autoCfg.rules).Count; $i++) {
+                $r = @($script:autoCfg.rules)[$i]
+                $pm = $null
+                foreach ($pn in $ld.procs) { foreach ($pat in $r.processes) { if (Test-ProcMatch $pn $pat) { $pm = $pn; break } }; if ($pm) { break } }
+                if ($pm) { $hit = @{ profile = $r.profile; why = ('auto: {0}.exe is running' -f $pm) }; break }
+                if ($null -ne $r.gpuLoadPct -and $null -ne $ld.gpuLoad -and $ld.gpuLoad -ge $r.gpuLoadPct) {
+                    if (-not $script:loadSince.ContainsKey($i)) { $script:loadSince[$i] = $now }
+                    if (($now - $script:loadSince[$i]).TotalSeconds -ge $script:autoCfg.loadSec) { $hit = @{ profile = $r.profile; why = ('auto: GPU load {0:N0}% (at or over {1:N0}% for {2:N0} s)' -f $ld.gpuLoad, $r.gpuLoadPct, $script:autoCfg.loadSec) }; break }
+                } else { $script:loadSince.Remove($i) }
+            }
+            if ($hit) { $script:autoHit = $hit; $script:autoUntil = $now.AddSeconds($script:autoCfg.holdSec); $script:autoHeld = $false }
+            elseif ($script:autoHit -and $now -ge $script:autoUntil) { $script:autoHit = $null }
+            elseif ($script:autoHit) { $script:autoHeld = $true }
+        }
+        if ($script:autoHit) {
+            $name = $script:autoHit.profile; $why = $script:autoHit.why
+            if ($script:autoHeld) { $why = ('{0}; held until {1} (holdSec {2:N0} s)' -f ($why -replace ' is running$', ' stopped' -replace '^auto: GPU load .*', 'auto: GPU load dropped'), $script:autoUntil.ToString('HH:mm:ss'), $script:autoCfg.holdSec) }
+        }
+    }
+    if (-not $name) { $name = $script:profDefault; $why = $(if ($script:autoCfg.enabled -and @($script:autoCfg.rules).Count -gt 0) { 'default (fan-curve.json "profile"; no auto rule matches)' } else { 'default (fan-curve.json "profile")' }) }
+    if ($name -ne $script:profName) { Write-Log ('profile: {0} -> {1} ({2})' -f $(if ($script:profName) { $script:profName } else { 'start' }), $name, $why) }
+    $script:profName = $name; $script:prof = $script:profiles[$name]; $script:profWhy = $why
+}
+
+# the hard ceiling: over every profile, pin and trim
+$script:ceil = $false; $script:ceilWhy = ''; $script:cpuSeen = $false; $script:cpuNullRun = 0
+function Update-Ceiling($cpu, $gpu) {
+    if ($null -ne $cpu) { $script:cpuSeen = $true; $script:cpuNullRun = 0 } else { $script:cpuNullRun++ }
+    $trig = ''
+    if ($null -ne $cpu -and [double]$cpu -ge $script:ceilC) { $trig = ('CPU {0} C at or over {1} C' -f ([double]$cpu).ToString('0.0', $invC), $script:ceilC.ToString('0.#', $invC)) }
+    elseif ($null -ne $gpu -and [double]$gpu -ge $script:gpuCeilC) { $trig = ('GPU {0} C at or over {1} C' -f ([double]$gpu).ToString('0.0', $invC), $script:gpuCeilC.ToString('0.#', $invC)) }
+    elseif ($script:cpuSeen -and $script:cpuNullRun -ge 2) { $trig = ('sensor loss: no CPU temp for {0} polls' -f $script:cpuNullRun) }
+    elseif ($null -eq $cpu -and $null -eq $gpu) { $trig = 'sensor loss: no temperature' }
+    $why = $trig
+    if (-not $why -and $script:ceil) {
+        $cOk = ($null -eq $cpu -or [double]$cpu -lt $script:ceilC - $script:ceilRelC)
+        $gOk = ($null -eq $gpu -or [double]$gpu -lt $script:gpuCeilC - $script:ceilRelC)
+        if (-not ($cOk -and $gOk)) { $why = $script:ceilWhy }
+    }
+    if ($why -and -not $script:ceil) { Write-Log ('ceiling: {0}: every driven fan at full speed (profile, pins and learning set aside)' -f $why) }
+    elseif (-not $why -and $script:ceil) { Write-Log ('ceiling: released (temps {0} C under the limits); back to profile {1}' -f $script:ceilRelC.ToString('0.#', $invC), $script:profName) }
+    $script:ceil = [bool]$why
+    if ($why) { $script:ceilWhy = $why }
+}
+
+# learned state (fan-learn.json): trims per profile and fan (percent added to the profile's curve), the sensitivity table
+# per fan ("<load bin>|<percent bin>" -> [steady temp, samples]) and the settle time per fan (s after a 5% step until the
+# temp holds still)
+$script:learn = @{ trims = @{}; sens = @{}; tau = @{}; resetAt = '' }; $script:learnDirty = $false; $script:learnSavedAt = [datetime]::MinValue
+function Read-LearnFile {
+    if (-not (Test-Path -LiteralPath $script:learnPath)) { return }
+    try {
+        $j = [System.IO.File]::ReadAllText($script:learnPath) | ConvertFrom-Json
+        $l = @{ trims = @{}; sens = @{}; tau = @{}; resetAt = [string]$j.resetAt }
+        if ($j.trims) { foreach ($p in $j.trims.PSObject.Properties) { $l.trims[$p.Name] = @{}; foreach ($f in $p.Value.PSObject.Properties) { if (Test-IsNum $f.Value) { $l.trims[$p.Name][$f.Name] = [double][math]::Max(-50, [math]::Min(50, [double]$f.Value)) } } } }
+        if ($j.sens) { foreach ($f in $j.sens.PSObject.Properties) { $l.sens[$f.Name] = @{}; foreach ($b in $f.Value.PSObject.Properties) { $v = @($b.Value); if ($v.Count -eq 2 -and (Test-IsNum $v[0]) -and (Test-IsNum $v[1])) { $l.sens[$f.Name][$b.Name] = @([double]$v[0], [int]$v[1]) } } } }
+        if ($j.tau) { foreach ($f in $j.tau.PSObject.Properties) { if (Test-IsNum $f.Value) { $l.tau[$f.Name] = [double]$f.Value } } }
+        $script:learn = $l
+        Write-Log ('learn: fan-learn.json read: {0} trim(s), {1} fan(s) with a sensitivity table' -f [int](@($l.trims.get_Values() | ForEach-Object { $_.get_Count() }) | Measure-Object -Sum).Sum, $l.sens.get_Count())
+    } catch {
+        Write-Log ('learn: fan-learn.json unreadable ({0}): learning starts fresh; the file is kept as fan-learn.json.bad' -f $_.Exception.Message)
+        try { Move-Item -LiteralPath $script:learnPath -Destination ($script:learnPath + '.bad') -Force } catch {}
+    }
+}
+function Save-LearnFile {
+    if ($sim -and -not $Config) { return }
+    $o = [ordered]@{ version = 1; at = (Get-Now).ToString('yyyy-MM-ddTHH:mm:ss'); resetAt = $script:learn.resetAt
+        note = 'written by fan-curve.ps1: what the learner found (trims per profile and fan in percent, steady temp per load and percent bin, settle seconds). Reset learning in the app clears it.'
+        trims = [ordered]@{}; sens = [ordered]@{}; tau = [ordered]@{} }
+    foreach ($p in $script:learn.trims.get_Keys()) { $o.trims[$p] = [ordered]@{}; foreach ($f in $script:learn.trims[$p].get_Keys()) { $o.trims[$p][$f] = [math]::Round($script:learn.trims[$p][$f], 1) } }
+    foreach ($f in $script:learn.sens.get_Keys()) { $o.sens[$f] = [ordered]@{}; foreach ($b in $script:learn.sens[$f].get_Keys()) { $v = $script:learn.sens[$f][$b]; $a = [Array]::CreateInstance([object], 2); $a[0] = [math]::Round($v[0], 2); $a[1] = [int]$v[1]; $o.sens[$f][$b] = $a } }
+    foreach ($f in $script:learn.tau.get_Keys()) { $o.tau[$f] = [math]::Round($script:learn.tau[$f], 0) }
+    try { Write-JsonAtomic $script:learnPath $o 6; $script:learnDirty = $false; $script:learnSavedAt = Get-Now } catch { Write-Log ('learn: fan-learn.json write failed: {0}' -f $_.Exception.Message) }
+}
+# Reset learning (the app writes a new fan-control.json resetLearnAt): every trim, table and settle time cleared; nothing
+# else changes (the fans, the profile, the pins, the thermal log and the status files go on as before)
+function Reset-Learning([string]$at) {
+    $script:learn = @{ trims = @{}; sens = @{}; tau = @{}; resetAt = $at }
+    foreach ($h in $script:hdrs) { $h.lr = $null }
+    $script:lapLr = $null
+    $script:learnDirty = $true
+    Write-Log ('learn: reset ({0}): every trim, sensitivity table and settle time cleared' -f $at)
+    Save-LearnFile
+}
+# the active profile's trim for a fan, always inside the profile's +learnUpPct / -learnDownPct (a trim learned under a
+# wider bound, or kept in fan-learn.json from before the bound was lowered, is clamped here at use time and the clamped
+# value kept; no log here: this returns a value, Limit-Trims logs)
+function Get-Trim([string]$fan) {
+    $t = $script:learn.trims[$script:profName]
+    if (-not ($t -and $t.ContainsKey($fan))) { return 0.0 }
+    $v = [double]$t[$fan]; $p = $script:prof
+    if (-not $p) { return $v }
+    $c = [double][math]::Max(-[double]$p.learnDownPct, [math]::Min([double]$p.learnUpPct, $v))
+    if ($c -ne $v) { $t[$fan] = $c; $script:learnDirty = $true }
+    return $c
+}
+# every stored trim inside its own profile's current bounds: after fan-learn.json is read and after the profile keys of
+# fan-curve.json are read again (a bound lowered in the app or by hand); each clamp logged and saved
+function Limit-Trims {
+    if (-not $script:profiles) { return }
+    foreach ($pn in @($script:learn.trims.get_Keys())) {
+        $p = $script:profiles[[string]$pn]; if (-not $p) { continue }
+        $t = $script:learn.trims[$pn]
+        foreach ($f in @($t.get_Keys())) {
+            $v = [double]$t[$f]; $c = [double][math]::Max(-[double]$p.learnDownPct, [math]::Min([double]$p.learnUpPct, $v))
+            if ($c -ne $v) {
+                $t[$f] = $c; $script:learnDirty = $true
+                Write-Log ('learn: trim {0} ({1}) {2}% -> {3}%: inside the profile limits +{4}% / -{5}%' -f $f, $pn, $v.ToString('+0.#;-0.#;0', $invC), $c.ToString('+0.#;-0.#;0', $invC), ([double]$p.learnUpPct).ToString('0.#', $invC), ([double]$p.learnDownPct).ToString('0.#', $invC))
+            }
+        }
+    }
+}
+function Set-Trim([string]$fan, [double]$v) {
+    if (-not $script:learn.trims.ContainsKey($script:profName)) { $script:learn.trims[$script:profName] = @{} }
+    $script:learn.trims[$script:profName][$fan] = $v; $script:learnDirty = $true
+}
+function Get-LearnOffWhy {
+    if (-not $script:learnCfg) { return 'off in fan-curve.json ("learning": false)' }
+    if (-not $script:ctl.learning) { return 'off in the app (fan-control.json "learning": false)' }
+    if ($script:prof -and -not $script:prof.learn) { return ('off for profile {0} ("learn": false)' -f $script:profName) }
+    return ''
+}
+function Test-LearnOn { return [bool]($script:prof -and -not (Get-LearnOffWhy)) }
+function Get-SensKey($load, [double]$pct, [int]$add = 0) {
+    $lb = $(if ($null -eq $load) { 'na' } else { [string]([int]([math]::Floor([double]$load / 20.0) * 20)) })
+    return ('{0}|{1}' -f $lb, ([int]([math]::Round($pct / 10.0, [MidpointRounding]::AwayFromZero) * 10) + $add))
+}
+function Add-Sens([string]$fan, $load, [double]$pct, [double]$temp) {
+    if (-not $script:learn.sens.ContainsKey($fan)) { $script:learn.sens[$fan] = @{} }
+    $k = Get-SensKey $load $pct; $t = $script:learn.sens[$fan]
+    if ($t.ContainsKey($k)) { $v = $t[$k]; $t[$k] = @(($v[0] + 0.1 * ($temp - $v[0])), [int][math]::Min(9999, $v[1] + 1)) } else { $t[$k] = @($temp, 1) }
+    $script:learnDirty = $true
+}
+# the C one more 10% of this fan buys at this load (steady temp at this percent bin minus at the next one up), $null until
+# both bins have 3 or more steady samples
+function Get-SensGain([string]$fan, $load, [double]$pct) {
+    $t = $script:learn.sens[$fan]; if (-not $t) { return $null }
+    $a = $t[(Get-SensKey $load $pct)]; $b = $t[(Get-SensKey $load $pct 10)]
+    if ($null -eq $a -or $null -eq $b -or $a[1] -lt 3 -or $b[1] -lt 3) { return $null }
+    return [double]($a[0] - $b[0])
+}
+# the learner for one fan, each poll. $err = how far the hottest of its source temps is over its target (C), $pct = the
+# percent set (0..100 of its range), $temp = the source temp, $load = the load bin source ($null = unknown), $atMax /
+# $atMin = the profile curve plus the trim already reaches the fan's max / min. A 60 s steady window (percent within 2,
+# temp within 1 C) adds to the sensitivity table and gives the settle time after a step of 5% or more. Every settle time
+# (20 to 120 s, 30 s until one is known) the mean error decides: over target by more than 1 C -> trim up 1 to 4% (held when
+# the table says 10% more fan buys under 0.5 C here: noise for nothing), under target by more than 3 C -> trim down 1%
+# (quieter), back under target with a trim over 0 -> down 1%; inside the band it holds. A rise of 3 C or more in 20 s with
+# a trim under 0 puts the trim back to 0 at once (against the oldest sample of the last 20 s). Bounds: +learnUpPct / -learnDownPct of the active profile.
+function Step-Learn($st, [string]$key, [double]$err, [double]$pct, [double]$temp, $load, [bool]$atMax, [bool]$atMin, $now) {
+    $st.gain = Get-SensGain $key $load $pct
+    $st.win.Add(@($now, $temp, $pct))
+    while ($st.win.Count -gt 1 -and ($now - $st.win[0][0]).TotalSeconds -gt 75) { $st.win.RemoveAt(0) }
+    if ($null -ne $st.lastPct -and [math]::Abs($pct - $st.lastPct) -ge 5) { $st.changeAt = $now }
+    $st.lastPct = $pct
+    $first = $st.win[0]
+    if (($now - $first[0]).TotalSeconds -ge 60) {
+        $tMin = 999.0; $tMax = -999.0; $pMin = 999.0; $pMax = -999.0; $sum = 0.0
+        foreach ($w in $st.win) { $tv = [double]$w[1]; $pv = [double]$w[2]; $sum += $tv; if ($tv -lt $tMin) { $tMin = $tv }; if ($tv -gt $tMax) { $tMax = $tv }; if ($pv -lt $pMin) { $pMin = $pv }; if ($pv -gt $pMax) { $pMax = $pv } }
+        if (($tMax - $tMin) -le 1.0 -and ($pMax - $pMin) -le 2) {
+            Add-Sens $key $load $pct ($sum / $st.win.Count)
+            if ($null -ne $st.changeAt) {
+                $settle = [math]::Max(0.0, ($first[0] - $st.changeAt).TotalSeconds)
+                $old = $script:learn.tau[$key]
+                $script:learn.tau[$key] = $(if ($null -eq $old) { $settle } else { 0.7 * [double]$old + 0.3 * $settle })
+                $st.changeAt = $null; $script:learnDirty = $true
+            }
+        }
+    }
+    $trim = Get-Trim $key
+    # a load step: the temp jumped 3 C or more against the oldest sample of the last 20 s while the trim is under 0 -> back to 0 now
+    $back = $null
+    foreach ($w in $st.win) { if (($now - $w[0]).TotalSeconds -le 20) { $back = $w; break } }
+    if ($trim -lt 0 -and $null -ne $back -and ($temp - [double]$back[1]) -ge 3) {
+        Set-Trim $key 0; $st.why = ('temp rising fast (+{0} C in {1:N0} s): trim back to 0' -f ($temp - [double]$back[1]).ToString('0.0', $invC), ($now - $back[0]).TotalSeconds); $st.errSum = 0.0; $st.errN = 0; $st.stepAt = $now
+        Write-Log ('learn: {0} ({1}): {2}' -f $key, $script:profName, $st.why)
+        return
+    }
+    $st.errSum += $err; $st.errN++
+    $tau = $script:learn.tau[$key]
+    $every = [math]::Max(20.0, [math]::Min(120.0, $(if ($null -ne $tau) { [double]$tau } else { 30.0 })))
+    if ($null -eq $st.stepAt) { $st.stepAt = $now; return }
+    if (($now - $st.stepAt).TotalSeconds -lt $every) { return }
+    $avg = $st.errSum / [math]::Max(1, $st.errN); $st.errSum = 0.0; $st.errN = 0; $st.stepAt = $now
+    $p = $script:prof; $new = $trim; $a = [math]::Abs($avg).ToString('0.0', $invC)
+    $gain = Get-SensGain $key $load $pct
+    if ($avg -gt 1.0) {
+        if ($atMax) { $why = ('{0} C over target, the fan is at its max: hold' -f $a) }
+        elseif ($trim -ge $p.learnUpPct) { $why = ('{0} C over target, trim at the profile limit +{1}%' -f $a, $p.learnUpPct) }
+        elseif ($null -ne $gain -and $gain -lt 0.5) { $why = ('{0} C over target, but 10% more fan buys only {1} C here: hold (least noise)' -f $a, $gain.ToString('0.0', $invC)) }
+        else { $step = [math]::Min(4, [math]::Max(1, [math]::Round($avg))); $new = [math]::Min($p.learnUpPct, $trim + $step); $why = ('{0} C over target: +{1}%' -f $a, ($new - $trim)) }
+    }
+    elseif ($avg -lt -3.0) {
+        if ($atMin) { $why = ('{0} C under target, the fan is at its min: hold' -f $a) }
+        elseif ($trim -le -$p.learnDownPct) { $why = ('{0} C under target, trim at the profile limit -{1}%' -f $a, $p.learnDownPct) }
+        else { $new = $trim - 1; $why = ('{0} C under target: -1% (quieter)' -f $a) }
+    }
+    elseif ($avg -lt -1.0 -and $trim -gt 0) { $new = $trim - 1; $why = ('back under target ({0} C): -1%' -f $a) }
+    else { $why = ('inside the target band ({0} C {1}): hold' -f $a, $(if ($avg -ge 0) { 'over' } else { 'under' })) }
+    if ($new -ne $trim) { Set-Trim $key $new; Write-Log ('learn: {0} ({1}): {2}; trim now {3}%' -f $key, $script:profName, $why, ([double]$new).ToString('+0;-0;0', $invC)) }
+    $st.why = $why; $st.err = $avg
+}
+function New-LearnState { return @{ gain = $null; win = (New-Object System.Collections.Generic.List[object]); lastPct = $null; changeAt = $null; errSum = 0.0; errN = 0; stepAt = $null; why = 'collecting the first samples'; err = $null } }
+# the error of a fan: the hottest of its source temps against its own target (cpu* -> cpuTargetC, gpu* -> gpuTargetC,
+# anything else -> boardTargetC); $null when none reads
+function Get-SourceErr($src, $temps) {
+    $best = $null
+    foreach ($k in @($src)) {
+        $v = $temps[[string]$k]; if ($null -eq $v) { continue }
+        $tg = $(if ([string]$k -like 'cpu*') { $script:prof.cpuTargetC } elseif ([string]$k -like 'gpu*') { $script:prof.gpuTargetC } else { $script:prof.boardTargetC })
+        $e = [double]$v - $tg
+        if ($null -eq $best -or $e -gt $best) { $best = $e }
+    }
+    return $best
+}
+# the header's settings under the active profile and its learned trim (the curve shifted and offset, the limits replaced)
+function Get-EffSettings($h) {
+    $s = $h.set; $p = $script:prof
+    if (-not $p -or -not $s) { return $s }
+    if ($h.pump -or $h.role -notin @('radiator', 'case')) {
+        # a profile's pump speed only raises the owner's fixed pump speed (pumpFixedPct), never lowers it
+        if ($h.pump -and $null -ne $p.pumpFixedPct -and $null -ne $s.pumpFixedPct) { $e = $s.Clone(); $e.pumpFixedPct = [int][math]::Max([int]$s.pumpFixedPct, [int]$p.pumpFixedPct); return $e }
+        return $s
+    }
+    $r = $p[$h.role]
+    $e = $s.Clone()
+    $trim = $(if (Test-LearnOn) { Get-Trim $h.name } else { 0.0 })
+    $base = $(if ($r.curve) { $r.curve } else { $s.curve })
+    $off = [double]$r.offset + $trim
+    $pts = [Array]::CreateInstance([object], @($base).Count)
+    for ($i = 0; $i -lt @($base).Count; $i++) {
+        $a = [Array]::CreateInstance([double], 2)
+        $a[0] = [math]::Round([double]$base[$i][0] + [double]$r.shiftC, 1)
+        $a[1] = [math]::Round([math]::Max(0, [math]::Min(100, [double]$base[$i][1] + $off)), 1)
+        $pts[$i] = $a
+    }
+    $e.curve = $pts
+    # a profile minPct 0 = the fan's own min (as the profile editor says), never a 0% floor
+    if ($null -ne $r.min -and [double]$r.min -gt 0) { $e.minPct = [double]$r.min }
+    if ($null -ne $r.max) { $e.maxPct = [double]$r.max }
+    if ($e.maxPct -lt $e.minPct) { $e.maxPct = $e.minPct }
+    $e.trim = $trim
+    return $e
+}
+
+# the thermal log: thermal-log.csv next to the config, one row every thermalLogEverySec (default 10 s; 0 = off), rotated
+# to thermal-log.csv.1 past thermalLogMaxKB (default 4096 KB). Columns: time, profile, ceiling (1 = on), cpu, gpu (C), cpuW
+# (CPU package W), gpuLoad (%) (empty = no reading), fans: "<name>=<percent set>%/<rpm>rpm/<source temp>C/<trim %>" per
+# driven header joined by "; " (the single-curve fan: "fan=<rpm set>rpm/<rpm read>rpm/<temp>C/<trim rpm>"); "-" = no
+# reading. Shared writes: a reader never blocks it.
+function Add-SharedText([string]$path, [string]$text) {
+    $fs = New-Object System.IO.FileStream($path, [System.IO.FileMode]::Append, [System.IO.FileAccess]::Write, ([System.IO.FileShare]::ReadWrite -bor [System.IO.FileShare]::Delete))
+    try { $b = (New-Object System.Text.UTF8Encoding($false)).GetBytes($text); $fs.Write($b, 0, $b.Length) } finally { $fs.Dispose() }
+}
+$script:tlogAt = [datetime]::MinValue; $script:tlogFail = ''
+function Write-ThermalRow($now, $cpu, $gpu, [string]$fans) {
+    if ($script:tlogEvery -le 0 -or ($sim -and -not $Config)) { return }
+    if (($now - $script:tlogAt).TotalSeconds -lt $script:tlogEvery) { return }
+    $script:tlogAt = $now
+    $n1 = { param($v) if ($null -eq $v) { '' } else { ([double]$v).ToString('0.0', $invC) } }
+    $line = '{0},{1},{2},{3},{4},{5},{6},"{7}"' -f $now.ToString('yyyy-MM-dd HH:mm:ss'), ($script:profName -replace '[,"]', ''), $(if ($script:ceil) { 1 } else { 0 }),
+        (& $n1 $cpu), (& $n1 $gpu), (& $n1 $script:cpuWNow), $(if ($null -ne $script:gpuLoadNow) { ([double]$script:gpuLoadNow).ToString('0', $invC) } else { '' }), ($fans -replace '"', "'")
+    try {
+        $new = -not (Test-Path -LiteralPath $script:tlogPath)
+        if (-not $new -and (Get-Item -LiteralPath $script:tlogPath).Length -gt $script:tlogMaxKB * 1024) {
+            Move-Item -LiteralPath $script:tlogPath -Destination ($script:tlogPath + '.1') -Force; $new = $true
+            Write-Log ('thermal log: rotated at {0} KB (the older rows are in thermal-log.csv.1)' -f $script:tlogMaxKB)
+        }
+        Add-SharedText $script:tlogPath ($(if ($new) { "time,profile,ceiling,cpu,gpu,cpuW,gpuLoad,fans`r`n" } else { '' }) + $line + "`r`n")
+        $script:tlogFail = ''
+    } catch { if ($script:tlogFail -ne $_.Exception.Message) { $script:tlogFail = $_.Exception.Message; Write-Log ('thermal log: write failed ({0}); the fans are not affected' -f $_.Exception.Message) } }
+}
+
+# fan-auto.json: what the automation does and why (the app's Profile card): the profile and why, the ceiling, the learning,
+# per fan the percent, trim, learner's reason, sensitivity and settle time, and the pins. Written when it changes, at
+# least every 30 s
+$script:autoSig = ''; $script:autoWroteAt = [datetime]::MinValue
+function Write-AutoStatus($now, $fans) {
+    if ($sim -and -not $Config) { return }
+    $o = [ordered]@{ version = 1; at = $now.ToString('yyyy-MM-ddTHH:mm:ss'); pid = $PID; profile = $script:profName; profileWhy = $script:profWhy
+        defaultProfile = $script:profDefault; pinned = $script:ctl.pin; profiles = @($script:profiles.get_Keys())
+        auto = [ordered]@{ enabled = [bool]$script:autoCfg.enabled; rules = @(@($script:autoCfg.rules) | ForEach-Object { [ordered]@{ profile = $_.profile; processes = @($_.processes); gpuLoadPct = $_.gpuLoadPct } }) }
+        ceiling = [ordered]@{ active = [bool]$script:ceil; why = $(if ($script:ceil) { $script:ceilWhy } else { '' }); cpuC = $script:ceilC; gpuC = $script:gpuCeilC }
+        learning = [ordered]@{ on = [bool](Test-LearnOn); why = (Get-LearnOffWhy) }
+        targets = [ordered]@{ cpuC = $script:prof.cpuTargetC; gpuC = $script:prof.gpuTargetC; boardC = $script:prof.boardTargetC }
+        fans = @($fans); thermalLog = 'thermal-log.csv' }
+    $sig = (@($o.Keys | Where-Object { $_ -ne 'at' } | ForEach-Object { $_ + '=' + ($o[$_] | ConvertTo-Json -Depth 5 -Compress) }) -join '|')
+    if ($sig -eq $script:autoSig -and ($now - $script:autoWroteAt).TotalSeconds -lt 30) { return }
+    $script:autoSig = $sig; $script:autoWroteAt = $now
+    try { Write-JsonAtomic $script:autoPath $o 6 } catch {}
+}
+# -SimHeaders / -SimLoad test hook: "control": [ { "poll": N, "json": { ... } } ] writes fan-control.json before poll N, as
+# the app does (only with -Config, a test copy); "remove": true deletes it
+function Invoke-SimControl {
+    if (-not $script:simLd -or -not $Config) { return }
+    foreach ($ed in @($script:simLd.control)) {
+        if (-not $ed -or [int]$ed.poll -ne $script:simPoll -or $ed.done) { continue }
+        $ed | Add-Member -NotePropertyName done -NotePropertyValue $true -Force
+        if ($ed.remove) { [System.IO.File]::Delete($script:ctlPath) } else { Write-JsonAtomic $script:ctlPath $ed.json 6 }
+        Write-Log ('sim: fan-control.json written before poll {0}' -f $script:simPoll)
+    }
+}
+Read-ProfileConfigSafe $cfg -Quiet:($ListProfiles)
+if ($ListProfiles) {
+    # -ListProfiles: the profiles as the script reads them (built-ins merged with fan-curve.json), the auto rules, the
+    # ceiling and the learning switch, as JSON; reads no sensor, writes nothing (the app's tests compare its own copy)
+    $o = [ordered]@{ defaultProfile = $script:profDefault; profiles = [ordered]@{}; auto = $script:autoCfg; hardCeilingC = $script:ceilC; gpuCeilingC = $script:gpuCeilC; ceilingReleaseC = $script:ceilRelC; learning = $script:learnCfg; thermalLogEverySec = $script:tlogEvery; thermalLogMaxKB = $script:tlogMaxKB }
+    foreach ($k in $script:profiles.get_Keys()) { $o.profiles[$k] = $script:profiles[$k] }
+    Write-Output ($o | ConvertTo-Json -Depth 8)
+    exit 0
+}
+try { $script:profCfgTime = (Get-Item -LiteralPath $cfgPath).LastWriteTimeUtc } catch {}
+if (-not $Generate -and -not $Calibrate -and -not $RestoreAuto -and -not $AmbientOnce) { Read-LearnFile; Limit-Trims }
 
 # ---- temps (LHM also gives the lhm backend its fan controls) ----
 if ($cfgNote) { Write-Log $cfgNote }
@@ -1021,6 +1727,25 @@ if (-not $sim -and -not $AmbientOnce) {
     if (-not $razerOk) { Select-FanBackend -SkipRazer }
 }
 
+# v1.1.1: the fan task's own exit restore when it is newer than the task's last start line in fan-curve.log, read from the
+# log's last 256 KB: @{ at = its time; partial = $false } for "exit: fan headers back to the board default" or "exit: fan
+# back to auto", @{ at; partial = $true; failed = '<names>' } for "exit: fan headers partly back to the board default"
+# (a SetDefault failed); $null when there is none (killed before its restore, or never stopped)
+function Get-ExitRestored {
+    try {
+        if (-not (Test-Path -LiteralPath $logPath)) { return $null }
+        $fs = New-Object System.IO.FileStream($logPath, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]'ReadWrite, Delete')
+        try { $n = [math]::Min($fs.Length, 262144); [void]$fs.Seek(-$n, [System.IO.SeekOrigin]::End); $buf = New-Object byte[] $n; [void]$fs.Read($buf, 0, $n) } finally { $fs.Dispose() }
+        $lines = [System.Text.Encoding]::UTF8.GetString($buf) -split "`n"
+        for ($i = $lines.Count - 1; $i -ge 0; $i--) {
+            $ln = $lines[$i].Trim()
+            if ($ln -match '^(\S+ \S+) exit: fan headers partly back to the board default \([^)]*\): \d+ failed: (.*)$') { return @{ at = $Matches[1]; partial = $true; failed = $Matches[2].Trim() } }
+            if ($ln -match '^(\S+ \S+) exit: (fan headers back to the board default|fan back to auto)') { return @{ at = $Matches[1]; partial = $false; failed = '' } }
+            if ($ln -match '^\S+ \S+ start pid=') { return $null }
+        }
+    } catch {}
+    return $null
+}
 # -RestoreAuto: the app's Turn off stops the task (Stop-ScheduledTask ends the script, so its exit restore never runs),
 # then runs this hidden: the same Restore-FanOnExit the loop runs on exit (onExit "auto": the backend's auto mode)
 if ($RestoreAuto) {
@@ -1029,16 +1754,26 @@ if ($RestoreAuto) {
     else {
         if ($script:fan.name -eq 'none' -and $backendPref -ne 'none') {
             # the configured backend did not open (lhm needs admin, razer-cli missing): nothing was restored
-            if ($backendPref -eq 'auto') {
+            # v1.1.1: Turn off asks the task to stop (fan-curve.stop) and the task, which runs as admin, puts every fan
+            # header back to the board default on its way out; its exit line, newer than its last start, confirms it
+            $done = Get-ExitRestored
+            # v1.1.1 (gate note 7): a partial exit restore is reported as partial (exit 1), never as done
+            if ($done -and $done.partial) { Write-Log ('restore-auto: restore failed: partial: the fan task put only some fan headers back to board control when it stopped ({0}); not restored: {1}' -f $done.at, $done.failed); $done = $null }
+            elseif ($done) { Write-Log ('restore-auto: nothing left to do: the fan task already put the fans back to board control when it stopped ({0})' -f $done.at) }
+            elseif ($backendPref -eq 'auto') {
                 # auto found nothing writable from this process: a monitor-only PC has nothing to restore, but a task that
                 # drives the fan through LHM (admin) cannot be told apart from here, so report it unconfirmed
                 Write-Log 'restore-auto: restore failed: no fan control found from here (backend auto); a monitor-only PC has nothing to restore, LHM fan control needs admin'
             }
             else { Write-Log ("restore-auto: restore failed: fan backend {0} did not open (got none)" -f $backendPref) }
-            $rc = 1
+            if (-not $done) { $rc = 1 }
         }
         else {
-            try { Restore-FanOnExit; Write-Log ("restore-auto: fan back to auto (fan backend {0})" -f $script:fan.name) }
+            try {
+                Restore-FanOnExit
+                if (@($script:hdrRestoreFail).Count -gt 0) { Write-Log ('restore-auto: restore failed: partial: not restored: {0}' -f (@($script:hdrRestoreFail) -join ', ')); $rc = 1 }
+                else { Write-Log ("restore-auto: fan back to auto (fan backend {0})" -f $script:fan.name) }
+            }
             catch { Write-Log "restore-auto: fan restore failed: $($_.Exception.Message)"; $rc = 1 }
         }
     }
@@ -1302,7 +2037,7 @@ function Get-CpuTemp {
     }
     if ($cpuHw) {
         try {
-            $cpuHw.Update()
+            $cpuHw.Update(); $script:cpuHwAt = Get-Date
             # v1.0.1: the CPU Total load under LHM too, so the cpu-watch busy trigger (cpuWatch.loadPct) works on lhm
             $ld = $cpuHw.Sensors | Where-Object { $_.SensorType -eq 'Load' -and $_.Name -eq 'CPU Total' } | Select-Object -First 1
             if ($ld -and $null -ne $ld.Value -and $ld.Value -ge 0 -and $ld.Value -le 100) { $script:cpuLoad = [double]$ld.Value }
@@ -1345,19 +2080,57 @@ $fallbackRpm = Get-ValidRpm $(if ($null -ne $cfg.fallbackRpm) { $cfg.fallbackRpm
 
 # ---- curve ----
 $points = @($cfg.curve | ForEach-Object { , @([double]$_[0], (Get-ValidRpm $_[1])) })
+# v1.2.0: the single curve under the active profile (its laptop part): the profile's own curve or the config's, read
+# shiftC later, plus offsetRpm and the learned trim (rpm), inside the profile's minRpm..maxRpm (never outside the config's)
+$script:lapPts = $points; $script:lapShift = 0.0; $script:lapOff = 0.0; $script:lapMin = $minRpm; $script:lapMax = $maxRpm; $script:lapTrimRpm = 0; $script:lapLr = $null
+function Update-LaptopCurve {
+    $l = $(if ($script:prof) { $script:prof.laptop } else { $null })
+    $script:lapPts = $(if ($l -and $l.curve) { @($l.curve | ForEach-Object { , @([double]$_[0], (Get-ValidRpm $_[1])) }) } else { $points })
+    $script:lapShift = $(if ($l) { [double]$l.shiftC } else { 0.0 })
+    $span = [math]::Max(100, $maxRpm - $minRpm)
+    $trim = $(if ((Test-LearnOn) -and -not $script:perHeader) { Get-Trim 'fan' } else { 0.0 })
+    $script:lapTrimRpm = [int]([math]::Round($trim * $span / 100.0 / 100.0, [MidpointRounding]::AwayFromZero) * 100)
+    $script:lapOff = $(if ($l) { [double]$l.offset } else { 0.0 }) + $script:lapTrimRpm
+    $script:lapMin = [int][math]::Min($maxRpm, [math]::Max($minRpm, $(if ($l -and $null -ne $l.min) { Get-ValidRpm $l.min } else { $minRpm })))
+    $script:lapMax = [int][math]::Max($script:lapMin, [math]::Min($maxRpm, $(if ($l -and $null -ne $l.max) { Get-ValidRpm $l.max } else { $maxRpm })))
+}
 function Get-CurveRpm([double]$t) {
-    if ($t -le $points[0][0]) { $r = $points[0][1] }
-    elseif ($t -ge $points[-1][0]) { $r = $points[-1][1] }
+    $pp = $script:lapPts; $t = $t - $script:lapShift
+    if ($t -le $pp[0][0]) { $r = $pp[0][1] }
+    elseif ($t -ge $pp[-1][0]) { $r = $pp[-1][1] }
     else {
-        for ($i = 0; $i -lt $points.Count - 1; $i++) {
-            $a = $points[$i]; $b = $points[$i + 1]
+        for ($i = 0; $i -lt $pp.Count - 1; $i++) {
+            $a = $pp[$i]; $b = $pp[$i + 1]
             if ($t -ge $a[0] -and $t -le $b[0]) {
                 $r = $a[1] + ($b[1] - $a[1]) * ($t - $a[0]) / ($b[0] - $a[0]); break
             }
         }
     }
-    $r = [int]([math]::Round($r / 100) * 100)
-    return [int][math]::Max($minRpm, [math]::Min($maxRpm, (Get-ValidRpm $r)))
+    $r = [int]([math]::Round(($r + $script:lapOff) / 100) * 100)
+    return [int][math]::Max($script:lapMin, [math]::Min($script:lapMax, (Get-ValidRpm $r)))
+}
+
+# the thermal log's fans column and fan-auto.json's rows per fan for this poll (the per-header fans or the single-curve
+# fan): $fanRead = the fan rpm read back ($null = none), $tmax = the max temp ($null = none readable)
+function Get-PollFanRows([int]$current, $fanRead, $tmax) {
+    $fanRows = @(); $fanTxt = ''
+    if ($script:perHeader) {
+        $drvModes = @('software', 'dry-run', 'monitor', 'fixed')
+        $fanTxt = (@($script:hdrs | Where-Object { $_.mode -in $drvModes } | ForEach-Object { '{0}={1}%/{2}rpm/{3}C/{4}' -f $_.name, $_.st.pct, $(if ($null -ne $_.rpm) { [int]$_.rpm } else { '-' }),
+                    $(if ($null -ne $_.raw) { ([double]$_.raw).ToString('0.0', $invC) } else { '-' }), $(if ($_.eff -and $null -ne $_.eff.trim) { ([double]$_.eff.trim).ToString('+0;-0;0', $invC) } else { '0' }) }) -join '; ')
+        $fanRows = @($script:hdrs | Where-Object { $_.role -in @('radiator', 'case') -or $_.pump } | ForEach-Object {
+                [ordered]@{ name = $_.name; role = $_.role; mode = $_.mode; pct = $(if ($_.mode -in $drvModes) { $_.st.pct } else { $null })
+                    trimPct = $(if ($_.eff -and $null -ne $_.eff.trim) { [math]::Round([double]$_.eff.trim, 1) } else { $null }); learnWhy = $(if ($_.lr) { [string]$_.lr.why } else { '' })
+                    gainC10 = $(if ($_.lr -and $null -ne $_.lr.gain) { [math]::Round([double]$_.lr.gain, 1) } else { $null }); settleSec = $(if ($null -ne $script:learn.tau[$_.name]) { [math]::Round([double]$script:learn.tau[$_.name]) } else { $null })
+                    pinnedPct = $script:ctl.pins[[string]$_.name]; note = $_.note } })
+    } else {
+        $frv = $(if ($null -ne $fanRead) { [int]$fanRead } else { '-' })
+        $fanTxt = 'fan={0}rpm/{1}rpm/{2}C/{3}' -f $current, $frv, $(if ($null -ne $tmax) { ([double]$tmax).ToString('0.0', $invC) } else { '-' }), $script:lapTrimRpm.ToString('+0;-0;0', $invC)
+        $fanRows = @([ordered]@{ name = 'fan'; role = 'laptop'; mode = $script:fan.name; rpm = $current; trimRpm = $script:lapTrimRpm; learnWhy = $(if ($script:lapLr) { [string]$script:lapLr.why } else { '' })
+                gainC10 = $(if ($script:lapLr -and $null -ne $script:lapLr.gain) { [math]::Round([double]$script:lapLr.gain, 1) } else { $null }); settleSec = $(if ($null -ne $script:learn.tau['fan']) { [math]::Round([double]$script:learn.tau['fan']) } else { $null })
+                pinnedRpm = $script:ctl.pinRpm; note = $(if ($script:ceil) { 'hard ceiling: ' + $script:ceilWhy } elseif ($null -ne $script:ctl.pinRpm) { 'pinned in the app' } else { '' }) })
+    }
+    return @{ txt = $fanTxt; rows = $fanRows }
 }
 
 # ---- reactive parts (each with an on/off switch in fan-curve.json, default on) ----
@@ -1532,6 +2305,10 @@ if (-not $sim -or $SimHeaders) {
         $script:lhmControls = @($script:lhmControls | Where-Object { $c = $_; -not @($script:hdrs | Where-Object { ($_.pump -or -not $_.seen) -and $_.ctl -and [string]$_.ctl.Name -eq [string]$c.Name }).Count })
     }
 }
+# v1.2.0 test hook: the auto-switch load and the fan-control.json edits per poll (-SimLoad, or the -SimHeaders fixture's
+# own "load" / "control" keys)
+if ($SimLoad) { $script:simLd = Get-Content -LiteralPath $SimLoad -Raw | ConvertFrom-Json }
+elseif ($script:simHdr -and ($null -ne $script:simHdr.load -or $null -ne $script:simHdr.control)) { $script:simLd = $script:simHdr }
 # ---- loop ----
 $samples = New-Object System.Collections.Generic.List[double]
 $current = 0; $loop = 0; $failStreak = 0; $warnedCpu = $false
@@ -1678,8 +2455,21 @@ if ($Calibrate) {
     exit 0
 }
 
+# v1.1.1 Turn off: the app drops fan-curve.stop next to the config and waits; this (elevated) loop sees it within one
+# poll, leaves the loop, and its exit restore (finally, Restore-FanOnExit) puts every written header back to the board
+# default. Stop-ScheduledTask would kill the script before that restore, and the app cannot write LHM fan controls
+# without admin. A stop file left from before this start is removed first
+$script:stopPath = Join-Path $cfgDir 'fan-curve.stop'
+if (-not $Once) { try { if (Test-Path -LiteralPath $script:stopPath) { [System.IO.File]::Delete($script:stopPath) } } catch {} }
 try {
     while ($true) {
+        # -SimHeaders "stopAtPoll": N drops the stop file before poll N, as the app's Turn off does (tests, -Config only)
+        if ($script:simHdr -and $Config -and $null -ne $script:simHdr.stopAtPoll -and $simIdx -eq [int]$script:simHdr.stopAtPoll) { [System.IO.File]::WriteAllText($script:stopPath, 'stop') }
+        if (-not $Once -and (Test-Path -LiteralPath $script:stopPath)) {
+            try { [System.IO.File]::Delete($script:stopPath) } catch {}
+            Write-Log 'stop: Turn off asked the fan task to stop; the fans go back to board control before it exits'
+            break
+        }
         if ($sim) {
             if ($simIdx -ge $simList.Count) { break }
             if ($simIdx -gt 0) { $script:simNow = $script:simNow.AddSeconds($simStep) }
@@ -1698,6 +2488,22 @@ try {
                 if ($null -ne $cpu -and $warnedCpu) { Write-Log "CPU temp back: $cpu"; $warnedCpu = $false }
                 Invoke-CpuWatch $cpu $script:cpuLoad
             }
+            # v1.2.0: the profile (pin, auto rule or default), the hard ceiling and the load numbers, before any fan is set
+            $script:simPoll = $(if ($sim) { [math]::Max(0, $simIdx - 1) } else { 0 })
+            # a failure in the profile layer (a bad config value, a file it reads) keeps the last profile and never skips the
+            # hard ceiling or the fan writes below; logged once per distinct message
+            try {
+                Invoke-SimControl
+                Update-ProfileConfig
+                $script:gpuLoadNow = Get-GpuLoad
+                $script:cpuWNow = $(try { Get-CpuPowerW } catch { $null })
+                Select-Profile (Get-Now)
+                $script:profErr = ''
+            } catch { if ($script:profErr -ne $_.Exception.Message) { $script:profErr = $_.Exception.Message; Write-Log ('profile: error, the last profile stays: {0}' -f $_.Exception.Message) }
+                if (-not $script:prof) { $script:profName = $script:profDefault; $script:prof = $script:profiles[$script:profDefault]; $script:profWhy = 'default (the profile layer failed: ' + $script:profErr + ')' } }
+            # the ceiling check itself failing = the safe side: full speed until it works again
+            try { Update-Ceiling $cpu $gpu } catch { if (-not $script:ceil) { Write-Log ('ceiling: check failed ({0}): every driven fan at full speed' -f $_.Exception.Message) }; $script:ceil = $true; $script:ceilWhy = 'ceiling check failed' }
+            try { Update-LaptopCurve } catch { Write-Log ('profile: laptop curve not updated: {0}' -f $_.Exception.Message) }
             if ($script:perHeader) {
                 if ($script:simHdr) { $script:simHdrIdx = [math]::Max(0, $simIdx - 1) }
                 try { Invoke-Headers $cpu $gpu ($loop % [int]$cfg.verifyEveryLoops -eq 0); $script:hdrFail = 0 }
@@ -1708,7 +2514,39 @@ try {
                 }
             }
             $temps = @($cpu, $gpu) | Where-Object { $null -ne $_ }
-            if ($temps.Count -eq 0) { throw 'no temperature readable' }
+            if ($temps.Count -eq 0) {
+                if (-not $script:ceil) { throw 'no temperature readable' }
+                # no CPU and no GPU temp while the hard ceiling holds (Update-Ceiling names the sensor loss): no curve can run
+                # without a temp, yet the ceiling holds here as on the per-header path (Invoke-Headers above): the single-curve
+                # fan's target is maxRpm every poll, written on a change and re-asserted on the verify poll; the log line, the
+                # thermal log and fan-auto.json go on. The curve state (samples, rise, hysteresis) waits for a temp
+                $now = Get-Now; $target = $maxRpm
+                $verify = ($loop % [int]$cfg.verifyEveryLoops -eq 0)
+                $reassert = ($verify -and -not $DryRun -and $script:fan.name -ne 'none' -and -not (Test-FanState $target))
+                $why = 'final={0} ramp=ceiling (no temperature readable: the curve cannot run) profile={1} ceiling="{2}"' -f $target, $script:profName, $script:ceilWhy
+                $sig = 'notemp|{0}' -f $target
+                $fanTok = ''; $fr = $null
+                if ($script:fan.name -in @('none', 'lhm')) { $fr = Read-FanRpm; $fanTok = ' fan=' + $(if ($null -ne $fr) { "$fr" } else { '-' }) }
+                if ($script:fan.name -eq 'none') {
+                    if ($target -ne $current -or $Once -or $sim -or $sig -ne $lastSig) { Write-Log ("cpu=- gpu=- target={0} monitor-only{1} | {2}" -f $target, $fanTok, $why) }
+                } elseif ($target -ne $current -or $reassert) {
+                    Set-FanRpm $target $true
+                    Write-Log ("cpu=- gpu=- -> {0} rpm{1}{2} | {3}" -f $target, $fanTok, $(if ($reassert -and $target -eq $current) { ' (re-assert)' } else { '' }), $why)
+                } elseif ($Once -or $sim -or $sig -ne $lastSig) {
+                    Write-Log ("cpu=- gpu=- target={0} unchanged{1} | {2}" -f $target, $fanTok, $why)
+                }
+                if ($target -ne $current) { $lastChangeAt = $now }
+                $current = $target; $lastSig = $sig
+                $pr = Get-PollFanRows $current $(if ($fanTok -and $null -ne $fr) { [int]$fr } else { $null }) $null
+                Write-ThermalRow $now $cpu $gpu $pr.txt
+                Write-AutoStatus $now $pr.rows
+                if ($script:learnDirty -and ($now - $script:learnSavedAt).TotalSeconds -ge 300) { Save-LearnFile }
+                $failStreak = 0
+                $loop++
+                if ($Once) { break }
+                if (-not $sim) { Start-Sleep -Seconds ([int]$cfg.intervalSec) }
+                continue
+            }
             $tmax = ($temps | Measure-Object -Maximum).Maximum
             $samples.Add($tmax); while ($samples.Count -gt [int]$cfg.avgSamples) { $samples.RemoveAt(0) }
             $tavg = ($samples | Measure-Object -Average).Average
@@ -1778,6 +2616,21 @@ try {
             elseif (($now - $lastChangeAt).TotalSeconds -ge $rampEvery) { $target = [int][math]::Max($want, $current - $rampStep); $ramp = 'down -{0}' -f ($current - $target) }
             else { $target = $current; $ramp = 'hold {0:N0}s' -f ($rampEvery - ($now - $lastChangeAt).TotalSeconds) }
             $boostDrop = 0
+            # v1.2.0: a pinned rpm (fan-control.json "pinRpm", the single-curve fan) replaces the target; the hard ceiling beats
+            # everything: maxRpm at once
+            if ($null -ne $script:ctl.pinRpm -and -not $script:perHeader) { $target = Get-ValidRpm $script:ctl.pinRpm; $ramp = 'pinned' }
+            if ($script:ceil) { $target = $maxRpm; $ramp = 'ceiling' }
+            # v1.2.0: the single-curve learner (a per-header desktop learns per fan in Invoke-Headers); percent = of minRpm..maxRpm
+            if (-not $script:perHeader -and -not $script:ceil -and $null -eq $script:ctl.pinRpm -and (Test-LearnOn)) {
+                $errs2 = @()
+                if ($null -ne $cpu) { $errs2 += ([double]$cpu - $script:prof.cpuTargetC) }
+                if ($null -ne $gpu) { $errs2 += ([double]$gpu - $script:prof.gpuTargetC) }
+                if ($errs2.Count -gt 0) {
+                    if (-not $script:lapLr) { $script:lapLr = New-LearnState }
+                    $spanL = [math]::Max(100, $maxRpm - $minRpm)
+                    Step-Learn $script:lapLr 'fan' ([double](($errs2 | Measure-Object -Maximum).Maximum)) (([double]$target - $minRpm) * 100.0 / $spanL) ([double]$tmax) $script:cpuWNow ($up -ge $script:lapMax) ($up -le $script:lapMin) $now
+                }
+            }
             $why = 'curve={0} boost=+{1} (rise {2:N1}C{3}) ambient={4} floor={5} ramp={6} final={7}' -f $curveT, $boost, $rise,
                 $(if ($boost -gt 0) { ' until ' + $boostUntil.ToString('HH:mm:ss') } else { '' }), $af.note, $af.floor, $ramp, $target
             $sig = '{0}|{1}|{2}|{3}|{4}' -f $curveT, $boost, $af.floor, $want, $target
@@ -1805,6 +2658,8 @@ try {
                     ([math]::Round($nextDrop, 1)).ToString($invC), ([double](Get-CfgNum 'intervalSec' 3)).ToString($invC),
                     $(if ($rampOn) { 'on' } else { 'off' }), $boost, ([string]$cfg.hysteresisC).Trim())
             }
+            # v1.2.0: the active profile (and the ceiling when on) at the end of the line
+            $why += (' profile={0}{1}' -f $script:profName, $(if ($script:ceil) { ' ceiling="' + $script:ceilWhy + '"' } else { '' }))
             $verify = ($loop % [int]$cfg.verifyEveryLoops -eq 0)
             $reassert = $false
             if ($script:fan.name -eq 'none') {
@@ -1837,6 +2692,11 @@ try {
                 Write-Log ("cpu={0} gpu={1} avg={2:N1} target={3} unchanged{4} | {5}" -f $cpu, $gpu, $tavg, $target, $fanTok, $why)
             }
             $lastSig = $sig
+            # v1.2.0: the thermal log row, fan-auto.json and, every 5 minutes when something was learned, fan-learn.json
+            $pr = Get-PollFanRows $current $(if ($fanTok -and $null -ne $fr) { [int]$fr } else { $null }) $tmax
+            Write-ThermalRow $now $cpu $gpu $pr.txt
+            Write-AutoStatus $now $pr.rows
+            if ($script:learnDirty -and ($now - $script:learnSavedAt).TotalSeconds -ge 300) { Save-LearnFile }
             $failStreak = 0
         } catch {
             $failStreak++
@@ -1855,7 +2715,9 @@ try {
     }
     # per-header: every written header back to the board default (the mocked -SimHeaders controls too); a backend other
     # than lhm never wrote one, so this is a no-op there
-    if (-not $Once -and ($script:simHdr -or (-not $DryRun -and $script:fan.name -ne 'lhm'))) { try { Restore-Headers } catch { Write-Log "exit: header restore failed: $($_.Exception.Message)" } }
+    if (-not $Once -and ($script:simHdr -or (-not $DryRun -and $script:fan.name -ne 'lhm'))) { try { if ($script:simHdr) { Restore-HeadersOnExit 'sim, per header' } else { Restore-Headers } } catch { Write-Log "exit: header restore failed: $($_.Exception.Message)" } }
+    # v1.2.0: what was learned since the last save
+    if ($script:learnDirty) { try { Save-LearnFile } catch {} }
     if ($lhm) { try { $lhm.Close() } catch {} }
     if ($mutex) { try { $mutex.ReleaseMutex() } catch {} }
 }
