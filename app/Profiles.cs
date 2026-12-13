@@ -27,7 +27,8 @@ namespace FanCurveApp
             ["Cool"] = "{\"cpuTargetC\":75,\"gpuTargetC\":70,\"boardTargetC\":50,\"learnUpPct\":20,\"learnDownPct\":5,\"radiator\":{\"shiftC\":-5,\"offsetPct\":10,\"minPct\":45},\"case\":{\"shiftC\":-5,\"offsetPct\":10,\"minPct\":45},\"pump\":{\"fixedPct\":100},\"laptop\":{\"shiftC\":-5,\"offsetRpm\":400}}",
             ["Game"] = "{\"cpuTargetC\":75,\"gpuTargetC\":75,\"boardTargetC\":55,\"learnUpPct\":15,\"learnDownPct\":5,\"radiator\":{\"shiftC\":-3,\"offsetPct\":5,\"minPct\":50},\"case\":{\"shiftC\":-3,\"offsetPct\":5,\"minPct\":55},\"pump\":{\"fixedPct\":100},\"laptop\":{\"offsetRpm\":200,\"minRpm\":3500}}",
         };
-        public static readonly string[] DefaultGameProcesses = { "PathOfExile*", "cs2", "dota2", "VALORANT-Win64-Shipping", "FortniteClient-Win64-Shipping", "r5apex*", "eldenring", "Cyberpunk2077", "bg3*", "GTA5", "RDR2", "witcher3", "Overwatch", "Diablo IV", "helldivers2" };
+        // v1.2.1: Heroes of the Storm added; the twin of fan-curve.ps1 Get-DefaultAutoRules (smart.tests.ps1 compares them)
+        public static readonly string[] DefaultGameProcesses = { "PathOfExile*", "cs2", "dota2", "VALORANT-Win64-Shipping", "FortniteClient-Win64-Shipping", "r5apex*", "eldenring", "Cyberpunk2077", "bg3*", "GTA5", "RDR2", "witcher3", "Overwatch", "Diablo IV", "helldivers2", "HeroesOfTheStorm_x64", "HeroesOfTheStorm" };
         public const double DefaultGpuLoadPct = 85, DefaultHoldSec = 60, DefaultCeilingC = 85, DefaultGpuCeilingC = 87;
         public static JsonObject BuiltIn(string name) => BuiltInJson.TryGetValue(name ?? "", out var j) ? (JsonObject)JsonNode.Parse(j) : null;
         public static bool IsBuiltIn(string name) => BuiltInJson.ContainsKey((name ?? "").Trim());

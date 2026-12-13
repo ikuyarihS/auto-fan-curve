@@ -260,7 +260,7 @@ Tune the curves first (sections 2a and 4) with Balanced pinned and learning off 
 |---|---|
 | quieter at light load | Quiet, or raise its `shiftC` (the curve starts later) and lower `case.maxPct` |
 | cooler while gaming | Game (auto while a listed game runs or the GPU is at 85% or more), or lower its `cpuTargetC` so learning adds speed sooner |
-| a game is not detected | add its process name (Task Manager > Details, without `.exe`) to Settings > Profiles > Games |
+| a game is not detected | add its process name (Task Manager > Details, without `.exe`) to Settings > Profiles > Games. Built in (v1.2.1): `PathOfExile*`, `cs2`, `dota2`, `VALORANT-Win64-Shipping`, `FortniteClient-Win64-Shipping`, `r5apex*`, `eldenring`, `Cyberpunk2077`, `bg3*`, `GTA5`, `RDR2`, `witcher3`, `Overwatch`, `Diablo IV`, `helldivers2`, `HeroesOfTheStorm_x64`, `HeroesOfTheStorm` |
 | the profile flips back and forth | raise `autoProfile.holdSec` (60 s by default) |
 | learning adds speed you do not want | lower the profile's `learnUpPct` (0 = never up), or turn learning off |
 | learning makes it too quiet and warm | lower the profile's `cpuTargetC` / `gpuTargetC`, or `learnDownPct` to 0 |
@@ -271,7 +271,11 @@ more fan, Quiet 85 °C; a profile without `cpuTargetC` gets 75 °C), so learning
 instead of trimming it down. A trim is always inside the active profile's `learnUpPct` / `learnDownPct`: one learned
 under a wider bound is clamped when used and as soon as you lower the bound (logged). A profile's pump speed only raises
 the pump's own fixed speed (`pumpFixedPct`): the pump runs at the higher of the two. A profile `minPct` of 0 = the fan's
-own min, never 0%. A held fan (`--pin`) never runs under 20% or under the header's own `minPct`. With no temp readable at
+own min, never 0%. A negative trim goes back to 0 at once, at any poll, when the mean error of the last 30 s is over
+the target (dips under it or not), or when a decision's mean is more than 1 C over the target; a short burst (an X3D CPU's 5 to
+10 °C jumps for a few seconds) keeps that 30 s mean under the target and never resets it (v1.2.1; 1.2.0 reset it on any
+3 °C rise in 20 s, so no trim was kept). After a profile switch the last 30 s are read again against the new targets.
+The hard ceiling still beats every trim. A held fan (`--pin`) never runs under 20% or under the header's own `minPct`. With no temp readable at
 all the hard ceiling runs every driven fan at 100% and the laptop fan at `maxRpm`, every poll.
 
 How to read it: `thermal-log.csv` (one row every 10 s) opens in Excel; the `fans` column holds per fan

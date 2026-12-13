@@ -1073,7 +1073,7 @@ function Invoke-Headers($cpu, $gpu, [bool]$verify) {
             if ($null -ne $err) {
                 $ld = $(if (@($s.source | Where-Object { [string]$_ -like 'cpu*' }).Count -gt 0) { $script:cpuWNow } else { $script:gpuLoadNow })
                 $cur = Get-PctOnCurve $s.curve $h.st.ema
-                Step-Learn $h.lr ([string]$h.name) $err $pct $h.raw $ld ($cur -ge $s.maxPct) ($cur -le $s.minPct) (Get-Now)
+                Step-Learn $h.lr ([string]$h.name) $err $pct $h.raw $ld ($cur -ge $s.maxPct) ($cur -le $s.minPct) (Get-Now) (Get-SourceTemps $s.source $tm.map)
             }
         }
         if (-not $canWrite) { $h.mode = 'monitor'; $h.note = 'monitor-only: would set {0}%' -f $pct; continue }
@@ -1173,9 +1173,10 @@ function Get-BuiltInProfiles {
 }
 # the built-in auto rule (used while fan-curve.json has no "autoProfile" rules): Game while a listed game runs or the GPU
 # is at 85% load or more for 20 s
+# v1.2.1: Heroes of the Storm (HeroesOfTheStorm_x64, HeroesOfTheStorm) added; app\Profiles.cs DefaultGameProcesses is the twin
 function Get-DefaultAutoRules {
     return @([pscustomobject]@{ profile = 'Game'; gpuLoadPct = 85
-            processes = @('PathOfExile*', 'cs2', 'dota2', 'VALORANT-Win64-Shipping', 'FortniteClient-Win64-Shipping', 'r5apex*', 'eldenring', 'Cyberpunk2077', 'bg3*', 'GTA5', 'RDR2', 'witcher3', 'Overwatch', 'Diablo IV', 'helldivers2') })
+            processes = @('PathOfExile*', 'cs2', 'dota2', 'VALORANT-Win64-Shipping', 'FortniteClient-Win64-Shipping', 'r5apex*', 'eldenring', 'Cyberpunk2077', 'bg3*', 'GTA5', 'RDR2', 'witcher3', 'Overwatch', 'Diablo IV', 'helldivers2', 'HeroesOfTheStorm_x64', 'HeroesOfTheStorm') })
 }
 function Test-IsNum($v) { return ($v -is [int] -or $v -is [long] -or $v -is [double] -or $v -is [decimal]) }
 # a number key of a profile part, held inside lo..hi; $def when absent or not a number
@@ -1431,7 +1432,8 @@ function Read-LearnFile {
         $l = @{ trims = @{}; sens = @{}; tau = @{}; resetAt = [string]$j.resetAt }
         if ($j.trims) { foreach ($p in $j.trims.PSObject.Properties) { $l.trims[$p.Name] = @{}; foreach ($f in $p.Value.PSObject.Properties) { if (Test-IsNum $f.Value) { $l.trims[$p.Name][$f.Name] = [double][math]::Max(-50, [math]::Min(50, [double]$f.Value)) } } } }
         if ($j.sens) { foreach ($f in $j.sens.PSObject.Properties) { $l.sens[$f.Name] = @{}; foreach ($b in $f.Value.PSObject.Properties) { $v = @($b.Value); if ($v.Count -eq 2 -and (Test-IsNum $v[0]) -and (Test-IsNum $v[1])) { $l.sens[$f.Name][$b.Name] = @([double]$v[0], [int]$v[1]) } } } }
-        if ($j.tau) { foreach ($f in $j.tau.PSObject.Properties) { if (Test-IsNum $f.Value) { $l.tau[$f.Name] = [double]$f.Value } } }
+        # v1.2.1: a settle time over 300 s kept by 1.2.0 (1751 s on a spiky CPU) is not a settle time: dropped, measured again
+        if ($j.tau) { foreach ($f in $j.tau.PSObject.Properties) { if ((Test-IsNum $f.Value) -and [double]$f.Value -ge 0 -and [double]$f.Value -le 300) { $l.tau[$f.Name] = [double]$f.Value } } }
         $script:learn = $l
         Write-Log ('learn: fan-learn.json read: {0} trim(s), {1} fan(s) with a sensitivity table' -f [int](@($l.trims.get_Values() | ForEach-Object { $_.get_Count() }) | Measure-Object -Sum).Sum, $l.sens.get_Count())
     } catch {
@@ -1519,14 +1521,51 @@ function Get-SensGain([string]$fan, $load, [double]$pct) {
 # the learner for one fan, each poll. $err = how far the hottest of its source temps is over its target (C), $pct = the
 # percent set (0..100 of its range), $temp = the source temp, $load = the load bin source ($null = unknown), $atMax /
 # $atMin = the profile curve plus the trim already reaches the fan's max / min. A 60 s steady window (percent within 2,
-# temp within 1 C) adds to the sensitivity table and gives the settle time after a step of 5% or more. Every settle time
-# (20 to 120 s, 30 s until one is known) the mean error decides: over target by more than 1 C -> trim up 1 to 4% (held when
-# the table says 10% more fan buys under 0.5 C here: noise for nothing), under target by more than 3 C -> trim down 1%
-# (quieter), back under target with a trim over 0 -> down 1%; inside the band it holds. A rise of 3 C or more in 20 s with
-# a trim under 0 puts the trim back to 0 at once (against the oldest sample of the last 20 s). Bounds: +learnUpPct / -learnDownPct of the active profile.
-function Step-Learn($st, [string]$key, [double]$err, [double]$pct, [double]$temp, $load, [bool]$atMax, [bool]$atMin, $now) {
+# temp within 1 C) adds to the sensitivity table and gives the settle time after a step of 5% or more (v1.2.1: a steady
+# window found more than 300 s after the step is not a settle time and is not kept). Every settle time (20 to 120 s, 30 s
+# until one is known) the mean error decides: over target by more than 1 C -> a trim under 0 goes straight back to 0
+# (v1.2.1), else trim up 1 to 4% (held when the table says 10% more fan buys under 0.5 C here: noise for nothing); under
+# target by more than 3 C -> trim down 1% (quieter); back under target with a trim over 0 -> down 1%; inside the band it
+# holds. Bounds: +learnUpPct / -learnDownPct of the active profile.
+# v1.2.1: the instant reset of a trim under 0 reads the sustained error, not one sample. 1.2.0 put the trim back to 0 on
+# any rise of 3 C in 20 s; an X3D Tctl jumps 5 to 10 C for a few seconds on every short load burst and falls back just as
+# fast, so each 1% step was wiped before the next one and no trim was ever kept. Now the trim goes back to 0 at once, at
+# any poll (not only at a decision, whatever the settle time), when the mean error of the last 30 s (learnSustainSec)
+# is over the target: every sample of that window over it, or a temp that averages over it with brief dips under it. A
+# burst whose 30 s mean stays under the target keeps the trim; a temp that stays over the target, dips or not, pulls it
+# back 30 s plus one poll after it starts at the latest (30 to 36 s at 3 to 12 s polls), and the mean error then raises
+# the trim over 0 at the next decision. The hard ceiling stays the instant guard for a spike (every fan at full
+# speed at hardCeilingC).
+$script:learnSustainSec = 30.0
+# the lowest and the mean error of the last learnSustainSec seconds: every sample since the newest one at least that old
+# (so the window truly spans 30 s at any poll interval), $null until the window reaches back that far
+function Get-SustainedErr($st, $now) {
+    if ($st.win.Count -eq 0 -or ($now - $st.win[0][0]).TotalSeconds -lt $script:learnSustainSec) { return $null }
+    $from = 0
+    for ($i = 0; $i -lt $st.win.Count; $i++) { if (($now - $st.win[$i][0]).TotalSeconds -ge $script:learnSustainSec) { $from = $i } else { break } }
+    $lo = $null; $sum = 0.0; $n = 0
+    for ($i = $from; $i -lt $st.win.Count; $i++) {
+        $e = $st.win[$i][3]; if ($null -eq $e) { continue }
+        if ($null -eq $lo -or [double]$e -lt $lo) { $lo = [double]$e }
+        $sum += [double]$e; $n++
+    }
+    if ($n -eq 0) { return $null }
+    return @{ lo = $lo; mean = $sum / $n }
+}
+function Step-Learn($st, [string]$key, [double]$err, [double]$pct, [double]$temp, $load, [bool]$atMax, [bool]$atMin, $now, $srcT = $null) {
     $st.gain = Get-SensGain $key $load $pct
-    $st.win.Add(@($now, $temp, $pct))
+    # v1.2.1: the window's errors are read against the active profile's targets. After a profile switch (Quiet -> Game) or
+    # a target edit, each kept sample is read again against the new targets from its own source temps, so the 30 s mean is
+    # right at the first poll after it (a temp held over the new target resets a trim under 0 at once, not up to 30 s
+    # late); the mean of the decision under way starts over
+    $tsig = '{0}|{1}|{2}|{3}' -f $script:profName, $script:prof.cpuTargetC, $script:prof.gpuTargetC, $script:prof.boardTargetC
+    if ($null -ne $st.tsig -and $st.tsig -ne $tsig) {
+        foreach ($w in $st.win) { $w[3] = $(if ($null -ne $w[4] -and $w[4].Count -gt 0) { Get-SourceErr @($w[4].Keys) $w[4] } else { $null }) }
+        $st.errSum = 0.0; $st.errN = 0; $st.stepAt = $now
+        Write-Log ('learn: {0} ({1}): targets changed: the last {2:N0} s read again against them' -f $key, $script:profName, $script:learnSustainSec)
+    }
+    $st.tsig = $tsig
+    $st.win.Add(@($now, $temp, $pct, $err, $srcT))
     while ($st.win.Count -gt 1 -and ($now - $st.win[0][0]).TotalSeconds -gt 75) { $st.win.RemoveAt(0) }
     if ($null -ne $st.lastPct -and [math]::Abs($pct - $st.lastPct) -ge 5) { $st.changeAt = $now }
     $st.lastPct = $pct
@@ -1538,18 +1577,25 @@ function Step-Learn($st, [string]$key, [double]$err, [double]$pct, [double]$temp
             Add-Sens $key $load $pct ($sum / $st.win.Count)
             if ($null -ne $st.changeAt) {
                 $settle = [math]::Max(0.0, ($first[0] - $st.changeAt).TotalSeconds)
-                $old = $script:learn.tau[$key]
-                $script:learn.tau[$key] = $(if ($null -eq $old) { $settle } else { 0.7 * [double]$old + 0.3 * $settle })
-                $st.changeAt = $null; $script:learnDirty = $true
+                # v1.2.1: a fan that only settles minutes after its step (a spiky CPU is rarely steady for 60 s) gave a
+                # settle time of half an hour (1751 s on the owner's PC); only a settle inside 300 s is a settle time
+                if ($settle -le 300) {
+                    $old = $script:learn.tau[$key]
+                    $script:learn.tau[$key] = $(if ($null -eq $old) { $settle } else { 0.7 * [double]$old + 0.3 * $settle })
+                    $script:learnDirty = $true
+                }
+                $st.changeAt = $null
             }
         }
     }
     $trim = Get-Trim $key
-    # a load step: the temp jumped 3 C or more against the oldest sample of the last 20 s while the trim is under 0 -> back to 0 now
-    $back = $null
-    foreach ($w in $st.win) { if (($now - $w[0]).TotalSeconds -le 20) { $back = $w; break } }
-    if ($trim -lt 0 -and $null -ne $back -and ($temp - [double]$back[1]) -ge 3) {
-        Set-Trim $key 0; $st.why = ('temp rising fast (+{0} C in {1:N0} s): trim back to 0' -f ($temp - [double]$back[1]).ToString('0.0', $invC), ($now - $back[0]).TotalSeconds); $st.errSum = 0.0; $st.errN = 0; $st.stepAt = $now
+    # a sustained overshoot while the trim is under 0 -> back to 0 now: the mean error of the last 30 s is over the target
+    # (every sample over it, or mostly over it with brief dips under it)
+    $sus = Get-SustainedErr $st $now
+    if ($trim -lt 0 -and $null -ne $sus -and $sus.mean -gt 0) {
+        $st.why = $(if ($sus.lo -gt 0) { 'over target for {0:N0} s (at least {1} C over): trim back to 0' -f $script:learnSustainSec, $sus.lo.ToString('0.0', $invC) }
+            else { 'over target for {0:N0} s (mean {1} C over): trim back to 0' -f $script:learnSustainSec, $sus.mean.ToString('0.0', $invC) })
+        Set-Trim $key 0; $st.errSum = 0.0; $st.errN = 0; $st.stepAt = $now
         Write-Log ('learn: {0} ({1}): {2}' -f $key, $script:profName, $st.why)
         return
     }
@@ -1562,7 +1608,8 @@ function Step-Learn($st, [string]$key, [double]$err, [double]$pct, [double]$temp
     $p = $script:prof; $new = $trim; $a = [math]::Abs($avg).ToString('0.0', $invC)
     $gain = Get-SensGain $key $load $pct
     if ($avg -gt 1.0) {
-        if ($atMax) { $why = ('{0} C over target, the fan is at its max: hold' -f $a) }
+        if ($trim -lt 0) { $new = 0; $why = ('{0} C over target with the trim under 0: back to 0' -f $a) }
+        elseif ($atMax) { $why = ('{0} C over target, the fan is at its max: hold' -f $a) }
         elseif ($trim -ge $p.learnUpPct) { $why = ('{0} C over target, trim at the profile limit +{1}%' -f $a, $p.learnUpPct) }
         elseif ($null -ne $gain -and $gain -lt 0.5) { $why = ('{0} C over target, but 10% more fan buys only {1} C here: hold (least noise)' -f $a, $gain.ToString('0.0', $invC)) }
         else { $step = [math]::Min(4, [math]::Max(1, [math]::Round($avg))); $new = [math]::Min($p.learnUpPct, $trim + $step); $why = ('{0} C over target: +{1}%' -f $a, ($new - $trim)) }
@@ -1577,15 +1624,24 @@ function Step-Learn($st, [string]$key, [double]$err, [double]$pct, [double]$temp
     if ($new -ne $trim) { Set-Trim $key $new; Write-Log ('learn: {0} ({1}): {2}; trim now {3}%' -f $key, $script:profName, $why, ([double]$new).ToString('+0;-0;0', $invC)) }
     $st.why = $why; $st.err = $avg
 }
-function New-LearnState { return @{ gain = $null; win = (New-Object System.Collections.Generic.List[object]); lastPct = $null; changeAt = $null; errSum = 0.0; errN = 0; stepAt = $null; why = 'collecting the first samples'; err = $null } }
+function New-LearnState { return @{ gain = $null; win = (New-Object System.Collections.Generic.List[object]); lastPct = $null; changeAt = $null; errSum = 0.0; errN = 0; stepAt = $null; why = 'collecting the first samples'; err = $null; tsig = $null } }
 # the error of a fan: the hottest of its source temps against its own target (cpu* -> cpuTargetC, gpu* -> gpuTargetC,
 # anything else -> boardTargetC); $null when none reads
+function Get-SourceTarget([string]$k) {
+    if ($k -like 'cpu*') { return [double]$script:prof.cpuTargetC } elseif ($k -like 'gpu*') { return [double]$script:prof.gpuTargetC } else { return [double]$script:prof.boardTargetC }
+}
+# the source temps a fan's error is read from (source key -> temp, the ones that read): kept with each window sample so
+# the error can be read again against other targets (a profile switch)
+function Get-SourceTemps($src, $temps) {
+    $m = @{}
+    foreach ($k in @($src)) { $v = $temps[[string]$k]; if ($null -ne $v) { $m[[string]$k] = [double]$v } }
+    return $m
+}
 function Get-SourceErr($src, $temps) {
     $best = $null
     foreach ($k in @($src)) {
         $v = $temps[[string]$k]; if ($null -eq $v) { continue }
-        $tg = $(if ([string]$k -like 'cpu*') { $script:prof.cpuTargetC } elseif ([string]$k -like 'gpu*') { $script:prof.gpuTargetC } else { $script:prof.boardTargetC })
-        $e = [double]$v - $tg
+        $e = [double]$v - (Get-SourceTarget ([string]$k))
         if ($null -eq $best -or $e -gt $best) { $best = $e }
     }
     return $best
@@ -2628,7 +2684,8 @@ try {
                 if ($errs2.Count -gt 0) {
                     if (-not $script:lapLr) { $script:lapLr = New-LearnState }
                     $spanL = [math]::Max(100, $maxRpm - $minRpm)
-                    Step-Learn $script:lapLr 'fan' ([double](($errs2 | Measure-Object -Maximum).Maximum)) (([double]$target - $minRpm) * 100.0 / $spanL) ([double]$tmax) $script:cpuWNow ($up -ge $script:lapMax) ($up -le $script:lapMin) $now
+                    $lapT = @{}; if ($null -ne $cpu) { $lapT['cpu'] = [double]$cpu }; if ($null -ne $gpu) { $lapT['gpu'] = [double]$gpu }
+                    Step-Learn $script:lapLr 'fan' ([double](($errs2 | Measure-Object -Maximum).Maximum)) (([double]$target - $minRpm) * 100.0 / $spanL) ([double]$tmax) $script:cpuWNow ($up -ge $script:lapMax) ($up -le $script:lapMin) $now $lapT
                 }
             }
             $why = 'curve={0} boost=+{1} (rise {2:N1}C{3}) ambient={4} floor={5} ramp={6} final={7}' -f $curveT, $boost, $rise,

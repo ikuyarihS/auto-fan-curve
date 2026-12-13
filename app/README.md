@@ -304,7 +304,7 @@ A config entry with a built-in's name (any case) replaces that built-in; Setting
 **Switching.** Which profile runs, highest first: the hard ceiling (below) > a fan you hold > a pinned profile >
 an auto rule > the default. Auto: the first rule whose game runs (process name, no `.exe`, `*` matches any ending) or
 whose GPU load stays at or over `gpuLoadPct` for 20 s; it stays `holdSec` after the game or load ends, then the default
-returns. Pin from the dashboard's Profile card (Auto, Quiet, Balanced, Cool, Game, your own), the tray menu (Profile >),
+returns. The built-in Game rule (Settings > Profiles > Games) lists `PathOfExile*`, `cs2`, `dota2`, `VALORANT-Win64-Shipping`, `FortniteClient-Win64-Shipping`, `r5apex*`, `eldenring`, `Cyberpunk2077`, `bg3*`, `GTA5`, `RDR2`, `witcher3`, `Overwatch`, `Diablo IV`, `helldivers2`, `HeroesOfTheStorm_x64`, `HeroesOfTheStorm` (Heroes of the Storm since v1.2.1) and switches on a GPU load of 85% too. Pin from the dashboard's Profile card (Auto, Quiet, Balanced, Cool, Game, your own), the tray menu (Profile >),
 the hotkey Ctrl+Alt+F (the next profile, pinned; a balloon says which) or `FanCurveApp.exe --profile <name>`.
 The card and `fan-auto.json` always say what runs and why ("auto: cs2.exe is running", "pinned", "default").
 
@@ -319,8 +319,12 @@ source temp, trim); at `thermalLogMaxKB` it moves to `thermal-log.csv.1` (one ol
 fan learns how many degrees 10% more speed buys at this load (load bins of CPU watts or GPU load) and how long its temp
 takes to settle. Then, at most once per settle time, it trims its speed: +1 to +4% while its temp stays over the
 profile's target (but not when 10% more buys under 0.5 °C there: that is noise for nothing), -1% while it stays 3 °C
-or more under (quieter), never past the profile's `learnUpPct` / `learnDownPct` or the fan's min and max; a rise of 3 °C
-within 20 s drops a negative trim at once. Trims are kept per profile in `fan-learn.json`; a kept trim outside the
+or more under (quieter), never past the profile's `learnUpPct` / `learnDownPct` or the fan's min and max. A negative
+trim goes back to 0 at once, at any poll, when the mean error of the last 30 s is over the target (a temp that stays
+over it, with or without dips under it), and at a decision whose mean is more than 1 C over the target; since v1.2.1 a short burst
+(an X3D CPU jumps 5 to 10 °C for a few seconds and falls back) keeps the 30 s mean under the target and no longer wipes
+it, so a trim builds up and stays. After a profile switch the last 30 s are read again against the new profile's
+targets. The hard ceiling still beats every trim. Trims are kept per profile in `fan-learn.json`; a kept trim outside the
 active profile's `learnUpPct` / `learnDownPct` (learned before you lowered one) is clamped to them when used and as soon
 as the bound is lowered (logged `learn: trim ... -> ...: inside the profile limits`). Off: the dashboard's
 "Adjust on the fly" box, the tray, `--learning off`, `"learning": false` in a profile or in the config; reset:
@@ -497,6 +501,45 @@ LibreHardwareMonitor once the CPU temp driver is installed.
    `fan-auto.json`, `fan-learn.json` and `thermal-log.csv` beside fan-curve.json, the app `fan-control.json`.
    To start without learning, untick "Adjust on the fly" on the dashboard; to keep a game from switching, edit the
    Games list in Settings > Profiles.
+10. v1.2.1 (learning on a spiky CPU, Heroes of the Storm): replace the app and fan-curve.ps1, then turn the task off and
+   on once (step 1). No config change. A Game auto rule you saved before keeps its own list: add `HeroesOfTheStorm_x64`
+   and `HeroesOfTheStorm` to Settings > Profiles > Games if they are not there. A learned settle time over 300 s
+   in `fan-learn.json` (1.2.0 kept 1751 s on the 7800X3D) is dropped on start and measured again; trims kept.
+
+## Changelog
+
+- 1.2.1: the learner converges on a spiky CPU. 1.2.0 put a negative trim back to 0 whenever the temp rose 3 °C
+  within 20 s; a Ryzen X3D's Tctl does that on every short load burst (75 -> 57 °C within 20 s), so in 4 h of
+  Heroes of the Storm every 1% step was wiped and every trim stayed 0. Chosen: the instant reset now reads the mean
+  error of the last 30 s window (`learnSustainSec`), checked at any poll, not only at a decision: when that mean is
+  over the target, a negative trim goes back to 0 at once. A short burst (a few seconds of +5 to +10 °C, then back)
+  keeps the 30 s mean under the target, so it does not reset. A sustained mean over the target, with dips under it or
+  not, resets a negative trim to 0 within about 30 s (30 s plus one poll at most; measured 12 to 24 s in the replays
+  below), so a learned trim never holds the fans down long while the temp stays over the target (safety first). The
+  mean and not the lowest error of the window (the first 1.2.1 build): a temp hovering over the target with one short
+  dip per 30 s (80, 80, 80, 72 °C repeating, Game target 75 °C) never had every sample over it, so the trim stayed
+  down; the mean resets it 24 s after the hover starts (12 s and 3 s polls). The hard ceiling still wins over any trim:
+  CPU at 85 °C (GPU 87 °C) puts every driven fan at full speed at once. The trim steps themselves stay averaged over
+  the settle time (20 to 120 s); a decision whose mean is more than 1 C over the target puts a negative trim straight back to 0
+  instead of +1 to +4% at a time, and the next one raises it over 0. The any-poll mean check runs before the decision,
+  so it is the one that resets in practice; the decision path is a second guard that resets first only when its own
+  mean is more than 1 C over the target while the 30 s window is not full yet (the first 30 s after a start). The test followed the
+  code here, the code was kept: smart.tests.ps1 `meanover` now expects the 30 s mean reset (it expected the decision
+  path reset, which the mean check pre-empts), and a new `meandecision` case covers the decision path. After a profile
+  switch (Quiet -> Game) or a target edit, the last 30 s are read again against the new targets, so the reset is not
+  up to 30 s late (`profswitch`, `lap-profswitch`). A steady window found more than 300 s after a fan step no longer
+  counts as a settle time (the owner's PC had learned 1751 s). The burst boost and the slow ramp-down are unchanged.
+  Replay of the owner's 4 h thermal log (its Game rows, 917 polls): trim-back-to-0 events per fan 69 (1.2.0) -> 6 at
+  12 s steps and 5 at 3 s steps; final Game trims -5% / -5% (the Game limit); both fans at -5% in 817 of 917 rows at
+  12 s (798 at 3 s; 1.2.0: 0). The first 300 Game rows followed by 82 °C held: both -5% trims back to 0 12 s after the
+  first 82 °C poll, at 12 s and at 3 s steps. The laptop fan shares the learner and gets the same rule on purpose: the
+  same log on the laptop path, resets 91 (1.2.0) -> 6, final trim -5%, -100 rpm in 778 of 917 rows (1.2.0: 4); its
+  82 °C overshoot resets the trim 12 s after it starts, then raises it to +4%. Heroes of the Storm
+  (`HeroesOfTheStorm_x64`, `HeroesOfTheStorm`) added to the built-in Game rule; smart.tests.ps1 `gamelist` checks that
+  app\Profiles.cs DefaultGameProcesses and fan-curve.ps1 Get-DefaultAutoRules list the same games.
+- 1.2.0: profiles (Quiet, Balanced, Cool, Game, your own), auto switching, the hard ceiling, fan holds, learning, the
+  thermal log.
+- 1.1.0 and older: see the Owner steps above.
 
 ## License
 
