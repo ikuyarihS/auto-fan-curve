@@ -54,7 +54,7 @@ jobs:
         run: |
           mkdir -p dist/lhm-zip dist/pkg/lhm
           gh release download v0.9.6 --repo LibreHardwareMonitor/LibreHardwareMonitor --pattern 'LibreHardwareMonitor.zip' --dir dist/lhm-zip || { echo "::error::Could not download LibreHardwareMonitor v0.9.6 (LibreHardwareMonitor.zip, .NET Framework build)."; exit 1; }
-          unzip -q -o dist/lhm-zip/*.zip -d dist/lhm-zip/x
+          pwsh -NoProfile -Command "Expand-Archive -Path (Get-Item dist/lhm-zip/*.zip).FullName -DestinationPath dist/lhm-zip/x -Force"
           # only the dlls beside LibreHardwareMonitorLib.dll (its own folder, not the culture resource subfolders)
           LIB="$(find dist/lhm-zip/x -name 'LibreHardwareMonitorLib.dll' | head -n 1)"
           test -n "$LIB" || { echo "::error::LibreHardwareMonitorLib.dll is not in the LibreHardwareMonitor zip."; exit 1; }
