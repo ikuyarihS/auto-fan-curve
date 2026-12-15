@@ -50,6 +50,14 @@ The code reads every token below from one place: `MainWindow.Tokens` in `app/Mai
 | temps.cell | 132px wide, value at text.stat over its label at text.dense, 8px across and 12px down between cells, no box | G-1, SL-2 |
 | header.chart | 220px tall per-header curve (v1.1.1), drawn by the Curve chart's own code (PlotCurve, one copy): 0 / 25 / 50 / 75 / 100 gridlines with a "%" unit title, x ticks every 10 °C with the source as the axis title ("CPU (°C)"), the curve 2.5px accent with numbered 12px points, the dashed "now N °C" line at the source temp (its label beside the line top, right else left; the left spot may start in the margin up to the y title, never slid next to a point number), the grey curve dot there (curvePct), the caution ring and dashed set line at the percent set labelled "N% set (N rpm actual)" and "curve N%"; v1.1.1: the set label sits next to its own line (on it, above or under it, anywhere along it), never at the end of a leader; only the curve label may take a leader, and a leader never crosses the curve nor runs up or down the now line; narrow: "N% set" and "curve N%" apart first, then merged, then "N% set" alone; the script's heldWhy under it in the why line's style | V-7, D-5 |
 | glyph.fans / glyph.temps | Segoe Fluent Icons U+EC4A / U+E9CA (the Fans card and panel section, the Temperatures card) | G-4 |
+| color.health.fill dark / light | #433519 / #FFF4CE (the cooling health banner, Fluent InfoBar caution fill; `HealthFillBrush`) | C-8, C-20 |
+| color.health.edge dark / light | #6B5522 / #E8D38C (its 1px edge; `HealthEdgeBrush`) | C-8, E-1 |
+| color.health.icon dark / light | #FCE100 / #9D5D00 (the warning glyph on the fill, 3:1 or more; light measures 4.77:1; `HealthIconBrush`); the texts on the fill use color.text primary and secondary (light: 15.8:1 and 6.1:1) | C-8, C-10, C-20 |
+| glyph.warn | Segoe Fluent Icons U+E7BA at text.icon (the health banner; the same warning glyph as the hard ceiling: both are cautions) | G-4 |
+| health.banner | radius.md, border.hairline, padding 16 / 12px, 16px under it, title text.body semibold, each warning text.body with its since line at text.dense (secondary), 8px between warnings | E-1, G-1, Y-1 |
+| clock.line | text.cue, secondary, tabular figures, centred under the CPU card's band word: "4850 MHz avg, 5050 max"; collapsed (no gap) while no clock has shown, its space kept once one has | Y-8, C-8 |
+| motion.banner | 250ms (motion.entrance) fade with an 8px drop when the banner appears, ease-out; static with motion.reduced | K-1, K-4, K-22 |
+| toast | 10000ms tray balloon with the Warning icon, once per new warning id (`Tokens.ToastMs`) | Z-25, N-1 |
 
 ## Layout: dashboard and Settings panel
 One window: the dashboard, and Settings as a right side panel (owner 2026-12-10). The Settings button (glyph.settings,
@@ -202,6 +210,25 @@ fan-control.json (the owner's live choices), never guessed by the app.
 - Check: `--render` of the dashboard and `--render --expand --section profiles` at 480 and 900 px (1100 px at 150%),
   light and dark, desktop (per-header) and laptop state: clip.json `[]`; contrast fails only on texts under the
   overlay scrim (dimmed by design).
+
+## Cooling health banner and CPU clock (v1.2.2)
+The fan task's `"health"` array (fan-status.json, fan-auto.json on the laptop; HOW-TO-TUNE.md, Health warnings) shows as
+one Fluent InfoBar at the top of the dashboard, above the stat cards, so it is the first thing read (V-1). Caution
+colour plus the warning glyph plus the words, never colour alone (C-20). Title "Cooling check: N warning(s)"; per
+warning its plain sentence (what is wrong, what to check: Q-1, Q-4) and "Since d MMM HH:mm". No warning = no banner
+and no gap. It is a live region (assertive) named "Cooling health warnings" (I-9). It holds no control, so it adds no
+tab stop; every function stays where it was. A new warning id also raises one tray toast (the window may be hidden in
+the tray); the shown ids sit in fan-health-toasted.json beside the config, an id that clears is re-armed. An id is
+marked shown only once a toast could be shown (the tray exists), so a warning raised while the app was closed toasts
+once at start.
+
+The CPU clock sits under the CPU temp on its stat card, in the cue style, tabular: "4850 MHz avg, 5050 max". A null
+clock (no sensor, the razer path) shows no line and no gap. Once a clock has shown, a missing one (an old report, one
+poll without it) keeps the line's space empty, so the stat card row never jumps.
+
+- Check: `--render` of the dashboard at 900 and 480 px, 100% and 150%, light and dark, with no warning, one, two, and
+  clocks null (tests/health.tests.ps1 section 8): clip.json `[]`, `.fans.json` healthShown / healthTitle / health / clock
+  match the fixture, no en or em dash in the window text.
 
 ## Overrides (by base rule ID)
 | Rule | Change | Reason |

@@ -1,0 +1,97 @@
+{
+    "cpu":  "AMD Ryzen 7 7800X3D",
+    "admin":  false,
+    "at":  "2026-12-14T15:16:12",
+    "sensors":  [
+                    {
+                        "type":  "Clock",
+                        "name":  "Cores (Average)",
+                        "value":  0
+                    },
+                    {
+                        "type":  "Clock",
+                        "name":  "Cores (Average Effective)",
+                        "value":  0
+                    },
+                    {
+                        "type":  "Clock",
+                        "name":  "Core #1",
+                        "value":  null
+                    },
+                    {
+                        "type":  "Clock",
+                        "name":  "Core #1 (Effective)",
+                        "value":  0
+                    },
+                    {
+                        "type":  "Clock",
+                        "name":  "Core #2",
+                        "value":  null
+                    },
+                    {
+                        "type":  "Clock",
+                        "name":  "Core #2 (Effective)",
+                        "value":  0
+                    },
+                    {
+                        "type":  "Clock",
+                        "name":  "Core #3",
+                        "value":  null
+                    },
+                    {
+                        "type":  "Clock",
+                        "name":  "Core #3 (Effective)",
+                        "value":  0
+                    },
+                    {
+                        "type":  "Clock",
+                        "name":  "Core #4",
+                        "value":  null
+                    },
+                    {
+                        "type":  "Clock",
+                        "name":  "Core #4 (Effective)",
+                        "value":  0
+                    },
+                    {
+                        "type":  "Clock",
+                        "name":  "Core #5",
+                        "value":  null
+                    },
+                    {
+                        "type":  "Clock",
+                        "name":  "Core #5 (Effective)",
+                        "value":  0
+                    },
+                    {
+                        "type":  "Clock",
+                        "name":  "Core #6",
+                        "value":  null
+                    },
+                    {
+                        "type":  "Clock",
+                        "name":  "Core #6 (Effective)",
+                        "value":  0
+                    },
+                    {
+                        "type":  "Clock",
+                        "name":  "Core #7",
+                        "value":  null
+                    },
+                    {
+                        "type":  "Clock",
+                        "name":  "Core #7 (Effective)",
+                        "value":  0
+                    },
+                    {
+                        "type":  "Clock",
+                        "name":  "Core #8",
+                        "value":  null
+                    },
+                    {
+                        "type":  "Clock",
+                        "name":  "Core #8 (Effective)",
+                        "value":  0
+                    }
+                ]
+}

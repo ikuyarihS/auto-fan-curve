@@ -262,6 +262,7 @@ namespace FanCurveApp
             var s = fanStatus;
             bool show = s != null && s.Headers.Count > 0;
             UpdatePowerStat();
+            UpdateHealthAndClock();
             if (fansCard == null) return;
             fansCard.Visibility = show ? Visibility.Visible : Visibility.Collapsed;
             tempsCard.Visibility = s != null && s.Temps.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
@@ -760,6 +761,11 @@ namespace FanCurveApp
             legacyChartShown = legacyChartCard != null && legacyChartCard.Visibility == Visibility.Visible,
             legacyFanShown = legacyFanCard != null && legacyFanCard.Visibility == Visibility.Visible,
             curvesShown = curvesCard != null && curvesCard.Visibility == Visibility.Visible,
+            // v1.2.2: the cooling health banner (shown, its title and each warning's id and since line) and the CPU clock line
+            healthShown = healthBar.Visibility == Visibility.Visible && healthBar.ActualHeight > 0,
+            healthTitle = healthTitle.Text,
+            health = healthNow.Select(h => new { id = h.Id, kind = h.Kind, message = h.Message, since = SinceLine(h) }).ToArray(),
+            clock = clockText.Visibility == Visibility.Visible ? clockText.Text : "",
             curves = curveGrid.Children.OfType<FrameworkElement>().Select(c => AutomationProperties.GetName(c)).ToArray(),
             // v1.1.1 (gate note 3): px of the Fan curves grid that no cell needs (its height minus, per row, the tallest
             // cell's own height with its margins); 0 = no empty band under a cell

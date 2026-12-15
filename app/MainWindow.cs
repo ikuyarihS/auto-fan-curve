@@ -560,6 +560,144 @@ namespace FanCurveApp
             return b;
         }
 
+        // v1.2.2: the cooling health banner (fan-status.json "health", else fan-auto.json on the laptop) and the CPU clock line.
+        // The banner is a Fluent InfoBar: caution fill and edge, the warning glyph, a title with the count, then per warning its
+        // plain sentence and since when; it is collapsed (no gap) with no warning. A new warning (id, or a new since for the same
+        // id after it cleared) also raises one tray toast; the ids already shown are kept in fan-health-toasted.json beside the
+        // config, so a restart does not repeat them, and an id that clears is dropped from it (re-armed)
+        readonly Border healthBar = new Border { Visibility = Visibility.Collapsed };
+        readonly StackPanel healthRows = new StackPanel();
+        readonly TextBlock healthTitle = new TextBlock(), clockText = new TextBlock { Visibility = Visibility.Collapsed };
+        internal List<HealthItem> healthNow = new List<HealthItem>();
+        bool clockSeen;
+        const string GlyphWarn = "\uE7BA";
+        UIElement BuildHealthBar()
+        {
+            var icon = new TextBlock { Text = GlyphWarn, FontFamily = IconFont, FontSize = Tokens.TextIcon, VerticalAlignment = VerticalAlignment.Top, Margin = new Thickness(0, Tokens.S0, Tokens.S3, 0) };
+            icon.SetResourceReference(TextBlock.ForegroundProperty, "HealthIconBrush");
+            IconRegistry.Add(("health", icon));
+            healthTitle.FontSize = Tokens.TextBody; healthTitle.FontWeight = FontWeights.SemiBold; healthTitle.TextWrapping = TextWrapping.Wrap;
+            healthTitle.SetResourceReference(TextBlock.ForegroundProperty, "TextFillColorPrimaryBrush");
+            var body = new StackPanel(); body.Children.Add(healthTitle); body.Children.Add(healthRows);
+            var g = new Grid();
+            g.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            Grid.SetColumn(body, 1); g.Children.Add(icon); g.Children.Add(body);
+            healthBar.Child = g; healthBar.CornerRadius = new CornerRadius(Tokens.RadiusMd); healthBar.BorderThickness = new Thickness(Tokens.Hairline);
+            healthBar.Padding = new Thickness(Tokens.S4, Tokens.S3, Tokens.S4, Tokens.S3); healthBar.Margin = new Thickness(0, 0, 0, Tokens.S4);
+            healthBar.SetResourceReference(Border.BackgroundProperty, "HealthFillBrush");
+            healthBar.SetResourceReference(Border.BorderBrushProperty, "HealthEdgeBrush");
+            AutomationProperties.SetName(healthBar, "Cooling health warnings");
+            AutomationProperties.SetLiveSetting(healthBar, AutomationLiveSetting.Assertive);
+            clockText.FontSize = Tokens.TextCue; clockText.TextWrapping = TextWrapping.Wrap; clockText.TextAlignment = TextAlignment.Center;
+            clockText.HorizontalAlignment = HorizontalAlignment.Center; clockText.Margin = new Thickness(0, Tokens.S0, 0, 0);
+            System.Windows.Documents.Typography.SetNumeralAlignment(clockText, FontNumeralAlignment.Tabular);
+            clockText.SetResourceReference(TextBlock.ForegroundProperty, "TextFillColorSecondaryBrush");
+            AutomationProperties.SetName(clockText, "CPU clock");
+            return healthBar;
+        }
+        // the CPU clock line: "4850 MHz avg, 5050 max" (whole MHz); one of them alone when only one reads; "" = no reading
+        internal static string ClockLine(double? mhz, double? maxMhz)
+        {
+            var ic = CultureInfo.InvariantCulture;
+            if (mhz.HasValue && maxMhz.HasValue) return mhz.Value.ToString("0", ic) + " MHz avg, " + maxMhz.Value.ToString("0", ic) + " max";
+            if (mhz.HasValue) return mhz.Value.ToString("0", ic) + " MHz avg";
+            if (maxMhz.HasValue) return maxMhz.Value.ToString("0", ic) + " MHz max";
+            return "";
+        }
+        // the banner title and each warning's since line ("Since 14 Dec 08:04"; the raw text when it does not parse)
+        internal static string HealthTitle(int n) => n == 1 ? "Cooling check: 1 warning" : "Cooling check: " + n.ToString(CultureInfo.InvariantCulture) + " warnings";
+        internal static string SinceLine(HealthItem h) => h.SinceAt is DateTime t ? "Since " + t.ToString("d MMM HH:mm", CultureInfo.InvariantCulture) : (h.Since.Length > 0 ? "Since " + h.Since : "");
+        // from the fan task's last report: fan-status.json when fresh, else fan-auto.json when fresh (the laptop); the clock
+        // only from a fresh report, the warnings also from a status a stopped task left (they hold until the task clears them)
+        void UpdateHealthAndClock()
+        {
+            List<HealthItem> items = new List<HealthItem>(); double? mhz = null, max = null;
+            if (fanStatus != null && !fanStatus.Stale(DateTime.Now)) { items = fanStatus.Health; mhz = fanStatus.CpuMHz; max = fanStatus.CpuMaxMHz; }
+            else
+            {
+                var a = AutoState.Read(cfgPath);
+                if (a.Fresh) { items = a.Health; mhz = a.CpuMHz; max = a.CpuMaxMHz; }
+                else if (fanStatus != null) items = fanStatus.Health;
+                else if (a.Present) items = a.Health;
+            }
+            var line = ClockLine(mhz, max);
+            // no clock yet = no line (no gap); once a clock has shown, a missing one keeps its space (Hidden), so a gap in the
+            // reports never moves the stat cards
+            if (line.Length > 0) clockSeen = true;
+            clockText.Text = line; clockText.Visibility = line.Length > 0 ? Visibility.Visible : (clockSeen ? Visibility.Hidden : Visibility.Collapsed);
+            ToolTipService.SetToolTip(clockText, line.Length > 0 ? "CPU clock now: the average effective core clock and the fastest core (from the fan task's status report; the fan task also logs them in thermal-log.csv as cpuMHz and cpuMaxMHz). Near the rated boost under load = it boosts." : null);
+            healthNow = items ?? new List<HealthItem>();
+            healthRows.Children.Clear();
+            foreach (var h in healthNow)
+            {
+                var msg = new TextBlock { Text = h.Message, FontSize = Tokens.TextBody, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, Tokens.S2, 0, 0) };
+                msg.SetResourceReference(TextBlock.ForegroundProperty, "TextFillColorPrimaryBrush");
+                healthRows.Children.Add(msg);
+                var since = SinceLine(h);
+                if (since.Length > 0)
+                {
+                    var st = new TextBlock { Text = since, FontSize = Tokens.TextDense, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, Tokens.S0, 0, 0) };
+                    st.SetResourceReference(TextBlock.ForegroundProperty, "TextFillColorSecondaryBrush");
+                    healthRows.Children.Add(st);
+                }
+            }
+            healthTitle.Text = HealthTitle(healthNow.Count);
+            bool wasShown = healthBar.Visibility == Visibility.Visible;
+            healthBar.Visibility = healthNow.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
+            // K-22: the banner slides down 8 px and fades in when it appears (entrance band); static when client-area
+            // animations are off or headless
+            if (!wasShown && healthNow.Count > 0 && !headless && SystemParameters.ClientAreaAnimation)
+            {
+                var tt = new TranslateTransform(0, -Tokens.S2); healthBar.RenderTransform = tt;
+                var dur = TimeSpan.FromMilliseconds(Tokens.MotionEntranceMs); var ease = new CubicEase { EasingMode = EasingMode.EaseOut };
+                tt.BeginAnimation(TranslateTransform.YProperty, new DoubleAnimation(-Tokens.S2, 0, dur) { EasingFunction = ease });
+                healthBar.BeginAnimation(UIElement.OpacityProperty, new DoubleAnimation(0, 1, dur) { EasingFunction = ease });
+            }
+            ToastNewHealth(healthNow);
+        }
+        string ToastedPath => Path.Combine(Path.GetDirectoryName(Path.GetFullPath(cfgPath)), "fan-health-toasted.json");
+        Dictionary<string, string> toasted;
+        void ToastNewHealth(List<HealthItem> items)
+        {
+            if (headless) return;
+            if (toasted == null) toasted = ReadToasted(ToastedPath);
+            // v1.2.2 (NOTE 2): the first RefreshLogs runs in the constructor before BuildTray, so with no tray yet nothing is
+            // marked toasted (PlanToasts with canToast false): a warning raised while the app was closed toasts once, at the
+            // first refresh after the tray exists (the 3 s timer starts after BuildTray)
+            var plan = PlanToasts(items, toasted, tray != null);
+            if (plan.Fresh.Count > 0)
+            {
+                string title = plan.Fresh.Count == 1 ? "Cooling check" : "Cooling check: " + plan.Fresh.Count.ToString(CultureInfo.InvariantCulture) + " new warnings";
+                string text = plan.Fresh[0].Message + (plan.Fresh.Count > 1 ? " And " + (plan.Fresh.Count - 1).ToString(CultureInfo.InvariantCulture) + " more in the app." : "");
+                if (text.Length > 250) text = text.Substring(0, 247) + "...";
+                try { tray.ShowBalloonTip(Tokens.ToastMs, title, text, WF.ToolTipIcon.Warning); } catch { }
+            }
+            if (plan.Next != null)
+            {
+                toasted = plan.Next;
+                try { File.WriteAllText(ToastedPath, System.Text.Json.JsonSerializer.Serialize(plan.Next)); } catch { }
+            }
+        }
+        internal static Dictionary<string, string> ReadToasted(string path)
+        {
+            var d = new Dictionary<string, string>();
+            try { if (File.Exists(path)) d = System.Text.Json.JsonSerializer.Deserialize<Dictionary<string, string>>(File.ReadAllText(path)) ?? d; } catch { }
+            return d;
+        }
+        // which warnings to toast now and what to record as toasted (id -> since; Next null = keep the record as it is).
+        // canToast false (no tray or notifier yet): nothing is toasted and nothing is recorded, so the warning still toasts
+        // once a notifier exists; a warning toasts again only when its since changes (raised anew)
+        internal static (List<HealthItem> Fresh, Dictionary<string, string> Next) PlanToasts(List<HealthItem> items, Dictionary<string, string> toasted, bool canToast)
+        {
+            items = items ?? new List<HealthItem>(); toasted = toasted ?? new Dictionary<string, string>();
+            if (!canToast) return (new List<HealthItem>(), null);
+            var fresh = items.Where(i => !toasted.TryGetValue(i.Id, out var s) || s != i.Since).GroupBy(i => i.Id).Select(g => g.First()).ToList();
+            var now = items.GroupBy(i => i.Id).ToDictionary(g => g.Key, g => g.First().Since);
+            bool same = now.Count == toasted.Count && now.All(kv => toasted.TryGetValue(kv.Key, out var s) && s == kv.Value);
+            return (fresh, same ? null : now);
+        }
+
         // equal cards that wrap: as many equal columns (8 px gaps) as fit at StatMinCard px each, the rest wrap to the next
         // row (8 px apart), so no card and no value meets another at any window width (each value also scales down inside
         // its own card, StatCard)
@@ -1096,8 +1234,10 @@ namespace FanCurveApp
             // detail caption (the outdoor temp moves it, up to 6 °C by default); equal wrapping columns (StatRow), so nothing overlaps at any width
             var cpuM = StatCard("CPU", GlyphCpu, cpuText, true);
             var gpuM = StatCard("GPU", GlyphGpu, gpuText, true);
+            // v1.2.2: the CPU clock under the CPU card's cue (fan-status.json / fan-auto.json cpuMHz, cpuMaxMHz), hidden with no reading
+            if (cpuM.Child is StackPanel cpuStack) cpuStack.Children.Add(clockText);
             var powerM = StatCard("CPU power", GlyphPowerW, powerText, true);
-            ToolTipService.SetToolTip(powerM, $"CPU package power from LibreHardwareMonitor (fan-status.json cpuPowerW). Light under {Shown.Watts(Tokens.PowerWarmW)} W, busy {Shown.Watts(Tokens.PowerWarmW)} to {Shown.Watts(Tokens.PowerHotW)} W, heavy {Shown.Watts(Tokens.PowerHotW)} W or more. Hidden when the fan task does not report it.");
+            ToolTipService.SetToolTip(powerM, PowerTip(null, null));
             powerCard = powerM; powerM.Visibility = Visibility.Collapsed;
             var fanM = StatCard("Fan", GlyphFan, rpmText, true);
             legacyFanCard = fanM;
@@ -1129,6 +1269,8 @@ namespace FanCurveApp
             var hero = Card("Now", liveBox, "From fan-curve.log and ambient.json, refreshed every 3 seconds. The script logs when it changes the fan.");
             hero.Padding = new Thickness(Tokens.S5);
             root.Children.Add(hero);
+            // v1.2.2: the cooling health banner over the stat cards, shown only while the fan task reports a warning
+            dash.Children.Add(BuildHealthBar());
             dash.Children.Add(primary);
             // v1.2.0: the fan profile (Auto / Quiet / Balanced / Cool / Game / your own), what runs and why, learning
             dash.Children.Add(BuildProfileCard());
@@ -3182,6 +3324,11 @@ namespace FanCurveApp
             public const int MotionFeedbackMs = 100, MotionStateMs = 150, MotionPanelMs = 200, MotionEntranceMs = 250, MotionStaggerMs = 40, EntranceRows = 8;
             // number box step buttons (first repeat, then every) and the tray hint balloon
             public const int RepeatDelayMs = 400, RepeatIntervalMs = 80, BalloonMs = 3000;
+            // v1.2.2 the cooling health banner (an InfoBar, Fluent caution tones, opaque so text contrast measures as drawn):
+            // fill, edge and icon per theme; the toast (a tray balloon, one per new warning) stays up this long
+            public static readonly System.Windows.Media.Color WarnFillDark = Rgb(0x43, 0x35, 0x19), WarnFillLight = Rgb(0xFF, 0xF4, 0xCE),
+                WarnEdgeDark = Rgb(0x6B, 0x55, 0x22), WarnEdgeLight = Rgb(0xE8, 0xD3, 0x8C), WarnIconDark = Rgb(0xFC, 0xE1, 0x00), WarnIconLight = Rgb(0x9D, 0x5D, 0x00);
+            public const int ToastMs = 10000;
         }
 
         // the "Symptom it fixes" text has one copy in the app: ConfigStore.Symptoms (ConfigStore.SymptomOf)
@@ -3194,6 +3341,9 @@ namespace FanCurveApp
             Resources["TextFillColorSecondaryBrush"] = FrozenBrush(dark ? Tokens.TextSecondaryDark : Tokens.TextSecondaryLight);
             Resources["TextFillColorTertiaryBrush"] = FrozenBrush(dark ? Tokens.TextTertiaryDark : Tokens.TextTertiaryLight);
             Resources["SystemFillColorCriticalBrush"] = FrozenBrush(dark ? Tokens.ErrorDark : Tokens.ErrorLight);
+            Resources["HealthFillBrush"] = FrozenBrush(dark ? Tokens.WarnFillDark : Tokens.WarnFillLight);
+            Resources["HealthEdgeBrush"] = FrozenBrush(dark ? Tokens.WarnEdgeDark : Tokens.WarnEdgeLight);
+            Resources["HealthIconBrush"] = FrozenBrush(dark ? Tokens.WarnIconDark : Tokens.WarnIconLight);
             var primary = FrozenBrush(dark ? Tokens.TextPrimaryDark : Tokens.TextPrimaryLight);
             Resources["TextFillColorPrimaryBrush"] = primary;
             Foreground = primary;
@@ -3372,12 +3522,25 @@ namespace FanCurveApp
                 : w.Value >= Tokens.PowerWarmW ? (Band.Warm, $"Busy, {ws} to {hs} W") : (Band.Cool, $"Light, under {ws} W");
         }
 
+        // the CPU power card's tooltip; v1.2.2 adds the CPU clocks of the last poll (fan-status.json cpuMHz, cpuMaxMHz) when
+        // the fan task reports them, so a boost can be checked live
+        internal static string PowerTip(double? mhz, double? maxMhz)
+        {
+            var ic = CultureInfo.InvariantCulture;
+            string tip = $"CPU package power from LibreHardwareMonitor (fan-status.json cpuPowerW). Light under {Shown.Watts(Tokens.PowerWarmW)} W, busy {Shown.Watts(Tokens.PowerWarmW)} to {Shown.Watts(Tokens.PowerHotW)} W, heavy {Shown.Watts(Tokens.PowerHotW)} W or more. Hidden when the fan task does not report it.";
+            if (mhz.HasValue || maxMhz.HasValue)
+                tip += "\nCPU clock now: " + (mhz.HasValue ? mhz.Value.ToString("0", ic) + " MHz average" : "no average")
+                    + (maxMhz.HasValue ? ", " + maxMhz.Value.ToString("0", ic) + " MHz fastest core" : "") + " (from the fan task's status report; the fan task also logs them in thermal-log.csv as cpuMHz, cpuMaxMHz).";
+            return tip;
+        }
+
         // the CPU power card from the fan task's status (or --render --stats): its number, its band, shown only with a reading
         void UpdatePowerStat()
         {
             double? w = powerOverride ?? fanStatus?.CpuPowerW;
             SetStat(powerText, w.HasValue ? Shown.Watts(w.Value) : "", "W");
             if (powerCard != null) powerCard.Visibility = w.HasValue ? Visibility.Visible : Visibility.Collapsed;
+            if (powerCard != null) ToolTipService.SetToolTip(powerCard, PowerTip(fanStatus?.CpuMHz, fanStatus?.CpuMaxMHz));
             var (band, cue) = PowerBand(w);
             SetBand(powerText, band, renderDark ?? WindowThemeDark(), cue);
             UpdateDials();

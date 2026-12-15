@@ -1,4 +1,4 @@
-# v1.2.0 smart control tests: profiles, switching (pin, auto, hot reload), the hard ceiling, pins, learning, the thermal
+﻿# v1.2.0 smart control tests: profiles, switching (pin, auto, hot reload), the hard ceiling, pins, learning, the thermal
 # log and fan-auto.json, through fan-curve.ps1 -SimHeaders / -SimTemps on a temp folder copy: no hardware, no admin, no
 # driver, never the live install or its task. v1.2.1 adds the spike learning cases (bursts keep a trim, a sustained
 # overshoot resets it, desktop and laptop). Run from the repo root:
@@ -149,7 +149,7 @@ try {
     $d = New-Case 'sustained' @{ profiles = [pscustomobject]@{ Balanced = @{ gpuTargetC = 60 } } }
     $r = Invoke-Hdr $d (New-Fixture $d $so) @('-SimStepSec', '15')
     $cr = Get-Row $r.status 'System Fan #1'
-    $rs = @([regex]::Matches($r.log, '(\d\d:\d\d:\d\d) learn: System Fan #1 \(Balanced\): over target for 30 s \(at least 6\.0 C over\): trim back to 0'))
+    $rs = @([regex]::Matches($r.log, '(\d\d:\d\d:\d\d) learn: System Fan #1 \(Balanced\): over target for 20 s \(at least 6\.0 C over\): trim back to 0'))
     $fl = Get-Content -LiteralPath (Join-Path $r.dir 'thermal-log.csv') | Where-Object { $_ -match ',66\.0,' } | Select-Object -First 1
     $t84 = $(if ($fl) { [datetime]::ParseExact($fl.Substring(0, 19), 'yyyy-MM-dd HH:mm:ss', $null) } else { $null })
     $tRs = $(if ($rs.Count -gt 0 -and $t84) { [datetime]::ParseExact($t84.ToString('yyyy-MM-dd') + ' ' + $rs[0].Groups[1].Value, 'yyyy-MM-dd HH:mm:ss', $null) } else { $null })
@@ -163,24 +163,33 @@ try {
     [System.IO.File]::WriteAllText((Join-Path $d 'fan-learn.json'), ([ordered]@{ version = 1; resetAt = ''; trims = @{ Balanced = @{ 'System Fan #1' = -8 } }; sens = @{}; tau = @{} } | ConvertTo-Json -Depth 6), $utf8)
     $mo = @(); foreach ($g in @(66, 58, 66, 58, 66, 58)) { $mo += [ordered]@{ cpu = 60; gpu = $g; board = 40 } }
     $r = Invoke-Hdr $d (New-Fixture $d $mo) @('-SimStepSec', '15')
-    $rs = @([regex]::Matches($r.log, '(\d\d:\d\d:\d\d) learn: System Fan #1 \(Balanced\): over target for 30 s \(mean 3\.3 C over\): trim back to 0'))
+    $rs = @([regex]::Matches($r.log, '(\d\d:\d\d:\d\d) learn: System Fan #1 \(Balanced\): over target for 20 s \(mean 3\.3 C over\): trim back to 0'))
     $f0 = @(Get-Content -LiteralPath (Join-Path $r.dir 'thermal-log.csv') | Select-Object -Skip 1)[0]
     $lag = $(if ($rs.Count -gt 0 -and $f0) { ([datetime]::ParseExact($f0.Substring(0, 11) + $rs[0].Groups[1].Value, 'yyyy-MM-dd HH:mm:ss', $null) - [datetime]::ParseExact($f0.Substring(0, 19), 'yyyy-MM-dd HH:mm:ss', $null)).TotalSeconds } else { -1 })
     $moTr = [double]$r.learn.trims.Balanced.'System Fan #1'
     Test-That ($rs.Count -eq 1 -and $lag -eq 30 -and $r.log -notmatch 'System Fan #1 \(Balanced\): [^\r\n]*trim under 0: back to 0') "meanover: 30 s mean over target (bursts that dip under it) with a -8% trim -> back to 0 once by the 30 s mean, 30 s after the first sample (resets $($rs.Count), lag $lag s)"
     Test-That ($moTr -gt 0 -and $r.log -match 'learn: System Fan #1 \(Balanced\): [0-9.]+ C over target: \+\d%; trim now \+\d+%') "meanover: the next decision raises the trim over 0 (got $moTr)"
     # the decision path stays a guard while the 30 s window is not full yet: a 20 s settle time decides at 20 s, its mean
-    # is over target with the trim under 0 -> straight back to 0, not +1 to +4% at a time
+    # is 2 C over target with the trim under 0 -> a proportional step back (v1.2.2: 2 C of the 3 C hard bound x 8% = +6%,
+    # not a jump to 0), the floor at the new trim
     $d = New-Case 'meandecision' @{ profiles = [pscustomobject]@{ Balanced = @{ gpuTargetC = 60 } } }
     [System.IO.File]::WriteAllText((Join-Path $d 'fan-learn.json'), ([ordered]@{ version = 1; resetAt = ''; trims = @{ Balanced = @{ 'System Fan #1' = -8 } }; sens = @{}; tau = @{ 'System Fan #1' = 20 } } | ConvertTo-Json -Depth 6), $utf8)
-    $r = Invoke-Hdr $d (New-Fixture $d (New-Temps 4 60 66)) @('-SimStepSec', '10')
-    Test-That ($r.log -match 'learn: System Fan #1 \(Balanced\): 6\.0 C over target with the trim under 0: back to 0; trim now 0%' -and $r.log -notmatch 'System Fan #1 \(Balanced\): over target for 30 s' -and [double]$r.learn.trims.Balanced.'System Fan #1' -ge 0) "meandecision: a decision at 20 s (window not yet 30 s) with the mean 6 C over puts the -8% trim straight back to 0 (got $($r.learn.trims.Balanced.'System Fan #1'))"
+    $r = Invoke-Hdr $d (New-Fixture $d (New-Temps 3 60 62)) @('-SimStepSec', '10')
+    Test-That ($r.log -match 'learn: System Fan #1 \(Balanced\): 2\.0 C over target with the trim under 0: step back \+6%; trim now -2%' -and $r.log -notmatch 'System Fan #1 \(Balanced\): over target for (20|30) s' -and [double]$r.learn.trims.Balanced.'System Fan #1' -eq -2 -and [double]$r.learn.floors.Balanced.'System Fan #1' -eq -2) "meandecision: a decision at 20 s (window not yet 30 s) with the mean 2 C over steps the -8% trim back to -2%, floor -2% (got $($r.learn.trims.Balanced.'System Fan #1') / floor $($r.learn.floors.Balanced.'System Fan #1'))"
+    # v1.2.2: a small sustained overshoot steps a trim under 0 back in proportion at any poll (the 30 s mean 1 C over a
+    # -8% trim: +3%), not straight to 0; the floor (fan-learn.json floors, fan-auto.json floorPct) follows it
+    $d = New-Case 'stepback' @{ profiles = [pscustomobject]@{ Balanced = @{ gpuTargetC = 60 } } }
+    [System.IO.File]::WriteAllText((Join-Path $d 'fan-learn.json'), ([ordered]@{ version = 1; resetAt = ''; trims = @{ Balanced = @{ 'System Fan #1' = -8 } }; sens = @{}; tau = @{} } | ConvertTo-Json -Depth 6), $utf8)
+    $r = Invoke-Hdr $d (New-Fixture $d (New-Temps 4 60 61)) @('-SimStepSec', '15')
+    $fa = @($r.auto.fans | Where-Object { $_.name -eq 'System Fan #1' })[0]
+    Test-That ($r.log -match 'learn: System Fan #1 \(Balanced\): over target for 30 s \(mean 1\.0 C over\): step back \+3%; trim now -5%' -and $r.log -notmatch 'System Fan #1 \(Balanced\): [^\r\n]*trim back to 0' -and [double]$r.learn.trims.Balanced.'System Fan #1' -eq -5) "stepback: 1 C over for 30 s steps -8% back to -5%, not to 0 (got $($r.learn.trims.Balanced.'System Fan #1'))"
+    Test-That ([double]$r.learn.floors.Balanced.'System Fan #1' -eq -5 -and [double]$fa.floorPct -eq -5 -and $r.learn.note -match 'floors') "stepback: floor -5% in fan-learn.json and fan-auto.json floorPct (got $($r.learn.floors.Balanced.'System Fan #1') / $($fa.floorPct))"
     # a profile switch re-reads the 30 s window against the new targets: Quiet (GPU target 80) -> Game (75) with the GPU
     # held at 78 C resets the Game trim of -5% at the first Game poll, not 12 s later as a window of Quiet errors would
     $d = New-Case 'profswitch'
     [System.IO.File]::WriteAllText((Join-Path $d 'fan-learn.json'), ([ordered]@{ version = 1; resetAt = ''; trims = @{ Quiet = @{ 'System Fan #1' = -5 }; Game = @{ 'System Fan #1' = -5 } }; sens = @{}; tau = @{} } | ConvertTo-Json -Depth 6), $utf8)
     $r = Invoke-Hdr $d (New-Fixture $d (New-Temps 20 60 78) @{ control = @(@{ poll = 0; json = @{ pin = 'Quiet' } }, @{ poll = 14; json = @{ pin = 'Game' } }) }) @('-SimStepSec', '3')
-    $mSw = [regex]::Match($r.log, '(\d\d:\d\d:\d\d) profile: Quiet -> Game'); $mRs = [regex]::Match($r.log, '(\d\d:\d\d:\d\d) learn: System Fan #1 \(Game\): over target for 30 s \((at least|mean) [0-9.]+ C over\): trim back to 0')
+    $mSw = [regex]::Match($r.log, '(\d\d:\d\d:\d\d) profile: Quiet -> Game'); $mRs = [regex]::Match($r.log, '(\d\d:\d\d:\d\d) learn: System Fan #1 \(Game\): over target for 20 s \((at least|mean) [0-9.]+ C over\): trim back to 0')
     $lag = $(if ($mSw.Success -and $mRs.Success) { ([datetime]::ParseExact($mRs.Groups[1].Value, 'HH:mm:ss', $null) - [datetime]::ParseExact($mSw.Groups[1].Value, 'HH:mm:ss', $null)).TotalSeconds } else { -1 })
     Test-That ($lag -ge 0 -and $lag -le 3 -and $r.log -match 'learn: System Fan #1 \(Game\): targets changed' -and $r.log -notmatch 'System Fan #1 \(Quiet\): [^\r\n]*trim back to 0' -and [double]$r.learn.trims.Quiet.'System Fan #1' -eq -5) "profswitch: Quiet -> Game with GPU 78 C held resets the Game -5% trim at the first Game poll, the Quiet trim kept (lag $lag s, Quiet $($r.learn.trims.Quiet.'System Fan #1'))"
     # 1.2.0 kept a settle time of 1751 s on a spiky CPU; a stored one over 300 s is dropped on read
@@ -214,22 +223,36 @@ try {
 
     # 7 the thermal log rotates past thermalLogMaxKB; the fan writes, fan-curve.log, the status and the learner go on after it
     $d = New-Case 'rotate' @{ thermalLogEverySec = 3; thermalLogMaxKB = 1 }
-    $r = Invoke-Hdr $d (New-Fixture $d (@(New-Temps 26 84 50) + @(New-Temps 4 70 60)) @{ cpuPowerW = 80 }) @('-SimStepSec', '3')
+    $r = Invoke-Hdr $d (New-Fixture $d (@(New-Temps 26 84 50) + @(New-Temps 4 70 60)) @{ cpuPowerW = 80; cpuMHz = 4850; cpuMaxMHz = 5050 }) @('-SimStepSec', '3')
     $i = $r.log.IndexOf('thermal log: rotated at 1 KB')
     $after = $(if ($i -ge 0) { $r.log.Substring($i) } else { '' })
     $tl = Join-Path $d 'thermal-log.csv'
     $head = @(Get-Content -LiteralPath $tl -TotalCount 1)[0]
     $rows = @(Get-Content -LiteralPath $tl | Select-Object -Skip 1); $rows1 = @(Get-Content -LiteralPath ($tl + '.1') | Select-Object -Skip 1)
-    Test-That ($i -ge 0 -and (Test-Path -LiteralPath ($tl + '.1')) -and $head -eq 'time,profile,ceiling,cpu,gpu,cpuW,gpuLoad,fans') 'rotate: rotated to thermal-log.csv.1, the new file starts with the column line'
-    Test-That ($rows.Count -ge 1 -and $rows[-1].StartsWith(([datetime]$r.status.at).ToString('yyyy-MM-dd HH:mm:ss')) -and $rows[-1] -match ',Balanced,0,70\.0,60\.0,80\.0,,"System Fan #1=\d+%/1310rpm/60\.0C/[-+]?\d+; CPU Optional Fan=\d+%/1400rpm/70\.0C/[-+]?\d+"$') "rotate: the last row is the last poll, every column filled (got $($rows[-1]))"
+    Test-That ($i -ge 0 -and (Test-Path -LiteralPath ($tl + '.1')) -and $head -eq 'time,profile,ceiling,cpu,gpu,cpuW,gpuLoad,fans,cpuMHz,cpuMaxMHz') 'rotate: rotated to thermal-log.csv.1, the new file starts with the column line'
+    Test-That ($rows.Count -ge 1 -and $rows[-1].StartsWith(([datetime]$r.status.at).ToString('yyyy-MM-dd HH:mm:ss')) -and $rows[-1] -match ',Balanced,0,70\.0,60\.0,80\.0,,"System Fan #1=\d+%/1310rpm/60\.0C/[-+]?\d+; CPU Optional Fan=\d+%/1400rpm/70\.0C/[-+]?\d+",4850,5050$') "rotate: the last row is the last poll, every column filled (got $($rows[-1]))"
     Test-That (@([regex]::Matches($after, 'mock: set ')).Count -ge 1 -and $after -match 'exit: fan headers back to the board default') 'rotate: fan writes and the exit restore run after the rotation'
     Test-That ($null -ne $r.learn -and $r.auto.profile -eq 'Balanced' -and ([datetime]$r.auto.at) -eq ([datetime]$r.status.at) -and $null -ne $r.learn.trims.Balanced.'CPU Optional Fan') 'rotate: the learner and fan-auto.json go on after it'
     Test-That ((Get-Item -LiteralPath ($tl + '.1')).Length -le 1024 + 200) 'rotate: a rotated file is about thermalLogMaxKB'
 
+    # v1.2.2 CPU clocks (verify boost): cpuMHz / cpuMaxMHz at the end of each thermal row, in fan-status.json and in
+    # fan-auto.json; a kept file with the 1.2.1 column line moves to thermal-log.csv.1 once, a current one is appended to
+    $d = New-Case 'clocks' @{ thermalLogEverySec = 3 }
+    $tl = Join-Path $d 'thermal-log.csv'
+    $old = "time,profile,ceiling,cpu,gpu,cpuW,gpuLoad,fans`r`n2026-12-13 10:00:00,Balanced,0,70.0,60.0,80.0,,`"System Fan #1=46%/1310rpm/60.0C/0`"`r`n"
+    [System.IO.File]::WriteAllText($tl, $old, $utf8)
+    $r = Invoke-Hdr $d (New-Fixture $d (New-Temps 3 70 60) @{ cpuPowerW = 80; cpuMHz = 4850.4; cpuMaxMHz = 5049.6; control = $noLearn }) @('-SimStepSec', '3')
+    $rows = @(Get-Content -LiteralPath $tl); $old1 = @(Get-Content -LiteralPath ($tl + '.1'))
+    Test-That ($rows[0] -eq 'time,profile,ceiling,cpu,gpu,cpuW,gpuLoad,fans,cpuMHz,cpuMaxMHz' -and $rows.Count -eq 4 -and $old1[0] -eq 'time,profile,ceiling,cpu,gpu,cpuW,gpuLoad,fans' -and $old1.Count -eq 2 -and $r.log -match 'thermal log: columns changed \(now time,profile,ceiling,cpu,gpu,cpuW,gpuLoad,fans,cpuMHz,cpuMaxMHz\): the older rows are in thermal-log\.csv\.1') "clocks: a 1.2.1 thermal-log.csv (old column line) moves to .1 whole, the new file starts with the current line (rows $($rows.Count), .1 $($old1.Count))"
+    Test-That ($rows[-1] -match ',Balanced,0,70\.0,60\.0,80\.0,,"System Fan #1=[^"]+",4850,5050$') "clocks: each row ends with cpuMHz and cpuMaxMHz (got $($rows[-1]))"
+    Test-That ([int]$r.status.cpuMHz -eq 4850 -and [int]$r.status.cpuMaxMHz -eq 5050 -and [int]$r.auto.cpuMHz -eq 4850 -and [int]$r.auto.cpuMaxMHz -eq 5050) "clocks: fan-status.json and fan-auto.json carry them (status $($r.status.cpuMHz)/$($r.status.cpuMaxMHz), auto $($r.auto.cpuMHz)/$($r.auto.cpuMaxMHz))"
+    $r2 = Invoke-Hdr $d (New-Fixture $d (New-Temps 2 70 60) @{ control = $noLearn }) @('-SimStepSec', '3')
+    $rows2 = @(Get-Content -LiteralPath $tl)
+    Test-That ($rows2.Count -eq 6 -and $r2.log -notmatch 'columns changed' -and $rows2[-1] -match '",,$' -and $null -eq $r2.status.cpuMHz) "clocks: a current file is appended to, never moved; no clock reading = empty columns and null (rows $($rows2.Count), last $($rows2[-1]))"
     # 8 the laptop (single rpm curve): profiles, pinRpm and the hard ceiling (-SimTemps, -SimLoad control)
-    function Invoke-Lap([string]$name, [string]$temps, $control, [hashtable]$cfgOver = @{}) {
+    function Invoke-Lap([string]$name, [string]$temps, $control, [hashtable]$cfgOver = @{}, [hashtable]$loadMore = @{}) {
         $d = New-Case $name $cfgOver
-        $sl = Join-Path $d 'load.json'; [System.IO.File]::WriteAllText($sl, (@{ load = @(); control = @($control) } | ConvertTo-Json -Depth 8), $utf8)
+        $sl = Join-Path $d 'load.json'; $lj = @{ load = @(); control = @($control) }; foreach ($k in $loadMore.Keys) { $lj[$k] = $loadMore[$k] }; [System.IO.File]::WriteAllText($sl, ($lj | ConvertTo-Json -Depth 8), $utf8)
         $out = Invoke-Script @('-Config', (Join-Path $d 'fan-curve.json'), '-SimTemps', $temps, '-SimLoad', $sl)
         return @{ log = $out; auto = (Read-J (Join-Path $d 'fan-auto.json')); dir = $d }
     }
@@ -247,8 +270,10 @@ try {
     $lf = Read-J (Join-Path $r.dir 'fan-learn.json')
     Test-That ([double]$lf.trims.Balanced.fan -eq 10 -and @($r.auto.fans)[0].trimRpm -eq 200) "lap: 4 C over target -> trim +10% of 2600..5000 = +200 rpm (got $($lf.trims.Balanced.fan) / $(@($r.auto.fans)[0].trimRpm))"
     $row = @(Get-Content -LiteralPath (Join-Path $r.dir 'thermal-log.csv'))[-1]
-    Test-That ($row -match ',Balanced,0,74\.0,,,,"fan=4200rpm/-rpm/74\.0C/\+200"$') "lap: thermal row for the laptop fan (got $row)"
-    # v1.2.1 the laptop shares the learner: CPU bursts 70 -> 84 C (target 80) keep a trim under 0; 84 C held puts it back
+    Test-That ($row -match ',Balanced,0,74\.0,,,,"fan=4200rpm/-rpm/74\.0C/\+200",,$') "lap: thermal row for the laptop fan (got $row)"
+    $r = Invoke-Lap 'lap-clocks' '74,74' @(@{ poll = 0; json = @{ learning = $false } }) @{ thermalLogEverySec = 3 } @{ cpuMHz = 4200; cpuMaxMHz = 4700 }
+    $row = @(Get-Content -LiteralPath (Join-Path $r.dir 'thermal-log.csv'))[-1]
+    Test-That ($row -match '"fan=\d+rpm/-rpm/74\.0C/[-+]?\d+",4200,4700$' -and [int]$r.auto.cpuMHz -eq 4200 -and [int]$r.auto.cpuMaxMHz -eq 4700) "lap-clocks: the laptop thermal row and fan-auto.json carry the CPU clocks (got $row / $($r.auto.cpuMHz))"    # v1.2.1 the laptop shares the learner: CPU bursts 70 -> 84 C (target 80) keep a trim under 0; 84 C held puts it back
     # to 0 once after 30 s and the mean error then raises it
     $lapCfg = @{ intervalSec = 15; profiles = [pscustomobject]@{ Balanced = @{ cpuTargetC = 80 } } }
     $r = Invoke-Lap 'lap-spike' (((@('70') * 16) + @('84', '70', '70', '84', '84', '70', '70', '84', '70', '70', '84', '84', '70', '70')) -join ',') @() $lapCfg
@@ -256,7 +281,7 @@ try {
     Test-That ($null -ne $lf.trims.Balanced.fan -and [double]$lf.trims.Balanced.fan -lt 0 -and $r.log -notmatch 'learn: fan \(Balanced\): .*trim back to 0') "lap-spike: CPU bursts of one and two polls keep the laptop trim under 0 (got $($lf.trims.Balanced.fan))"
     $r = Invoke-Lap 'lap-over' (((@('70') * 16) + (@('84') * 10)) -join ',') @() $lapCfg
     $lf = Read-J (Join-Path $r.dir 'fan-learn.json')
-    $nRs = @([regex]::Matches($r.log, 'learn: fan \(Balanced\): over target for 30 s \(at least 4\.0 C over\): trim back to 0')).Count
+    $nRs = @([regex]::Matches($r.log, 'learn: fan \(Balanced\): over target for 20 s \(at least 4\.0 C over\): trim back to 0')).Count
     Test-That ($nRs -eq 1 -and [double]$lf.trims.Balanced.fan -gt 0) "lap-over: CPU 84 C held puts the laptop trim back to 0 once, then raises it (resets $nRs, trim $($lf.trims.Balanced.fan))"
     # the laptop twin of profswitch: Quiet (CPU target 85) -> Game (75) with the CPU held at 80 C resets the Game trim at
     # the first Game poll (a window of Quiet errors would wait one more 15 s poll)
@@ -265,7 +290,7 @@ try {
     $sl = Join-Path $d 'load.json'; [System.IO.File]::WriteAllText($sl, (@{ load = @(); control = @(@{ poll = 0; json = @{ pin = 'Quiet' } }, @{ poll = 4; json = @{ pin = 'Game' } }) } | ConvertTo-Json -Depth 8), $utf8)
     $out = Invoke-Script @('-Config', (Join-Path $d 'fan-curve.json'), '-SimTemps', ((@('80') * 7) -join ','), '-SimLoad', $sl)
     $lf = Read-J (Join-Path $d 'fan-learn.json')
-    $mSw = [regex]::Match($out, '(\d\d:\d\d:\d\d) profile: Quiet -> Game'); $mRs = [regex]::Match($out, '(\d\d:\d\d:\d\d) learn: fan \(Game\): over target for 30 s \((at least|mean) [0-9.]+ C over\): trim back to 0')
+    $mSw = [regex]::Match($out, '(\d\d:\d\d:\d\d) profile: Quiet -> Game'); $mRs = [regex]::Match($out, '(\d\d:\d\d:\d\d) learn: fan \(Game\): over target for 20 s \((at least|mean) [0-9.]+ C over\): trim back to 0')
     $lag = $(if ($mSw.Success -and $mRs.Success) { ([datetime]::ParseExact($mRs.Groups[1].Value, 'HH:mm:ss', $null) - [datetime]::ParseExact($mSw.Groups[1].Value, 'HH:mm:ss', $null)).TotalSeconds } else { -1 })
     Test-That ($lag -eq 0 -and [double]$lf.trims.Quiet.fan -le -5 -and $out -notmatch 'learn: fan \(Quiet\): [^\r\n]*trim back to 0') "lap-profswitch: Quiet -> Game with CPU 80 C held resets the laptop Game trim at the first Game poll, the Quiet trim kept under 0 (lag $lag s, Quiet $($lf.trims.Quiet.fan))"
 

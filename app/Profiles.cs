@@ -346,6 +346,9 @@ namespace FanCurveApp
         public bool LearningOn; public string LearningWhy = "";
         public double? CpuTargetC, GpuTargetC;
         public List<JsonObject> Fans = new List<JsonObject>();
+        // v1.2.2: the CPU clocks and the raised cooling health warnings (the laptop writes no fan-status.json)
+        public double? CpuMHz, CpuMaxMHz;
+        public List<HealthItem> Health = new List<HealthItem>();
 
         public static AutoState Read(string cfg)
         {
@@ -356,7 +359,8 @@ namespace FanCurveApp
                 if (!File.Exists(p)) return a;
                 a.WrittenAt = File.GetLastWriteTime(p);
                 a.Stale = (DateTime.Now - a.WrittenAt).TotalSeconds > 90;
-                if (!(JsonNode.Parse(Profiles.NoBom(File.ReadAllText(p, Encoding.UTF8))) is JsonObject o)) return a;
+                var text = Profiles.NoBom(File.ReadAllText(p, Encoding.UTF8));
+                if (!(JsonNode.Parse(text) is JsonObject o)) return a;
                 a.Present = true;
                 a.Profile = S(o["profile"]); a.ProfileWhy = S(o["profileWhy"]); a.DefaultProfile = S(o["defaultProfile"]);
                 var pin = S(o["pinned"]); a.Pinned = pin.Length > 0 ? pin : null;
@@ -364,6 +368,7 @@ namespace FanCurveApp
                 if (o["learning"] is JsonObject l) { a.LearningOn = B(l["on"]); a.LearningWhy = S(l["why"]); }
                 if (o["targets"] is JsonObject t) { a.CpuTargetC = D(t["cpuC"]); a.GpuTargetC = D(t["gpuC"]); }
                 if (o["fans"] is JsonArray fs) a.Fans = fs.OfType<JsonObject>().ToList();
+                a.CpuMHz = D(o["cpuMHz"]); a.CpuMaxMHz = D(o["cpuMaxMHz"]); a.Health = HealthItem.ParseAll(text);
             }
             catch { a.Present = false; }
             return a;

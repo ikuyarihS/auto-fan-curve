@@ -290,7 +290,7 @@ namespace FanCurveApp
             AutomationProperties.SetName(learnSet, "Adjust on the fly: learn from the thermal log");
             learnSet.Checked += (s, e) => SetLearning(true); learnSet.Unchecked += (s, e) => SetLearning(false);
             var leHow = Small(); leHow.Margin = new Thickness(0, Tokens.S2, 0, 0);
-            leHow.Text = "The fan task logs temp, fan speed, CPU power and GPU load (thermal-log.csv beside fan-curve.json). From it each fan learns how many degrees 10% more speed buys at this load, and trims its speed a few percent: up when the temp stays over the profile's target, down when it stays well under, never past the profile's limits. Fast rises drop any trim at once.";
+            leHow.Text = "The fan task logs temp, fan speed, CPU power and GPU load (thermal-log.csv beside fan-curve.json). From the same readings each fan learns how many degrees 10% more speed buys at this load, and trims its speed a few percent: up when the temp stays over the profile's target, down when it stays well under, never past the profile's limits. Fast rises drop any trim at once.";
             PlainButton(learnResetBtn, GlyphUndo, "Forget what it learned");
             learnResetBtn.Click += (s, e) => { var c = ControlState.Read(cfgPath); c.ResetLearnAt = ControlState.NewResetStamp(); var err = c.Write(cfgPath); learnLines.Text = err ?? "Reset sent: the fan task forgets every trim within one poll."; };
             learnLines.TextWrapping = TextWrapping.Wrap;

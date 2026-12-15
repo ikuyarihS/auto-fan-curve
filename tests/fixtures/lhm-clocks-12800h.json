@@ -1,0 +1,88 @@
+{
+    "cpu":  "12th Gen Intel Core i7-12800H",
+    "admin":  true,
+    "at":  "2026-12-14T00:00:00",
+    "source":  "hand-written from the LibreHardwareMonitor names of an Intel hybrid CPU (6 P-cores, 8 E-cores; P-Core #n, E-Core #n, Cores (Average Effective)); not probed here: the laptop is not this PC. Values: a boost sample under load",
+    "sensors":  [
+                    {
+                        "name":  "Bus Speed",
+                        "value":  99.8,
+                        "type":  "Clock"
+                    },
+                    {
+                        "type":  "Clock",
+                        "name":  "P-Core #1",
+                        "value":  4780
+                    },
+                    {
+                        "type":  "Clock",
+                        "name":  "P-Core #2",
+                        "value":  4770
+                    },
+                    {
+                        "type":  "Clock",
+                        "name":  "P-Core #3",
+                        "value":  4760
+                    },
+                    {
+                        "type":  "Clock",
+                        "name":  "P-Core #4",
+                        "value":  4750
+                    },
+                    {
+                        "type":  "Clock",
+                        "name":  "P-Core #5",
+                        "value":  4740
+                    },
+                    {
+                        "type":  "Clock",
+                        "name":  "P-Core #6",
+                        "value":  4730
+                    },
+                    {
+                        "type":  "Clock",
+                        "name":  "E-Core #1",
+                        "value":  3680
+                    },
+                    {
+                        "type":  "Clock",
+                        "name":  "E-Core #2",
+                        "value":  3670
+                    },
+                    {
+                        "type":  "Clock",
+                        "name":  "E-Core #3",
+                        "value":  3660
+                    },
+                    {
+                        "type":  "Clock",
+                        "name":  "E-Core #4",
+                        "value":  3650
+                    },
+                    {
+                        "type":  "Clock",
+                        "name":  "E-Core #5",
+                        "value":  3640
+                    },
+                    {
+                        "type":  "Clock",
+                        "name":  "E-Core #6",
+                        "value":  3630
+                    },
+                    {
+                        "type":  "Clock",
+                        "name":  "E-Core #7",
+                        "value":  3620
+                    },
+                    {
+                        "type":  "Clock",
+                        "name":  "E-Core #8",
+                        "value":  3610
+                    },
+                    {
+                        "type":  "Clock",
+                        "name":  "Cores (Average Effective)",
+                        "value":  3412.6
+                    }
+                ]
+}

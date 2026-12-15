@@ -114,6 +114,7 @@ namespace FanCurveApp
                 case "--startup": return MainWindow.Cli(args, cfg);
                 case "--after-swap": return MainWindow.Cli(args, cfg);
                 case "--why-caption-test": return WhyCaptionTest.Run(args);
+                case "--toast-test": return HealthToastTest.Run(args);
             }
             // the window path takes only --config <json>, --tray and the tests' --run-key: any other leading argument (an
             // unknown option or a bare word / path; the app takes no positional argument) is a usage error (rc 2) that never
@@ -194,6 +195,8 @@ Test:
   --why-caption-test [--script <fan-curve.ps1>]   the chart caption fixtures (screenshot, hold only, ramp only,
                                    both, floor, on the curve) through the app's caption and fan-curve.ps1 Get-WhyPlain;
                                    prints PASS/FAIL per fixture, exit 0 = all pass, 1 = a fail, 2 = not measured
+  --toast-test                     the cooling-check toast record (no window, no tray): a warning raised while the app
+                                   was closed toasts once after the tray exists; exit 0 = all pass, 1 = a fail
   --smoke [--config <json>]        build the window without showing it
 Run:
   --task state|start|stop|restart  the fan-curve scheduled task (stop puts the fan back in auto)

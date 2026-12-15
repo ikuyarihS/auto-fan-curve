@@ -61,8 +61,37 @@ namespace FanCurveApp
         }
     }
 
-    public sealed class FanStatus
+    // v1.2.2: one cooling health warning of fan-status.json / fan-auto.json "health" (the shared contract): id (stable per
+    // condition, "<kind>:<target>"), kind (fan-wear, thermal, pump, learn-pinned), target (a fan header name, "cpu", or "fan"
+    // on the laptop), message (one plain sentence), since (local time, yyyy-MM-ddTHH:mm:ss), level ("warn")
+    public sealed class HealthItem
     {
+        public string Id = "", Kind = "", Target = "", Message = "", Since = "", Level = "";
+        public DateTime? SinceAt
+        {
+            get { return DateTime.TryParseExact(Since, "yyyy-MM-ddTHH:mm:ss", CultureInfo.InvariantCulture, DateTimeStyles.AssumeLocal, out var t) ? t : (DateTime?)null; }
+        }
+        // "health" of a status object: items with an id and a message only (anything else is skipped, never thrown)
+        public static List<HealthItem> ParseAll(JsonElement o)
+        {
+            var list = new List<HealthItem>();
+            if (!o.TryGetProperty("health", out var hs) || hs.ValueKind != JsonValueKind.Array) return list;
+            foreach (var h in hs.EnumerateArray())
+            {
+                if (h.ValueKind != JsonValueKind.Object) continue;
+                string S(string k) => h.TryGetProperty(k, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() : "";
+                var it = new HealthItem { Id = S("id"), Kind = S("kind"), Target = S("target"), Message = S("message"), Since = S("since"), Level = S("level") };
+                if (it.Id.Length > 0 && it.Message.Length > 0) list.Add(it);
+            }
+            return list;
+        }
+        public static List<HealthItem> ParseAll(string json)
+        {
+            try { using (var d = JsonDocument.Parse(json)) return ParseAll(d.RootElement); } catch { return new List<HealthItem>(); }
+        }
+    }
+
+    public sealed class FanStatus    {
         public DateTime At;
         public string Backend = "";
         public bool DryRun;
@@ -70,6 +99,11 @@ namespace FanCurveApp
         public List<TempRow> Temps = new List<TempRow>();
         // v1.1.1: the CPU package power in watts (cpuPowerW, additive; absent or null = no sensor gives it)
         public double? CpuPowerW;
+        // v1.2.2: the CPU clocks in MHz (cpuMHz = average effective core clock, cpuMaxMHz = the highest core clock; additive,
+        // absent or null = no reading)
+        public double? CpuMHz, CpuMaxMHz;
+        // v1.2.2: the raised cooling health warnings ("health", additive; absent = none): fan-curve.ps1 Update-HealthItems
+        public List<HealthItem> Health = new List<HealthItem>();
         // the script writes it every poll (3 s by default); older than this = the fan task is not running
         public const double StaleSec = 30;
         public bool Stale(DateTime now) => (now - At).TotalSeconds > StaleSec;
@@ -104,7 +138,7 @@ namespace FanCurveApp
                 var o = d.RootElement; var s = new FanStatus();
                 if (o.TryGetProperty("at", out var at) && at.ValueKind == JsonValueKind.String)
                     DateTime.TryParseExact(at.GetString(), "yyyy-MM-ddTHH:mm:ss", CultureInfo.InvariantCulture, DateTimeStyles.AssumeLocal, out s.At);
-                s.Backend = Str(o, "backend"); s.CpuPowerW = Num(o, "cpuPowerW"); s.DryRun = o.TryGetProperty("dryRun", out var dr) && dr.ValueKind == JsonValueKind.True;
+                s.Backend = Str(o, "backend"); s.CpuPowerW = Num(o, "cpuPowerW"); s.CpuMHz = Num(o, "cpuMHz"); s.CpuMaxMHz = Num(o, "cpuMaxMHz"); s.Health = HealthItem.ParseAll(o); s.DryRun = o.TryGetProperty("dryRun", out var dr) && dr.ValueKind == JsonValueKind.True;
                 if (o.TryGetProperty("headers", out var hs) && hs.ValueKind == JsonValueKind.Array)
                     foreach (var h in hs.EnumerateArray())
                     {

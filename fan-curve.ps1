@@ -1091,6 +1091,8 @@ function Invoke-Headers($cpu, $gpu, [bool]$verify) {
         $h.lastPct = $pct
         $h.mode = $(if (Test-DryWrite) { 'dry-run' } else { 'software' })
     }
+    # v1.2.2: the cooling health check of this poll (never touches a fan)
+    Update-Health $cpu
     Write-HeaderStatus $tm
 }
 # v1.1.1: the CPU package power (W) for fan-status.json cpuPowerW (the app's CPU power tile): LibreHardwareMonitor's
@@ -1108,6 +1110,40 @@ function Get-CpuPowerW {
         }
     } catch {}
     return $null
+}
+# v1.2.2: the CPU clocks for the thermal log, fan-status.json and fan-auto.json (verify boost): cpuMHz = the average
+# effective core clock (LibreHardwareMonitor Clock sensor 'Cores (Average Effective)', else the mean of the per-core
+# 'Core #n (Effective)' clocks, else 'Cores (Average)', else the mean of the 'Core #n' clocks; 'CPU Core #n', 'P-Core #n'
+# and 'E-Core #n' count as 'Core #n'), cpuMaxMHz = the highest 'Core #n' clock in the sample (else the highest effective
+# one, else the average). Read from the
+# CPU the poll already updated (no extra process, at most one Update per 2 s, like Get-CpuPowerW); a value outside 100 to
+# 10000 MHz is no reading; both $null with no LHM CPU (a ThrottleStop or HWiNFO CPU source without LHM, a GPU-only PC).
+# -SimHeaders / -SimLoad: the fixture's top-level cpuMHz and cpuMaxMHz (absent = $null)
+function Get-CpuClock {
+    $sl = $(if ($script:simHdr) { $script:simHdr } elseif ($script:simLd) { $script:simLd } else { $null })
+    if ($sl -or $sim) {
+        $r = @{ avg = $null; max = $null }
+        if ($sl) { if (Test-IsNum $sl.cpuMHz) { $r.avg = [double]$sl.cpuMHz }; if (Test-IsNum $sl.cpuMaxMHz) { $r.max = [double]$sl.cpuMaxMHz } }
+        return $r
+    }
+    $r = @{ avg = $null; max = $null }
+    if (-not $cpuHw) { return $r }
+    try {
+        if ($null -eq $script:cpuHwAt -or ((Get-Date) - $script:cpuHwAt).TotalSeconds -gt 2) { $cpuHw.Update(); $script:cpuHwAt = Get-Date }
+        $avgEff = $null; $avgAll = $null; $sum = 0.0; $n = 0; $mx = $null; $eSum = 0.0; $eN = 0; $eMx = $null
+        foreach ($s in $cpuHw.Sensors) {
+            if ([string]$s.SensorType -ne 'Clock' -or $null -eq $s.Value) { continue }
+            $v = [double]$s.Value; if ($v -lt 100 -or $v -gt 10000) { continue }
+            $nm = [string]$s.Name
+            if ($nm -match '^(?:CPU |P-|E-)?Core #\d+$') { $sum += $v; $n++; if ($null -eq $mx -or $v -gt $mx) { $mx = $v } }
+            elseif ($nm -match '^(?:CPU |P-|E-)?Core #\d+ \(Effective\)$') { $eSum += $v; $eN++; if ($null -eq $eMx -or $v -gt $eMx) { $eMx = $v } }
+            elseif ($nm -match '^Cores? \(Average Effective\)$') { $avgEff = $v }
+            elseif ($nm -match '^Cores? \(Average\)$') { $avgAll = $v }
+        }
+        $r.avg = $(if ($null -ne $avgEff) { $avgEff } elseif ($eN -gt 0) { $eSum / $eN } elseif ($null -ne $avgAll) { $avgAll } elseif ($n -gt 0) { $sum / $n } else { $null })
+        $r.max = $(if ($null -ne $mx) { $mx } elseif ($null -ne $eMx) { $eMx } else { $r.avg })
+    } catch {}
+    return $r
 }
 function Write-HeaderStatus($tm) {
     if ($sim -and -not $Config) { return }
@@ -1131,6 +1167,12 @@ function Write-HeaderStatus($tm) {
         })
         # v1.1.1: the CPU package power in watts (Get-CpuPowerW; null when no sensor gives it), additive like the fields above
         cpuPowerW = $(try { $pw = Get-CpuPowerW; if ($null -ne $pw) { [math]::Round($pw, 1) } else { $null } } catch { $null })
+        # v1.2.2: the CPU clocks of this poll (Get-CpuClock; null = no reading), additive like the fields above
+        cpuMHz = $(if ($null -ne $script:cpuMHzNow) { [math]::Round($script:cpuMHzNow) } else { $null })
+        cpuMaxMHz = $(if ($null -ne $script:cpuMaxMHzNow) { [math]::Round($script:cpuMaxMHzNow) } else { $null })
+        # v1.2.2: the raised cooling health warnings (Update-HealthItems; [] when healthy or health is off), additive; before
+        # temps, which stays the last key
+        health = @($script:healthItems)
         temps = @($tm.map.Keys | ForEach-Object { [ordered]@{ key = $_; name = $tm.names[$_]; value = [math]::Round($tm.map[$_], 1) } })
     }
     try { Write-JsonAtomic $script:hdrStatePath $o } catch {}
@@ -1278,12 +1320,20 @@ function Read-ProfileConfig($c, [switch]$Quiet) {
     $script:tlogEvery = Get-PNum $c 'thermalLogEverySec' 10.0 0 3600
     if ($script:tlogEvery -gt 0 -and $script:tlogEvery -lt 3) { $script:tlogEvery = 3.0 }
     $script:tlogMaxKB = Get-PNum $c 'thermalLogMaxKB' 4096.0 1 102400
+    # v1.2.2: the cooling health check ("health": { enabled, persistHours, clearHours, baselineHours, baselineMinutes, fanDropPct,
+    # pumpDropPct, thermalRiseC, baselineDays }; each number held inside its range, absent = the default)
+    $hc = $c.health
+    $script:healthCfg = @{ enabled = $(if ($hc -and $null -ne $hc.enabled) { $hc.enabled -eq $true } else { $true })
+        persistHours = (Get-PNum $hc 'persistHours' 4.0 0.01 168); clearHours = (Get-PNum $hc 'clearHours' 1.0 0.01 168)
+        baselineHours = (Get-PNum $hc 'baselineHours' 24.0 0 720); baselineMinutes = (Get-PNum $hc 'baselineMinutes' 30.0 1 10000)
+        fanDropPct = (Get-PNum $hc 'fanDropPct' 10.0 3 80); pumpDropPct = (Get-PNum $hc 'pumpDropPct' 10.0 3 80); thermalRiseC = (Get-PNum $hc 'thermalRiseC' 5.0 1 30)
+        baselineDays = (Get-PNum $hc 'baselineDays' 30.0 1 3650) }
 }
 # the profile keys read so that no value of an unexpected shape (a hand edit) ever stops the script: when Read-ProfileConfig
 # throws, the last good profile settings stay (at start: the built-ins, as with no profile keys), logged; -RestoreAuto,
 # -Calibrate, -AmbientOnce, the loop and the hard ceiling always run
 function Read-ProfileConfigSafe($c, [switch]$Quiet) {
-    $names = @('profiles', 'profDefault', 'autoCfg', 'ceilC', 'gpuCeilC', 'ceilRelC', 'learnCfg', 'tlogEvery', 'tlogMaxKB')
+    $names = @('profiles', 'profDefault', 'autoCfg', 'ceilC', 'gpuCeilC', 'ceilRelC', 'learnCfg', 'tlogEvery', 'tlogMaxKB', 'healthCfg')
     $keep = @{}; foreach ($n in $names) { $keep[$n] = (Get-Variable -Scope Script -Name $n -ValueOnly -ErrorAction SilentlyContinue) }
     try { Read-ProfileConfig $c -Quiet:$Quiet }
     catch {
@@ -1363,7 +1413,7 @@ function Get-LoadNow {
     return @{ procs = $names.ToArray(); gpuLoad = $script:gpuLoadNow }
 }
 $script:prof = $null; $script:profName = ''; $script:profWhy = ''; $script:autoHit = $null; $script:autoUntil = [datetime]::MinValue; $script:autoAt = [datetime]::MinValue; $script:autoHeld = $false
-$script:loadSince = @{}; $script:simPoll = 0; $script:simLd = $null; $script:gpuLoadNow = $null; $script:cpuWNow = $null
+$script:loadSince = @{}; $script:simPoll = 0; $script:simLd = $null; $script:gpuLoadNow = $null; $script:cpuWNow = $null; $script:cpuMHzNow = $null; $script:cpuMaxMHzNow = $null
 function Select-Profile($now) {
     Read-ControlFile
     $name = $null; $why = ''
@@ -1424,18 +1474,21 @@ function Update-Ceiling($cpu, $gpu) {
 # learned state (fan-learn.json): trims per profile and fan (percent added to the profile's curve), the sensitivity table
 # per fan ("<load bin>|<percent bin>" -> [steady temp, samples]) and the settle time per fan (s after a 5% step until the
 # temp holds still)
-$script:learn = @{ trims = @{}; sens = @{}; tau = @{}; resetAt = '' }; $script:learnDirty = $false; $script:learnSavedAt = [datetime]::MinValue
+$script:learn = @{ trims = @{}; sens = @{}; tau = @{}; floors = @{}; resetAt = '' }; $script:learnDirty = $false; $script:learnSavedAt = [datetime]::MinValue
 function Read-LearnFile {
-    if (-not (Test-Path -LiteralPath $script:learnPath)) { return }
+    if (-not (Test-Path -LiteralPath $script:learnPath)) { Write-Log 'learn: no fan-learn.json yet: learning starts fresh'; return }
     try {
         $j = [System.IO.File]::ReadAllText($script:learnPath) | ConvertFrom-Json
-        $l = @{ trims = @{}; sens = @{}; tau = @{}; resetAt = [string]$j.resetAt }
+        if ($null -eq $j -or $j -isnot [psobject]) { throw 'not a JSON object' }
+        $l = @{ trims = @{}; sens = @{}; tau = @{}; floors = @{}; resetAt = [string]$j.resetAt }
         if ($j.trims) { foreach ($p in $j.trims.PSObject.Properties) { $l.trims[$p.Name] = @{}; foreach ($f in $p.Value.PSObject.Properties) { if (Test-IsNum $f.Value) { $l.trims[$p.Name][$f.Name] = [double][math]::Max(-50, [math]::Min(50, [double]$f.Value)) } } } }
         if ($j.sens) { foreach ($f in $j.sens.PSObject.Properties) { $l.sens[$f.Name] = @{}; foreach ($b in $f.Value.PSObject.Properties) { $v = @($b.Value); if ($v.Count -eq 2 -and (Test-IsNum $v[0]) -and (Test-IsNum $v[1])) { $l.sens[$f.Name][$b.Name] = @([double]$v[0], [int]$v[1]) } } } }
         # v1.2.1: a settle time over 300 s kept by 1.2.0 (1751 s on a spiky CPU) is not a settle time: dropped, measured again
         if ($j.tau) { foreach ($f in $j.tau.PSObject.Properties) { if ((Test-IsNum $f.Value) -and [double]$f.Value -ge 0 -and [double]$f.Value -le 300) { $l.tau[$f.Name] = [double]$f.Value } } }
+        # v1.2.2: the floors (the quietest trim that held the target, per profile and fan; 0 or under, a 1.2.1 file has none)
+        if ($j.floors) { foreach ($p in $j.floors.PSObject.Properties) { $l.floors[$p.Name] = @{}; foreach ($f in $p.Value.PSObject.Properties) { if (Test-IsNum $f.Value) { $l.floors[$p.Name][$f.Name] = [double][math]::Max(-50, [math]::Min(0, [double]$f.Value)) } } } }
         $script:learn = $l
-        Write-Log ('learn: fan-learn.json read: {0} trim(s), {1} fan(s) with a sensitivity table' -f [int](@($l.trims.get_Values() | ForEach-Object { $_.get_Count() }) | Measure-Object -Sum).Sum, $l.sens.get_Count())
+        Write-Log ('learn: fan-learn.json read: {0} trim(s), {1} fan(s) with a sensitivity table, {2} floor(s)' -f [int](@($l.trims.get_Values() | ForEach-Object { $_.get_Count() }) | Measure-Object -Sum).Sum, $l.sens.get_Count(), [int](@($l.floors.get_Values() | ForEach-Object { $_.get_Count() }) | Measure-Object -Sum).Sum)
     } catch {
         Write-Log ('learn: fan-learn.json unreadable ({0}): learning starts fresh; the file is kept as fan-learn.json.bad' -f $_.Exception.Message)
         try { Move-Item -LiteralPath $script:learnPath -Destination ($script:learnPath + '.bad') -Force } catch {}
@@ -1444,21 +1497,22 @@ function Read-LearnFile {
 function Save-LearnFile {
     if ($sim -and -not $Config) { return }
     $o = [ordered]@{ version = 1; at = (Get-Now).ToString('yyyy-MM-ddTHH:mm:ss'); resetAt = $script:learn.resetAt
-        note = 'written by fan-curve.ps1: what the learner found (trims per profile and fan in percent, steady temp per load and percent bin, settle seconds). Reset learning in the app clears it.'
-        trims = [ordered]@{}; sens = [ordered]@{}; tau = [ordered]@{} }
+        note = 'written by fan-curve.ps1: what the learner found (trims per profile and fan in percent, steady temp per load and percent bin, settle seconds, floors per profile and fan in percent). Reset learning in the app clears it.'
+        trims = [ordered]@{}; sens = [ordered]@{}; tau = [ordered]@{}; floors = [ordered]@{} }
     foreach ($p in $script:learn.trims.get_Keys()) { $o.trims[$p] = [ordered]@{}; foreach ($f in $script:learn.trims[$p].get_Keys()) { $o.trims[$p][$f] = [math]::Round($script:learn.trims[$p][$f], 1) } }
     foreach ($f in $script:learn.sens.get_Keys()) { $o.sens[$f] = [ordered]@{}; foreach ($b in $script:learn.sens[$f].get_Keys()) { $v = $script:learn.sens[$f][$b]; $a = [Array]::CreateInstance([object], 2); $a[0] = [math]::Round($v[0], 2); $a[1] = [int]$v[1]; $o.sens[$f][$b] = $a } }
     foreach ($f in $script:learn.tau.get_Keys()) { $o.tau[$f] = [math]::Round($script:learn.tau[$f], 0) }
+    if ($script:learn.floors) { foreach ($p in $script:learn.floors.get_Keys()) { if ($script:learn.floors[$p].get_Count() -eq 0) { continue }; $o.floors[$p] = [ordered]@{}; foreach ($f in $script:learn.floors[$p].get_Keys()) { $o.floors[$p][$f] = [math]::Round($script:learn.floors[$p][$f], 1) } } }
     try { Write-JsonAtomic $script:learnPath $o 6; $script:learnDirty = $false; $script:learnSavedAt = Get-Now } catch { Write-Log ('learn: fan-learn.json write failed: {0}' -f $_.Exception.Message) }
 }
-# Reset learning (the app writes a new fan-control.json resetLearnAt): every trim, table and settle time cleared; nothing
-# else changes (the fans, the profile, the pins, the thermal log and the status files go on as before)
+# Reset learning (the app writes a new fan-control.json resetLearnAt): every trim, table, settle time and floor cleared;
+# nothing else changes (the fans, the profile, the pins, the thermal log and the status files go on as before)
 function Reset-Learning([string]$at) {
-    $script:learn = @{ trims = @{}; sens = @{}; tau = @{}; resetAt = $at }
+    $script:learn = @{ trims = @{}; sens = @{}; tau = @{}; floors = @{}; resetAt = $at }
     foreach ($h in $script:hdrs) { $h.lr = $null }
     $script:lapLr = $null
     $script:learnDirty = $true
-    Write-Log ('learn: reset ({0}): every trim, sensitivity table and settle time cleared' -f $at)
+    Write-Log ('learn: reset ({0}): every trim, sensitivity table, settle time and floor cleared' -f $at)
     Save-LearnFile
 }
 # the active profile's trim for a fan, always inside the profile's +learnUpPct / -learnDownPct (a trim learned under a
@@ -1523,26 +1577,52 @@ function Get-SensGain([string]$fan, $load, [double]$pct) {
 # $atMin = the profile curve plus the trim already reaches the fan's max / min. A 60 s steady window (percent within 2,
 # temp within 1 C) adds to the sensitivity table and gives the settle time after a step of 5% or more (v1.2.1: a steady
 # window found more than 300 s after the step is not a settle time and is not kept). Every settle time (20 to 120 s, 30 s
-# until one is known) the mean error decides: over target by more than 1 C -> a trim under 0 goes straight back to 0
-# (v1.2.1), else trim up 1 to 4% (held when the table says 10% more fan buys under 0.5 C here: noise for nothing); under
-# target by more than 3 C -> trim down 1% (quieter); back under target with a trim over 0 -> down 1%; inside the band it
+# until one is known) the mean error decides: over target by more than 1 C -> a trim under 0 steps back toward 0 by
+# Get-BackStep (v1.2.2), but only while the 30 s window is not full yet (after that the any-poll guard below owns a trim
+# under 0: a decision over a short settle time can be one X3D burst), a trim at or over 0 goes up 1 to 4% (held when the
+# table says 10% more fan buys under 0.5 C here: noise for nothing); under target by more than 3 C -> trim down 1%
+# (quieter), never under the fan's floor; back under target by more than 1 C with a trim over 0 -> down 1%; else it
 # holds. Bounds: +learnUpPct / -learnDownPct of the active profile.
-# v1.2.1: the instant reset of a trim under 0 reads the sustained error, not one sample. 1.2.0 put the trim back to 0 on
-# any rise of 3 C in 20 s; an X3D Tctl jumps 5 to 10 C for a few seconds on every short load burst and falls back just as
-# fast, so each 1% step was wiped before the next one and no trim was ever kept. Now the trim goes back to 0 at once, at
-# any poll (not only at a decision, whatever the settle time), when the mean error of the last 30 s (learnSustainSec)
-# is over the target: every sample of that window over it, or a temp that averages over it with brief dips under it. A
-# burst whose 30 s mean stays under the target keeps the trim; a temp that stays over the target, dips or not, pulls it
-# back 30 s plus one poll after it starts at the latest (30 to 36 s at 3 to 12 s polls), and the mean error then raises
-# the trim over 0 at the next decision. The hard ceiling stays the instant guard for a spike (every fan at full
-# speed at hardCeilingC).
+# v1.2.1: the any-poll guard reads the sustained error, not one sample (an X3D Tctl jumps 5 to 10 C for a few seconds on
+# every short load burst and falls back just as fast; 1.2.0 wiped each 1% step on such a burst, so no trim was kept).
+# v1.2.2: the any-poll guard steps back in proportion instead of a full jump to 0. 1.2.1 put a trim under 0 straight back
+# to 0 whenever the 30 s mean went over the target, so under a varying load the trim saw-toothed (-1, -2 ... -6, back to
+# 0, down again), while the last 20% of radiator fan buys 0 to 1 C. Now, at any poll, with the trim under 0:
+#   - the mean error of the samples of the last 20 s (learnHardSec), and at least the last 3 samples (learnHardMinN:
+#     two polls), 3 C or more over the target (learnHardC) -> trim back to 0 at once and the floor at 0. A temp held
+#     3 C or more over from one sample on is back to 0 at the first sample from which the sample before it is more than
+#     20 s old and that is at least two polls after it: within 20 s at intervalSec 1 to 10 s (3 s polls: 18 s) and after
+#     at most two polls (2 x intervalSec) at 10 to 30 s (12 s: 24 s, 15 s: 30 s), so always within max(24 s, 2 polls);
+#     sooner the further over;
+#   - else the mean error of the last 30 s (learnSustainSec) over the target (more than 0 C) -> step back by
+#     Get-BackStep, at most once per 30 s (how far: the C over; how long: each further step back while it stays over
+#     takes a bigger part of what is left).
+# Each step back (any poll or decision) sets the fan's floor for the active profile (kept in fan-learn.json) to the new
+# trim: the quietest trim known to hold the target under the loads seen, so the learner settles there instead of walking
+# down into the next overshoot. The floor relaxes 1% after 30 min (learnFloorSec) in which every 30 s mean stayed 2 C or
+# more under the target (learnQuietC), and is cleared after 10 min (learnIdleSec) in which every one stayed 6 C or more
+# under it (learnIdleC: an idle PC goes quiet again). A burst whose 30 s mean stays under the target changes nothing. The hard
+# ceiling stays the instant guard (every fan at full speed at hardCeilingC); a profile switch reads the window again
+# against the new targets and starts a new overshoot count and quiet clock.
 $script:learnSustainSec = 30.0
-# the lowest and the mean error of the last learnSustainSec seconds: every sample since the newest one at least that old
-# (so the window truly spans 30 s at any poll interval), $null until the window reaches back that far
-function Get-SustainedErr($st, $now) {
-    if ($st.win.Count -eq 0 -or ($now - $st.win[0][0]).TotalSeconds -lt $script:learnSustainSec) { return $null }
-    $from = 0
-    for ($i = 0; $i -lt $st.win.Count; $i++) { if (($now - $st.win[$i][0]).TotalSeconds -ge $script:learnSustainSec) { $from = $i } else { break } }
+$script:learnHardSec = 20.0
+$script:learnHardC = 3.0
+$script:learnHardMinN = 3
+$script:learnFloorSec = 1800.0
+$script:learnQuietC = 2.0
+$script:learnIdleSec = 600.0
+$script:learnIdleC = 6.0
+# v1.2.2 (time-based): the lowest and the mean error of the samples taken in the last $sec seconds (default
+# learnSustainSec; a sample $sec or less old counts, an older one never does) and at least the newest $minN samples
+# (so a long poll still reads more than one sample: 2 for the 30 s mean, 3 = two polls for the 20 s guard); $null until
+# the readings reach back $sec seconds and hold $minN samples (after a start, a restart or a gap). The window is set in
+# seconds, never in polls, so it means the same at every intervalSec (1 to 30 s)
+function Get-SustainedErr($st, $now, [double]$sec = 0, [int]$minN = 2) {
+    if ($sec -le 0) { $sec = $script:learnSustainSec }
+    $minN = [math]::Max(1, $minN)
+    if ($st.win.Count -lt $minN -or ($now - $st.win[0][0]).TotalSeconds -lt $sec) { return $null }
+    $from = $st.win.Count - $minN
+    for ($i = 0; $i -lt $st.win.Count; $i++) { if (($now - $st.win[$i][0]).TotalSeconds -le $sec + 0.001) { $from = [math]::Min($from, $i); break } }
     $lo = $null; $sum = 0.0; $n = 0
     for ($i = $from; $i -lt $st.win.Count; $i++) {
         $e = $st.win[$i][3]; if ($null -eq $e) { continue }
@@ -1552,16 +1632,39 @@ function Get-SustainedErr($st, $now) {
     if ($n -eq 0) { return $null }
     return @{ lo = $lo; mean = $sum / $n }
 }
+# v1.2.2: the step back of a trim under 0 on an overshoot, in proportion to how far and how long it is over: the part
+# (C over / learnHardC) x (1 + the step backs already made in this overshoot) of the trim, at most all of it, and at
+# least ceil(C over) % (C over read to 0.1 C), never past 0. A trim of -20% held 0.5 C over: +4%, +6%, +5%, +4%, +1%
+# (30 s apart) = back to 0 after 2 min; 1.5 C over: +10%, then the rest 30 s later; 3 C or more over: all of it
+function Get-BackStep([double]$trim, [double]$over, [int]$n) {
+    $o = [math]::Max(0.0, [math]::Round($over, 1))
+    $part = [math]::Min(1.0, $o * (1 + [math]::Max(0, $n)) / $script:learnHardC)
+    $s = [math]::Max([math]::Max(1.0, [math]::Ceiling($o)), [math]::Ceiling([math]::Round(-$trim * $part, 6)))
+    return [double][math]::Max(0.0, [math]::Min(-$trim, $s))
+}
+# v1.2.2: the fan's floor under the active profile (the quietest trim that held the target), $null = none
+function Get-Floor([string]$fan) {
+    if (-not $script:learn.floors) { return $null }
+    $f = $script:learn.floors[$script:profName]
+    if ($f -and $f.ContainsKey($fan)) { return [double]$f[$fan] }
+    return $null
+}
+function Set-Floor([string]$fan, $v) {
+    if ($null -eq $script:learn.floors) { $script:learn.floors = @{} }
+    if (-not $script:learn.floors.ContainsKey($script:profName)) { $script:learn.floors[$script:profName] = @{} }
+    if ($null -eq $v) { [void]$script:learn.floors[$script:profName].Remove($fan) } else { $script:learn.floors[$script:profName][$fan] = [double]$v }
+    $script:learnDirty = $true
+}
 function Step-Learn($st, [string]$key, [double]$err, [double]$pct, [double]$temp, $load, [bool]$atMax, [bool]$atMin, $now, $srcT = $null) {
     $st.gain = Get-SensGain $key $load $pct
     # v1.2.1: the window's errors are read against the active profile's targets. After a profile switch (Quiet -> Game) or
     # a target edit, each kept sample is read again against the new targets from its own source temps, so the 30 s mean is
-    # right at the first poll after it (a temp held over the new target resets a trim under 0 at once, not up to 30 s
-    # late); the mean of the decision under way starts over
+    # right at the first poll after it (a temp held over the new target steps a trim under 0 back at once, not up to 30 s
+    # late); the mean of the decision under way starts over (v1.2.2: so do the overshoot count and the floor's quiet clock)
     $tsig = '{0}|{1}|{2}|{3}' -f $script:profName, $script:prof.cpuTargetC, $script:prof.gpuTargetC, $script:prof.boardTargetC
     if ($null -ne $st.tsig -and $st.tsig -ne $tsig) {
         foreach ($w in $st.win) { $w[3] = $(if ($null -ne $w[4] -and $w[4].Count -gt 0) { Get-SourceErr @($w[4].Keys) $w[4] } else { $null }) }
-        $st.errSum = 0.0; $st.errN = 0; $st.stepAt = $now
+        $st.errSum = 0.0; $st.errN = 0; $st.stepAt = $now; $st.backN = 0; $st.backAt = $null; $st.quietFrom = $null; $st.idleFrom = $null
         Write-Log ('learn: {0} ({1}): targets changed: the last {2:N0} s read again against them' -f $key, $script:profName, $script:learnSustainSec)
     }
     $st.tsig = $tsig
@@ -1589,15 +1692,47 @@ function Step-Learn($st, [string]$key, [double]$err, [double]$pct, [double]$temp
         }
     }
     $trim = Get-Trim $key
-    # a sustained overshoot while the trim is under 0 -> back to 0 now: the mean error of the last 30 s is over the target
-    # (every sample over it, or mostly over it with brief dips under it)
     $sus = Get-SustainedErr $st $now
-    if ($trim -lt 0 -and $null -ne $sus -and $sus.mean -gt 0) {
-        $st.why = $(if ($sus.lo -gt 0) { 'over target for {0:N0} s (at least {1} C over): trim back to 0' -f $script:learnSustainSec, $sus.lo.ToString('0.0', $invC) }
-            else { 'over target for {0:N0} s (mean {1} C over): trim back to 0' -f $script:learnSustainSec, $sus.mean.ToString('0.0', $invC) })
-        Set-Trim $key 0; $st.errSum = 0.0; $st.errN = 0; $st.stepAt = $now
-        Write-Log ('learn: {0} ({1}): {2}' -f $key, $script:profName, $st.why)
-        return
+    # v1.2.2: an overshoot ends when the 30 s mean is back at or under the target (the next one counts its steps from 1);
+    # the floor's quiet clock runs while every 30 s mean stays learnQuietC or more under the target
+    if ($null -ne $sus) {
+        if ($sus.mean -le 0) { $st.backN = 0 }
+        if ($sus.mean -gt -$script:learnQuietC) { $st.quietFrom = $null } elseif ($null -eq $st.quietFrom) { $st.quietFrom = $now }
+        if ($sus.mean -gt -$script:learnIdleC) { $st.idleFrom = $null } elseif ($null -eq $st.idleFrom) { $st.idleFrom = $now }
+        $fl = Get-Floor $key
+        if ($null -ne $fl) {
+            $fw = ''
+            if ($null -ne $st.idleFrom -and ($now - $st.idleFrom).TotalSeconds -ge $script:learnIdleSec) {
+                Set-Floor $key $null; $fw = ('floor {0}% cleared: {1:N0} min with every 30 s mean at least {2:N0} C under target' -f $fl.ToString('+0.#;-0.#;0', $invC), ($script:learnIdleSec / 60.0), $script:learnIdleC)
+            }
+            elseif ($null -ne $st.quietFrom -and ($now - $st.quietFrom).TotalSeconds -ge $script:learnFloorSec) {
+                $st.quietFrom = $now
+                if ($fl - 1 -le -[double]$script:prof.learnDownPct) { Set-Floor $key $null; $fw = ('floor {0}% cleared: {1:N0} min with every 30 s mean at least {2:N0} C under target (the next step is the profile limit -{3}%)' -f $fl.ToString('+0.#;-0.#;0', $invC), ($script:learnFloorSec / 60.0), $script:learnQuietC, $script:prof.learnDownPct) }
+                else { Set-Floor $key ($fl - 1); $fw = ('floor {0}% -> {1}%: {2:N0} min with every 30 s mean at least {3:N0} C under target' -f $fl.ToString('+0.#;-0.#;0', $invC), ($fl - 1).ToString('+0.#;-0.#;0', $invC), ($script:learnFloorSec / 60.0), $script:learnQuietC) }
+            }
+            if ($fw) { Write-Log ('learn: {0} ({1}): {2}' -f $key, $script:profName, $fw) }
+        }
+    }
+    if ($trim -lt 0) {
+        # a large sustained overshoot -> back to 0 now: the mean error of the last 20 s is 3 C or more over the target
+        $hard = Get-SustainedErr $st $now $script:learnHardSec $script:learnHardMinN
+        if ($null -ne $hard -and $hard.mean -ge $script:learnHardC) {
+            $st.why = $(if ($hard.lo -ge $script:learnHardC) { 'over target for {0:N0} s (at least {1} C over): trim back to 0' -f $script:learnHardSec, $hard.lo.ToString('0.0', $invC) }
+                else { 'over target for {0:N0} s (mean {1} C over): trim back to 0' -f $script:learnHardSec, $hard.mean.ToString('0.0', $invC) })
+            Set-Trim $key 0; Set-Floor $key 0.0; $st.backN++; $st.backAt = $now; $st.errSum = 0.0; $st.errN = 0; $st.stepAt = $now; $st.err = $hard.mean
+            Write-Log ('learn: {0} ({1}): {2}' -f $key, $script:profName, $st.why)
+            return
+        }
+        # a sustained overshoot -> step back in proportion: the mean error of the last 30 s is over the target (every
+        # sample over it, or mostly over it with brief dips under it); at most once per 30 s
+        if ($null -ne $sus -and $sus.mean -gt 0 -and ($null -eq $st.backAt -or ($now - $st.backAt).TotalSeconds -ge $script:learnSustainSec)) {
+            $step = Get-BackStep $trim $sus.mean $st.backN; $new = $trim + $step
+            $st.why = ('over target for {0:N0} s (mean {1} C over): step back +{2}%{3}' -f $script:learnSustainSec, $sus.mean.ToString('0.0#', $invC), $step.ToString('0.#', $invC),
+                $(if ($st.backN -gt 0) { ' (step {0} of this overshoot)' -f ($st.backN + 1) } else { '' }))
+            Set-Trim $key $new; Set-Floor $key $new; $st.backN++; $st.backAt = $now; $st.errSum = 0.0; $st.errN = 0; $st.stepAt = $now; $st.err = $sus.mean
+            Write-Log ('learn: {0} ({1}): {2}; trim now {3}%' -f $key, $script:profName, $st.why, ([double]$new).ToString('+0.#;-0.#;0', $invC))
+            return
+        }
     }
     $st.errSum += $err; $st.errN++
     $tau = $script:learn.tau[$key]
@@ -1608,23 +1743,32 @@ function Step-Learn($st, [string]$key, [double]$err, [double]$pct, [double]$temp
     $p = $script:prof; $new = $trim; $a = [math]::Abs($avg).ToString('0.0', $invC)
     $gain = Get-SensGain $key $load $pct
     if ($avg -gt 1.0) {
-        if ($trim -lt 0) { $new = 0; $why = ('{0} C over target with the trim under 0: back to 0' -f $a) }
+        # a trim under 0: once the 30 s window is full the any-poll guard above owns it (a decision over a short settle
+        # time can be one X3D burst: 85, 85 C at 15 s polls with a cool sample before them is not a sustained overshoot);
+        # before that (the first 30 s, after a restart or a dropout) the decision steps it back the same way
+        if ($trim -lt 0 -and $null -eq $sus) {
+            $step = Get-BackStep $trim $avg $st.backN; $new = $trim + $step; Set-Floor $key $new; $st.backN++; $st.backAt = $now
+            $why = $(if ($new -ge 0) { '{0} C over target with the trim under 0: back to 0' -f $a } else { '{0} C over target with the trim under 0: step back +{1}%' -f $a, $step.ToString('0.#', $invC) })
+        }
+        elseif ($trim -lt 0) { $why = ('{0} C over target since the last decision, the 30 s mean {1} C {2}: the 30 s guard decides, hold' -f $a, [math]::Abs($sus.mean).ToString('0.0', $invC), $(if ($sus.mean -gt 0) { 'over' } else { 'under' })) }
         elseif ($atMax) { $why = ('{0} C over target, the fan is at its max: hold' -f $a) }
         elseif ($trim -ge $p.learnUpPct) { $why = ('{0} C over target, trim at the profile limit +{1}%' -f $a, $p.learnUpPct) }
         elseif ($null -ne $gain -and $gain -lt 0.5) { $why = ('{0} C over target, but 10% more fan buys only {1} C here: hold (least noise)' -f $a, $gain.ToString('0.0', $invC)) }
         else { $step = [math]::Min(4, [math]::Max(1, [math]::Round($avg))); $new = [math]::Min($p.learnUpPct, $trim + $step); $why = ('{0} C over target: +{1}%' -f $a, ($new - $trim)) }
     }
     elseif ($avg -lt -3.0) {
+        $fl = Get-Floor $key
         if ($atMin) { $why = ('{0} C under target, the fan is at its min: hold' -f $a) }
         elseif ($trim -le -$p.learnDownPct) { $why = ('{0} C under target, trim at the profile limit -{1}%' -f $a, $p.learnDownPct) }
-        else { $new = $trim - 1; $why = ('{0} C under target: -1% (quieter)' -f $a) }
+        elseif ($null -ne $fl -and $trim -le $fl) { $why = ('{0} C under target, at the floor {1}% (the quietest trim that held the target here): hold' -f $a, $fl.ToString('+0.#;-0.#;0', $invC)) }
+        else { $new = $trim - 1; if ($null -ne $fl -and $new -lt $fl) { $new = $fl }; $why = ('{0} C under target: -{1}% (quieter)' -f $a, ($trim - $new).ToString('0.#', $invC)) }
     }
     elseif ($avg -lt -1.0 -and $trim -gt 0) { $new = $trim - 1; $why = ('back under target ({0} C): -1%' -f $a) }
     else { $why = ('inside the target band ({0} C {1}): hold' -f $a, $(if ($avg -ge 0) { 'over' } else { 'under' })) }
-    if ($new -ne $trim) { Set-Trim $key $new; Write-Log ('learn: {0} ({1}): {2}; trim now {3}%' -f $key, $script:profName, $why, ([double]$new).ToString('+0;-0;0', $invC)) }
+    if ($new -ne $trim) { Set-Trim $key $new; Write-Log ('learn: {0} ({1}): {2}; trim now {3}%' -f $key, $script:profName, $why, ([double]$new).ToString('+0.#;-0.#;0', $invC)) }
     $st.why = $why; $st.err = $avg
 }
-function New-LearnState { return @{ gain = $null; win = (New-Object System.Collections.Generic.List[object]); lastPct = $null; changeAt = $null; errSum = 0.0; errN = 0; stepAt = $null; why = 'collecting the first samples'; err = $null; tsig = $null } }
+function New-LearnState { return @{ gain = $null; win = (New-Object System.Collections.Generic.List[object]); lastPct = $null; changeAt = $null; errSum = 0.0; errN = 0; stepAt = $null; why = 'collecting the first samples'; err = $null; tsig = $null; backN = 0; backAt = $null; quietFrom = $null; idleFrom = $null } }
 # the error of a fan: the hottest of its source temps against its own target (cpu* -> cpuTargetC, gpu* -> gpuTargetC,
 # anything else -> boardTargetC); $null when none reads
 function Get-SourceTarget([string]$k) {
@@ -1680,26 +1824,43 @@ function Get-EffSettings($h) {
 # to thermal-log.csv.1 past thermalLogMaxKB (default 4096 KB). Columns: time, profile, ceiling (1 = on), cpu, gpu (C), cpuW
 # (CPU package W), gpuLoad (%) (empty = no reading), fans: "<name>=<percent set>%/<rpm>rpm/<source temp>C/<trim %>" per
 # driven header joined by "; " (the single-curve fan: "fan=<rpm set>rpm/<rpm read>rpm/<temp>C/<trim rpm>"); "-" = no
-# reading. Shared writes: a reader never blocks it.
+# reading. v1.2.2 appends cpuMHz (the average effective core clock) and cpuMaxMHz (the highest core clock in the sample)
+# at the end (empty = no reading; Get-CpuClock), so a reader that takes the 1.2.1 columns by position still reads them;
+# a file whose column line is not the current one (written by 1.2.1 or older) is moved to thermal-log.csv.1 on the first
+# row, and the new file starts with the current column line. Shared writes: a reader never blocks it.
+$script:tlogHead = 'time,profile,ceiling,cpu,gpu,cpuW,gpuLoad,fans,cpuMHz,cpuMaxMHz'
 function Add-SharedText([string]$path, [string]$text) {
     $fs = New-Object System.IO.FileStream($path, [System.IO.FileMode]::Append, [System.IO.FileAccess]::Write, ([System.IO.FileShare]::ReadWrite -bor [System.IO.FileShare]::Delete))
     try { $b = (New-Object System.Text.UTF8Encoding($false)).GetBytes($text); $fs.Write($b, 0, $b.Length) } finally { $fs.Dispose() }
 }
-$script:tlogAt = [datetime]::MinValue; $script:tlogFail = ''
+$script:tlogAt = [datetime]::MinValue; $script:tlogFail = ''; $script:tlogHeadOk = $false
 function Write-ThermalRow($now, $cpu, $gpu, [string]$fans) {
     if ($script:tlogEvery -le 0 -or ($sim -and -not $Config)) { return }
     if (($now - $script:tlogAt).TotalSeconds -lt $script:tlogEvery) { return }
     $script:tlogAt = $now
     $n1 = { param($v) if ($null -eq $v) { '' } else { ([double]$v).ToString('0.0', $invC) } }
-    $line = '{0},{1},{2},{3},{4},{5},{6},"{7}"' -f $now.ToString('yyyy-MM-dd HH:mm:ss'), ($script:profName -replace '[,"]', ''), $(if ($script:ceil) { 1 } else { 0 }),
-        (& $n1 $cpu), (& $n1 $gpu), (& $n1 $script:cpuWNow), $(if ($null -ne $script:gpuLoadNow) { ([double]$script:gpuLoadNow).ToString('0', $invC) } else { '' }), ($fans -replace '"', "'")
+    $n0 = { param($v) if ($null -eq $v) { '' } else { ([double]$v).ToString('0', $invC) } }
+    $line = '{0},{1},{2},{3},{4},{5},{6},"{7}",{8},{9}' -f $now.ToString('yyyy-MM-dd HH:mm:ss'), ($script:profName -replace '[,"]', ''), $(if ($script:ceil) { 1 } else { 0 }),
+        (& $n1 $cpu), (& $n1 $gpu), (& $n1 $script:cpuWNow), $(if ($null -ne $script:gpuLoadNow) { ([double]$script:gpuLoadNow).ToString('0', $invC) } else { '' }), ($fans -replace '"', "'"),
+        (& $n0 $script:cpuMHzNow), (& $n0 $script:cpuMaxMHzNow)
     try {
         $new = -not (Test-Path -LiteralPath $script:tlogPath)
+        # v1.2.2: the first row of a run checks the column line of a kept file once; another one (1.2.1: no clock columns)
+        # moves it to thermal-log.csv.1, so one file never mixes two column layouts
+        if (-not $new -and -not $script:tlogHeadOk) {
+            $head = ''
+            try { $rd = New-Object System.IO.StreamReader((New-Object System.IO.FileStream($script:tlogPath, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, ([System.IO.FileShare]::ReadWrite -bor [System.IO.FileShare]::Delete)))); try { $head = [string]$rd.ReadLine() } finally { $rd.Dispose() } } catch { $head = '' }
+            if ($head.TrimStart([char]0xFEFF) -ne $script:tlogHead) {
+                Move-Item -LiteralPath $script:tlogPath -Destination ($script:tlogPath + '.1') -Force; $new = $true
+                Write-Log ('thermal log: columns changed (now {0}): the older rows are in thermal-log.csv.1' -f $script:tlogHead)
+            }
+        }
+        $script:tlogHeadOk = $true
         if (-not $new -and (Get-Item -LiteralPath $script:tlogPath).Length -gt $script:tlogMaxKB * 1024) {
             Move-Item -LiteralPath $script:tlogPath -Destination ($script:tlogPath + '.1') -Force; $new = $true
             Write-Log ('thermal log: rotated at {0} KB (the older rows are in thermal-log.csv.1)' -f $script:tlogMaxKB)
         }
-        Add-SharedText $script:tlogPath ($(if ($new) { "time,profile,ceiling,cpu,gpu,cpuW,gpuLoad,fans`r`n" } else { '' }) + $line + "`r`n")
+        Add-SharedText $script:tlogPath ($(if ($new) { $script:tlogHead + "`r`n" } else { '' }) + $line + "`r`n")
         $script:tlogFail = ''
     } catch { if ($script:tlogFail -ne $_.Exception.Message) { $script:tlogFail = $_.Exception.Message; Write-Log ('thermal log: write failed ({0}); the fans are not affected' -f $_.Exception.Message) } }
 }
@@ -1716,11 +1877,352 @@ function Write-AutoStatus($now, $fans) {
         ceiling = [ordered]@{ active = [bool]$script:ceil; why = $(if ($script:ceil) { $script:ceilWhy } else { '' }); cpuC = $script:ceilC; gpuC = $script:gpuCeilC }
         learning = [ordered]@{ on = [bool](Test-LearnOn); why = (Get-LearnOffWhy) }
         targets = [ordered]@{ cpuC = $script:prof.cpuTargetC; gpuC = $script:prof.gpuTargetC; boardC = $script:prof.boardTargetC }
-        fans = @($fans); thermalLog = 'thermal-log.csv' }
-    $sig = (@($o.Keys | Where-Object { $_ -ne 'at' } | ForEach-Object { $_ + '=' + ($o[$_] | ConvertTo-Json -Depth 5 -Compress) }) -join '|')
+        fans = @($fans); thermalLog = 'thermal-log.csv'
+        # v1.2.2: the CPU clocks of this poll (Get-CpuClock; null = no reading); not in the change signature (written with
+        # the next change or within 30 s)
+        cpuMHz = $(if ($null -ne $script:cpuMHzNow) { [math]::Round($script:cpuMHzNow) } else { $null })
+        cpuMaxMHz = $(if ($null -ne $script:cpuMaxMHzNow) { [math]::Round($script:cpuMaxMHzNow) } else { $null })
+        # v1.2.2: the raised cooling health warnings, as in fan-status.json (the laptop writes no fan-status.json)
+        health = @($script:healthItems) }
+    $sig = (@($o.Keys | Where-Object { $_ -notin @('at', 'cpuMHz', 'cpuMaxMHz') } | ForEach-Object { $_ + '=' + ($o[$_] | ConvertTo-Json -Depth 5 -Compress) }) -join '|')
     if ($sig -eq $script:autoSig -and ($now - $script:autoWroteAt).TotalSeconds -lt 30) { return }
     $script:autoSig = $sig; $script:autoWroteAt = $now
     try { Write-JsonAtomic $script:autoPath $o 6 } catch {}
+}
+# ---- v1.2.2: cooling health warnings (fan-health.json; fan-status.json and fan-auto.json "health") ----
+# Pure script, deterministic, no LLM. Each poll the fan task gives the health check what it just read; the check compares
+# it with a baseline of the same hardware, built from its own readings over the first days and kept in fan-health.json:
+#   fan-wear      a driven fan header: the rpm it reaches at a percent (10% bins, a straight-line fit of rpm on percent
+#                 inside the bin); a drop of health.fanDropPct (10%) or more against the baseline. Laptop: the rpm read
+#                 against the rpm commanded (500 rpm bins); no rpm read back (razer-cli gives none) = no fan-wear check
+#   thermal       the CPU temp at a package-power bin of the active profile (the learner's 20 W load bins, Get-SensKey; a
+#                 straight-line fit of temp on W inside the bin); a rise of health.thermalRiseC (5 C) or more. Per profile,
+#                 not per fan-percent bin: the fans follow the temp, so a hotter CPU runs them in a higher bin and would be
+#                 compared with another bin's baseline; a profile fixes the fan speed at a temp, so its bins compare like
+#                 with like (a quieter trim the learner keeps runs at most about 1 C warmer: well under the threshold)
+#   pump          the pump header's rpm (per fixed percent, or per 10 C CPU-temp bin while the board drives it); a drop
+#                 of health.pumpDropPct (10%) or more
+#   learn-pinned  a learner fan whose trim sits at the active profile's learnUpPct (it already adds all it may)
+# A sample counts only when its bin has held 30 s (thermal 60 s: the temp follows the power); a bin's baseline is ready
+# after health.baselineMinutes (30 min) of such samples spread over at least health.baselineHours (24 h). Then
+# it moves only slowly (time constant health.baselineDays, 30 days, and only from samples within half the threshold),
+# so a slow loss is not learned away. Per warning a 30 min average of the deviation (healthEmaSec) is compared with the
+# threshold: it is raised once that average has stayed at or over it for health.persistHours (4 h) of samples, and
+# cleared once it has stayed under half of it for health.clearHours (1 h); learn-pinned: the trim at the limit for
+# persistHours, cleared after clearHours at least 2% under it. Nothing is sampled (and no clock moves) while the hard
+# ceiling holds and for 120 s after it (healthSettleSec), for 120 s after a start or a profile switch, for a stalled fan
+# (already run at its max), a fan with no rpm, a CPU with no temp or no power reading (a dropout restarts the 30 s / 60 s
+# hold), or with health.enabled false (then "health" is empty). One log line when a warning is raised and one when it
+# clears. fan-health.json is written every 5 min when something changed, at once on a raise or a clear, and on exit; an
+# unreadable one starts clean, logged, kept as fan-health.json.bad. Deleting it starts every baseline again (a new fan).
+$script:healthPath = Join-Path $cfgDir 'fan-health.json'
+$script:healthCfg = @{ enabled = $true; persistHours = 4.0; clearHours = 1.0; baselineHours = 24.0; baselineMinutes = 30.0; fanDropPct = 10.0; pumpDropPct = 10.0; thermalRiseC = 5.0; baselineDays = 30.0 }
+$script:healthSettleSec = 120.0
+$script:healthSteadySec = 30.0
+$script:healthThermalSteadySec = 60.0
+$script:healthEmaSec = 1800.0
+$script:healthClearFrac = 0.5
+$script:healthPinClearPct = 2.0
+$script:healthGapSec = 300.0
+$script:healthGoneHours = 24.0
+$script:healthFanBinPct = 20.0
+$script:health = @{ base = @{}; cond = @{} }; $script:healthItems = @(); $script:healthDirty = $false; $script:healthSavedAt = [datetime]::MinValue
+$script:healthRt = @{ steady = @{}; pauseUntil = $null; prof = $null; lapSkip = $false; err = ''; on = $true; ambOff = $null }
+function Read-HealthFile {
+    $script:health = @{ base = @{}; cond = @{} }
+    if (-not (Test-Path -LiteralPath $script:healthPath)) { return }
+    try {
+        $j = [System.IO.File]::ReadAllText($script:healthPath) | ConvertFrom-Json
+        if ($null -eq $j -or $j -isnot [psobject]) { throw 'not a JSON object' }
+        $h = @{ base = @{}; cond = @{} }
+        if ($j.base) { foreach ($p in $j.base.PSObject.Properties) { $v = $p.Value
+            if ($null -eq $v -or -not (Test-IsNum $v.n)) { continue }
+            $b = @{ n = [double]$v.n; sec = [double]$v.sec; se = [double]$v.se; ne = [double]$v.ne; su = [double]$v.su; sy = [double]$v.sy; suu = [double]$v.suu; suy = [double]$v.suy; sa = [double]$v.sa; na = [double]$v.na; first = [string]$v.first; ready = ($v.ready -eq $true); mu = [double]$v.mu; my = [double]$v.my; b = [double]$v.b; at = $null }
+            $h.base[$p.Name] = $b } }
+        if ($j.cond) { foreach ($p in $j.cond.PSObject.Properties) { $v = $p.Value
+            if ($null -eq $v) { continue }
+            $h.cond[$p.Name] = @{ kind = [string]$v.kind; target = [string]$v.target; ema = $(if (Test-IsNum $v.ema) { [double]$v.ema } else { $null }); badSec = [double]$v.badSec; goodSec = [double]$v.goodSec; goneSec = [double]$v.goneSec; offAt = $null
+                raised = ($v.raised -eq $true); since = [string]$v.since; startAt = [string]$v.startAt; goodAt = [string]$v.goodAt; lastAt = $null; val = $(if (Test-IsNum $v.val) { [double]$v.val } else { $null }) } } }
+        $script:health = $h
+        Write-Log ('health: fan-health.json read: {0} baseline bin(s) ({1} ready), {2} warning(s) raised' -f $h.base.get_Count(), @($h.base.get_Values() | Where-Object { $_.ready }).Count, @($h.cond.get_Values() | Where-Object { $_.raised }).Count)
+    } catch {
+        Write-Log ('health: fan-health.json unreadable ({0}): the baselines start fresh; the file is kept as fan-health.json.bad' -f $_.Exception.Message)
+        try { Move-Item -LiteralPath $script:healthPath -Destination ($script:healthPath + '.bad') -Force } catch {}
+        $script:health = @{ base = @{}; cond = @{} }
+    }
+    Update-HealthItems
+}
+function Save-HealthFile {
+    if ($sim -and -not $Config) { return }
+    $o = [ordered]@{ version = 1; at = (Get-Now).ToString('yyyy-MM-ddTHH:mm:ss')
+        note = 'written by fan-curve.ps1: the cooling health baselines (per check, fan and bin: samples, sums, the fitted line; thermal bins also the sum and count of the indoor estimate their samples were taken at) and the state of each warning. Delete it to build the baselines again (a new fan, a new cooler).'
+        base = [ordered]@{}; cond = [ordered]@{} }
+    foreach ($k in @($script:health.base.get_Keys() | Sort-Object)) { $b = $script:health.base[$k]
+        $o.base[$k] = [ordered]@{ n = $b.n; sec = [math]::Round($b.sec); se = [math]::Round($b.se, 3); ne = $b.ne; su = $b.su; sy = $b.sy; suu = $b.suu; suy = $b.suy; sa = [math]::Round([double]$b.sa, 2); na = [double]$b.na; first = $b.first; ready = [bool]$b.ready; mu = [math]::Round($b.mu, 4); my = [math]::Round($b.my, 4); b = [math]::Round($b.b, 6) } }
+    foreach ($k in @($script:health.cond.get_Keys() | Sort-Object)) { $c = $script:health.cond[$k]
+        $o.cond[$k] = [ordered]@{ kind = $c.kind; target = $c.target; ema = $(if ($null -ne $c.ema) { [math]::Round($c.ema, 3) } else { $null }); badSec = [math]::Round($c.badSec); goodSec = [math]::Round($c.goodSec); goneSec = [math]::Round([double]$c.goneSec)
+            raised = [bool]$c.raised; since = $c.since; startAt = $c.startAt; goodAt = $c.goodAt; val = $(if ($null -ne $c.val) { [math]::Round($c.val, 2) } else { $null }) } }
+    try { Write-JsonAtomic $script:healthPath $o 6; $script:healthDirty = $false; $script:healthSavedAt = Get-Now } catch { Write-Log ('health: fan-health.json write failed: {0}' -f $_.Exception.Message) }
+}
+# the plain sentence of a raised warning (numbers rounded to what the owner needs)
+function Get-HealthMessage([string]$kind, [string]$target, $val) {
+    $v = $(if ($null -ne $val) { [double]$val } else { 0.0 })
+    switch ($kind) {
+        'fan-wear' {
+            if ($target -eq 'fan') { return ('The laptop fan reaches {0}% fewer rpm than it used to at the same setting: clean the vents and check the fan.' -f [math]::Round($v)) }
+            return ('{0} spins {1}% slower than it used to at the same speed setting: check it for dust or a worn bearing.' -f $target, [math]::Round($v))
+        }
+        'thermal' { return ('The CPU runs {0} C hotter than it used to at the same power, fan trim and room temp: check the cooler mount, the thermal paste and the radiator for dust.' -f $v.ToString('0.0', $invC)) }
+        'pump' { return ('The pump ({0}) runs {1}% slower than it used to: check the pump, its cable and the coolant.' -f $target, [math]::Round($v)) }
+        'learn-pinned' {
+            $who = $(if ($target -eq 'fan') { 'The laptop fan' } else { $target })
+            return ('{0} has needed its full learned boost (+{1}%) for {2:N0} h or more: the curve is too low for this load, or the cooling is getting weaker.' -f $who, [math]::Round($v), $script:healthCfg.persistHours)
+        }
+    }
+    return ''
+}
+# fan-status.json / fan-auto.json "health": the raised warnings, sorted by id (empty when healthy or health is off)
+function Update-HealthItems {
+    if (-not $script:healthCfg.enabled) { $script:healthItems = @(); return }
+    $script:healthItems = @(@($script:health.cond.get_Keys() | Sort-Object) | Where-Object { $script:health.cond[$_].raised } | ForEach-Object { $c = $script:health.cond[$_]
+        [ordered]@{ id = $_; kind = $c.kind; target = $c.target; message = (Get-HealthMessage $c.kind $c.target $c.val); since = $c.since; level = 'warn' } })
+}
+# a baseline's expected value at u (the fitted line), $null until the bin is ready
+function Get-HealthExpected($b, [double]$u) { if (-not $b -or -not $b.ready) { return $null }; return $b.my + $b.b * ($u - $b.mu) }
+# v1.2.2: the indoor temp a thermal sample is read against. $amb = the script's indoor estimate now ($null = none: no
+# outdoor temp, see Get-HealthAmbient). A bin whose baseline was built with no estimate at all compares the CPU temp as
+# it is (a fixed room: roomTempC); else the estimate now, or while there is none the mean estimate of the bin's own
+# samples (so its fitted line is read at the room it was built in: the plain CPU temp against the plain baseline)
+function Get-HealthAmbFor($b, $amb) {
+    $fix = $(if ($null -ne $indoorSetC) { [double]$indoorSetC } else { 26.0 })
+    if ($b -and $b.ready -and [double]$b.na -le 0) { return $fix }
+    if ($null -ne $amb) { return [double]$amb }
+    if ($b -and [double]$b.na -gt 0) { return [double]$b.sa / [double]$b.na }
+    return $fix
+}
+# the script's indoor estimate for the thermal check ($null when it has no outdoor temp to move it), logged once when it
+# goes and once when it comes back
+function Get-HealthAmbient($now) {
+    $e = $null; try { $e = Get-IndoorEstimate $now } catch { $e = $null }
+    if ($e -and $e.known) {
+        if ($script:healthRt.ambOff -eq $true) { Write-Log ('health: the indoor estimate is back ({0} C): the thermal check reads the CPU temp against the room again' -f ([double]$e.room).ToString('0.0', $invC)) }
+        $script:healthRt.ambOff = $false
+        return [double]$e.room
+    }
+    if ($script:healthRt.ambOff -ne $true) {
+        $why = $(if ($e -and $e.why) { $e.why } else { 'no ambient settings' })
+        Write-Log ('health: no indoor estimate ({0}): the thermal check compares the CPU temp as it is, as before 1.2.2, so a hotter room can read as a weaker cooler until the estimate comes back' -f $why)
+    }
+    $script:healthRt.ambOff = $true
+    return $null
+}
+# why a raised learn-pinned warning that gets no sample is no longer true ('' = it may still be: the trim is at the limit)
+function Get-PinnedOffWhy([string]$target) {
+    $off = Get-LearnOffWhy
+    if ($off) { return ('learning is {0}' -f $off) }
+    if (-not $script:prof) { return 'no profile is active' }
+    $lim = [double]$script:prof.learnUpPct; $tr = [double](Get-Trim $target)
+    if ($tr -le $lim - $script:healthPinClearPct) { return ('the trim is {0}%, under the profile limit +{1}%' -f $tr.ToString('+0.#;-0.#;0', $invC), $lim.ToString('0.#', $invC)) }
+    return ''
+}
+function Add-HealthBase([string]$bk, [string]$kind, [double]$u, [double]$y, $now, [double]$dev, [double]$thr, $emaNow = $null, $amb = $null) {
+    $b = $script:health.base[$bk]
+    if (-not $b) { $b = @{ n = 0.0; sec = 0.0; se = 0.0; ne = 0.0; su = 0.0; sy = 0.0; suu = 0.0; suy = 0.0; sa = 0.0; na = 0.0; first = $now.ToString('yyyy-MM-ddTHH:mm:ss'); ready = $false; mu = 0.0; my = 0.0; b = 0.0; at = $null }; $script:health.base[$bk] = $b }
+    $dt = $(if ($null -ne $b.at) { [math]::Min($script:healthGapSec, [math]::Max(0.0, ($now - $b.at).TotalSeconds)) } else { 0.0 }); $b.at = $now
+    if (-not $b.ready) {
+        # thermal: the indoor estimate of each sample is kept with the bin (its sum and count)
+        if ($null -ne $amb) { $b.sa = [double]$b.sa + [double]$amb; $b.na = [double]$b.na + 1 }
+        # the deviation the check sees on its other (ready) bins while this one is built: a bin first seen while the
+        # cooling is already worse is anchored to the old baseline by the mean of it over all its samples (none seen = 0)
+        if ($null -ne $emaNow) { $b.se += [double]$emaNow; $b.ne++ }
+        $b.n++; $b.sec += $dt; $b.su += $u; $b.sy += $y; $b.suu += $u * $u; $b.suy += $u * $y
+        $first = [datetime]::MinValue; [void][datetime]::TryParse($b.first, $invC, [System.Globalization.DateTimeStyles]::AssumeLocal, [ref]$first)
+        if ($b.sec -ge $script:healthCfg.baselineMinutes * 60.0 -and ($now - $first).TotalHours -ge $script:healthCfg.baselineHours) {
+            $b.mu = $b.su / $b.n; $b.my = $b.sy / $b.n; $var = $b.suu / $b.n - $b.mu * $b.mu
+            $sl = $(if ($var -gt 0.25) { ($b.suy / $b.n - $b.mu * $b.my) / $var } else { 0.0 })
+            # the slope of a bin is held to what the hardware can do: rpm per % (fan, laptop rpm per rpm), C per W
+            $hi = $(switch ($kind) { 'thermal' { 1.5 } 'pump' { 0.0 } default { [math]::Max(0.0, 3.0 * [math]::Abs($b.my) / [math]::Max(1.0, [math]::Abs($b.mu))) } })
+            $b.b = [math]::Max(0.0, [math]::Min($hi, $sl)); $b.ready = $true
+            if ($b.ne -gt 0) { $off = $b.se / $b.n
+                if ($kind -eq 'thermal') { $b.my -= $off } else { $f = 1.0 - [math]::Max(-50.0, [math]::Min(50.0, $off)) / 100.0; $b.my /= $f; $b.b /= $f } }
+        }
+        $script:healthDirty = $true
+        return
+    }
+    # ready: only a sample within half the threshold moves it, and slowly (a slow loss is not learned away)
+    if ([math]::Abs($dev) -lt $thr * $script:healthClearFrac -and $dt -gt 0) {
+        $e = $(Get-HealthExpected $b $u); $b.my += ($y - $e) * (1.0 - [math]::Exp(-$dt / ($script:healthCfg.baselineDays * 86400.0)))
+        $script:healthDirty = $true
+    }
+}
+# one poll of the health check: $samples = @{ kind; target; key (bin); u; y; amb (thermal: the indoor estimate or $null) }
+# (learn-pinned: y = trim, u = the limit); $pause = why nothing is sampled this poll ('' = sample)
+function Step-Health($now, $samples, [string]$pause) {
+    if (-not $script:healthCfg.enabled) { if ($script:healthItems.Count -gt 0) { $script:healthItems = @() }; $script:healthRt.on = $false; return }
+    if (-not $script:healthRt.on) { $script:healthRt.on = $true; $script:healthRt.steady = @{} }
+    if ($pause) { $script:healthRt.steady = @{}; foreach ($c in @($script:health.cond.get_Values())) { $c.offAt = $null }; return }
+    $seen = @{}
+    foreach ($s in @($samples)) {
+        if (-not $s) { continue }
+        $id = '{0}:{1}' -f $s.kind, $s.target; $seen[$id] = $true
+        $c = $script:health.cond[$id]
+        if (-not $c) { $c = @{ kind = [string]$s.kind; target = [string]$s.target; ema = $null; badSec = 0.0; goodSec = 0.0; goneSec = 0.0; offAt = $null; raised = $false; since = ''; startAt = ''; goodAt = ''; lastAt = $null; val = $null }; $script:health.cond[$id] = $c }
+        $dt = $(if ($null -ne $c.lastAt) { [math]::Min($script:healthGapSec, [math]::Max(0.0, ($now - $c.lastAt).TotalSeconds)) } else { 0.0 }); $c.lastAt = $now
+        if ([double]$c.goneSec -ne 0) { $c.goneSec = 0.0; $script:healthDirty = $true }; $c.offAt = $null
+        if ($s.kind -eq 'learn-pinned') {
+            $lim = [double]$s.u; $c.val = $lim; $bad = ([double]$s.y -ge $lim - 0.05); $good = ([double]$s.y -le $lim - $script:healthPinClearPct)
+        } else {
+            # the bin must have held still: 30 s (thermal 60 s) since it last changed or since the last gap in readings
+            $st = $script:healthRt.steady[$id]
+            if (-not $st -or $st.key -ne [string]$s.key) { $script:healthRt.steady[$id] = @{ key = [string]$s.key; from = $now }; continue }
+            if (($now - $st.from).TotalSeconds -lt $(if ($s.kind -eq 'thermal') { $script:healthThermalSteadySec } else { $script:healthSteadySec })) { continue }
+            $bk = '{0}|{1}|{2}' -f $s.kind, $s.target, $s.key
+            $thr = $(switch ($s.kind) { 'thermal' { $script:healthCfg.thermalRiseC } 'pump' { $script:healthCfg.pumpDropPct } default { $script:healthCfg.fanDropPct } })
+            # thermal: the CPU temp over the indoor temp (a hotter room is not a weaker cooler); the others as read
+            $y = [double]$s.y
+            if ($s.kind -eq 'thermal') { $y -= (Get-HealthAmbFor $script:health.base[$bk] $s.amb) }
+            $e = Get-HealthExpected $script:health.base[$bk] ([double]$s.u)
+            $dev = 0.0
+            if ($null -ne $e) { $dev = $(if ($s.kind -eq 'thermal') { $y - $e } else { $(if ($e -gt 1) { ($e - $y) * 100.0 / $e } else { 0.0 }) }) }
+            Add-HealthBase $bk $s.kind ([double]$s.u) $y $now $dev $thr $c.ema $(if ($s.kind -eq 'thermal') { $s.amb } else { $null })
+            if ($null -eq $e) { continue }
+            $c.ema = $(if ($null -eq $c.ema) { $dev } else { $c.ema + ($dev - $c.ema) * (1.0 - [math]::Exp(-$dt / $script:healthEmaSec)) })
+            $c.val = $c.ema; $bad = ($c.ema -ge $thr); $good = ($c.ema -lt $thr * $script:healthClearFrac)
+        }
+        $script:healthDirty = $true
+        if (-not $c.raised) {
+            # the clock starts at the first sample over the threshold (since = then) and counts the seconds of samples after it
+            if ($bad) {
+                if (-not $c.startAt) { $c.startAt = $now.ToString('yyyy-MM-ddTHH:mm:ss'); $c.badSec = 0.0 } else { $c.badSec += $dt }
+                if ($c.badSec -ge $script:healthCfg.persistHours * 3600.0) {
+                    $c.raised = $true; $c.since = $c.startAt; $c.goodSec = 0.0; $c.goodAt = ''
+                    Write-Log ('health: warning {0} raised (since {1}): {2}' -f $id, $c.since, (Get-HealthMessage $c.kind $c.target $c.val))
+                    Update-HealthItems; Save-HealthFile
+                }
+            } else { $c.badSec = 0.0; $c.startAt = '' }
+        } else {
+            if ($good) {
+                if (-not $c.goodAt) { $c.goodAt = $now.ToString('yyyy-MM-ddTHH:mm:ss'); $c.goodSec = 0.0 } else { $c.goodSec += $dt }
+                if ($c.goodSec -ge $script:healthCfg.clearHours * 3600.0) {
+                    Clear-HealthCond $id $c ('back {0} for {1} h' -f $(if ($c.kind -eq 'learn-pinned') { 'under the profile limit' } else { 'within half the threshold of its baseline' }), $script:healthCfg.clearHours.ToString('0.##', $invC))
+                }
+            } else { $c.goodSec = 0.0; $c.goodAt = '' }
+            if ($c.raised) { Update-HealthItems }
+        }
+    }
+    # v1.2.2: a warning whose check gets no sample this poll (counted only while the task runs and is not paused):
+    # - learn-pinned: cleared after clearHours in which learning stayed off (in fan-curve.json, in the app, or for the
+    #   active profile, a pinned profile included) or the trim stayed 2% or more under the active profile's limit,
+    #   measured or not (a fan pinned in the app with learning on and its trim still at the limit keeps it); one not yet
+    #   raised starts its clock again;
+    # - fan-wear, pump and thermal: cleared after healthGoneHours (24 h) no longer measured (not in healthRt.live, see
+    #   Get-HealthSamples: the header set off, set to board control (monitor-only, dry-run or waiting included: not written)
+    #   or removed from the config or the hardware; thermal:
+    #   no fan on a CPU source driven), logged "cleared: no longer measured"; a sample resets the count. Still measured
+    #   with no sample (a stalled fan, no rpm on a header still there, no CPU power or temp reading): no clock moves
+    foreach ($id in @($script:health.cond.get_Keys())) {
+        if ($seen.ContainsKey($id)) { continue }
+        $c = $script:health.cond[$id]
+        $dt = $(if ($null -ne $c.offAt) { [math]::Min($script:healthGapSec, [math]::Max(0.0, ($now - $c.offAt).TotalSeconds)) } else { 0.0 }); $c.offAt = $now
+        if ($c.kind -eq 'learn-pinned') {
+            $why = Get-PinnedOffWhy $c.target
+            if (-not $c.raised) { if ($why -and $c.startAt) { $c.badSec = 0.0; $c.startAt = ''; $script:healthDirty = $true }; continue }
+            if (-not $why) { if ($c.goodAt) { $c.goodSec = 0.0; $c.goodAt = ''; $script:healthDirty = $true }; continue }
+            if (-not $c.goodAt) { $c.goodAt = $now.ToString('yyyy-MM-ddTHH:mm:ss'); $c.goodSec = 0.0 } else { $c.goodSec += $dt }
+            $script:healthDirty = $true
+            if ($c.goodSec -ge $script:healthCfg.clearHours * 3600.0) { Clear-HealthCond $id $c ('{0} for {1} h' -f $why, $script:healthCfg.clearHours.ToString('0.##', $invC)) }
+        } elseif ($c.raised) {
+            if ($null -ne $script:healthRt.live -and $script:healthRt.live.ContainsKey($id)) { continue }
+            $c.goneSec = [double]$c.goneSec + $dt; if ($dt -gt 0) { $script:healthDirty = $true }
+            if ($c.goneSec -ge $script:healthGoneHours * 3600.0) { Clear-HealthCond $id $c ('no longer measured (for {0:N0} h: the header is off, on board control or gone, or no fan on a CPU source is driven)' -f $script:healthGoneHours) }
+        }
+    }
+    # a check with no sample this poll (no reading, a stall, the fan not driven): its bin starts its hold again
+    foreach ($k in @($script:healthRt.steady.get_Keys())) { if (-not $seen.ContainsKey($k)) { [void]$script:healthRt.steady.Remove($k) } }
+}
+# a raised warning cleared: one log line with why, the items and fan-health.json at once
+function Clear-HealthCond([string]$id, $c, [string]$why) {
+    $c.raised = $false; $c.badSec = 0.0; $c.goodSec = 0.0; $c.goodAt = ''; $c.startAt = ''; $c.goneSec = 0.0
+    Write-Log ('health: warning {0} cleared: {1}' -f $id, $why)
+    $c.since = ''; Update-HealthItems; Save-HealthFile
+}
+# v1.2.2: the fan part of a thermal bin, coarse (healthFanBinPct, 20% wide): 't<n>' = the learner's trim in 20% steps
+# (t-20 = -20 to -0.1%, t0 = 0 to 19.9%, t20 = +20%), or 'p<n>' = the held speed in 20% steps while that fan is pinned
+# in the app (p40 = 40 to 59.9%). That fan: the radiator when it follows the CPU, else the first driven fan on a CPU source;
+# the laptop fan (its rpm on its min..max span). Not the fan speed itself: on its curve the fan follows the CPU temp, so a cooler that
+# runs hotter would move its fan into another speed bin and be compared with a baseline that was hotter too (the rise
+# hidden); the trim and a pin are the parts of the speed that do not follow the temp
+function Get-HealthFanBin([double]$pct, [bool]$pinned, $trim) {
+    $w = [double]$script:healthFanBinPct
+    if ($pinned) { return ('p{0}' -f [int]([math]::Floor([math]::Max(0.0, [math]::Min(100.0, $pct)) / $w) * $w)) }
+    $tr = $(if ($null -ne $trim -and $null -ne ($trim -as [double])) { [double]($trim -as [double]) } else { 0.0 })
+    return ('t{0}' -f [int]([math]::Floor($tr / $w) * $w))
+}
+# the samples of this poll from what the fan task read and set; $lap = @{ cmd; read; min; max } on the single-curve fan
+# (v1.2.2 gate fix 2: $script:healthRt.live = the checks still measured this poll, sampled or not: a pump header that is
+# there, a fan header the task writes (mode 'software', the only mode sampled: not dry-run, monitor-only or waiting,
+# where the board drives it) and thermal while such a fan has a CPU source; the laptop fan and thermal. A stall, no rpm
+# or no CPU power or temp reading leaves a check in it)
+function Get-HealthSamples($cpu, $lap) {
+    $out = New-Object System.Collections.Generic.List[object]
+    $w = $script:cpuWNow; $thPct = $null; $thFan = $null; $thRad = $false
+    $live = @{}; $script:healthRt.live = $live
+    if ($script:perHeader) {
+        foreach ($h in $script:hdrs) {
+            if ($h.pump) {
+                $live['pump:' + [string]$h.name] = $true
+                if ($null -eq $h.rpm) { continue }
+                $k = $(if ($h.mode -eq 'fixed') { 'fixed{0}' -f [int]$h.lastPct } elseif ($null -ne $cpu) { 'board{0}' -f ([int]([math]::Floor([double]$cpu / 10.0) * 10)) } else { $null })
+                if ($k) { $out.Add(@{ kind = 'pump'; target = [string]$h.name; key = $k; u = 0.0; y = [double]$h.rpm }) }
+                continue
+            }
+            if ([string]$h.mode -eq 'software') {
+                $live['fan-wear:' + [string]$h.name] = $true
+                if ($h.eff -and @($h.eff.source | Where-Object { [string]$_ -like 'cpu*' }).Count -gt 0) { $live['thermal:cpu'] = $true }
+            }
+            if ($h.mode -ne 'software' -or $null -eq $h.st -or $null -eq $h.st.pct) { continue }
+            $pct = [double]$h.st.pct
+            # the thermal bin's fan: the radiator when it follows the CPU, else the first driven fan on a CPU source; its
+            # setting (trim or hold), not its rpm, so a poll with no rpm reading keeps the bin
+            if ((-not $thRad) -and $h.eff -and @($h.eff.source | Where-Object { [string]$_ -like 'cpu*' }).Count -gt 0 -and ($null -eq $thPct -or [string]$h.role -eq 'radiator')) {
+                $thPct = $pct; $thFan = Get-HealthFanBin $pct ([string]$h.st.why -eq 'pinned') $h.eff.trim; $thRad = ([string]$h.role -eq 'radiator')
+            }
+            # a stalled fan is already run at its max (handled); no rpm or 0 rpm is no reading
+            if ($h.zeroRun -ge 1 -or [string]$h.st.why -eq 'stalled' -or $null -eq $h.rpm -or $h.rpm -le 0) { continue }
+            $out.Add(@{ kind = 'fan-wear'; target = [string]$h.name; key = [string]([int]([math]::Round($pct / 10.0, [MidpointRounding]::AwayFromZero) * 10)); u = $pct; y = [double]$h.rpm })
+            if ($h.lr -and (Test-LearnOn) -and [string]$h.st.why -ne 'pinned' -and $h.eff -and $null -ne $h.eff.trim) { $out.Add(@{ kind = 'learn-pinned'; target = [string]$h.name; key = ''; u = [double]$script:prof.learnUpPct; y = [double]$h.eff.trim }) }
+        }
+    } elseif ($lap) {
+        $live['fan-wear:fan'] = $true; $live['thermal:cpu'] = $true
+        $span = [math]::Max(100.0, [double]$lap.max - [double]$lap.min)
+        $thPct = [math]::Max(0.0, [math]::Min(100.0, ([double]$lap.cmd - [double]$lap.min) * 100.0 / $span))
+        if ($null -ne $lap.read -and [double]$lap.read -gt 0) {
+            $out.Add(@{ kind = 'fan-wear'; target = 'fan'; key = [string]([int]([math]::Round([double]$lap.cmd / 500.0) * 500)); u = [double]$lap.cmd; y = [double]$lap.read })
+        } elseif (-not $script:healthRt.lapSkip) { $script:healthRt.lapSkip = $true; Write-Log 'health: the laptop fan reports no rpm back: no fan-wear check (thermal and learn-pinned run)' }
+        if ($script:lapLr -and (Test-LearnOn) -and $null -eq $script:ctl.pinRpm) { $out.Add(@{ kind = 'learn-pinned'; target = 'fan'; key = ''; u = [double]$script:prof.learnUpPct; y = [double](Get-Trim 'fan') }) }
+    }
+    # thermal bin (v1.2.2): the active profile, the 20 W package power bin and the fan bin of the CPU's fan
+    # (Get-HealthFanBin: the learner's trim in 20% steps, or the held speed in 20% steps while the fan is pinned), so a
+    # trim the learner keeps (the fan run quieter or faster at the same power) is compared with the baseline of its own
+    # fan setting and never moves the baseline of another; the profile stays in the key (its curve sets another fan speed
+    # at the same temp)
+    if ($null -ne $cpu -and $null -ne $w -and $null -ne $thPct -and [double]$w -gt 0) {
+        $out.Add(@{ kind = 'thermal'; target = 'cpu'; key = ('{0}|{1}|{2}' -f $script:profName, (Get-SensKey $w 0).Split('|')[0], $thFan); u = [double]$w; y = [double]$cpu; amb = (Get-HealthAmbient (Get-Now)) })
+    }
+    return $out.ToArray()
+}
+# the health check of this poll: never touches a fan; any failure is logged once and the fans go on
+function Update-Health($cpu, $lap = $null) {
+    try {
+        $now = Get-Now; $pause = ''
+        if ($null -eq $script:healthRt.pauseUntil) { $script:healthRt.pauseUntil = $now.AddSeconds($script:healthSettleSec) }
+        if ($script:healthRt.prof -ne $script:profName) { if ($null -ne $script:healthRt.prof) { $script:healthRt.pauseUntil = $now.AddSeconds($script:healthSettleSec) }; $script:healthRt.prof = $script:profName }
+        if ($script:ceil) { $script:healthRt.pauseUntil = $now.AddSeconds($script:healthSettleSec); $pause = 'ceiling' }
+        elseif ($now -lt $script:healthRt.pauseUntil) { $pause = 'settling' }
+        Step-Health $now $(if ($pause) { @() } else { Get-HealthSamples $cpu $lap }) $pause
+        if ($script:healthDirty -and ($now - $script:healthSavedAt).TotalSeconds -ge 300) { Save-HealthFile }
+        $script:healthRt.err = ''
+    } catch { if ($script:healthRt.err -ne $_.Exception.Message) { $script:healthRt.err = $_.Exception.Message; Write-Log ('health: check failed ({0}); the fans are not affected' -f $_.Exception.Message) } }
 }
 # -SimHeaders / -SimLoad test hook: "control": [ { "poll": N, "json": { ... } } ] writes fan-control.json before poll N, as
 # the app does (only with -Config, a test copy); "remove": true deletes it
@@ -1743,7 +2245,7 @@ if ($ListProfiles) {
     exit 0
 }
 try { $script:profCfgTime = (Get-Item -LiteralPath $cfgPath).LastWriteTimeUtc } catch {}
-if (-not $Generate -and -not $Calibrate -and -not $RestoreAuto -and -not $AmbientOnce) { Read-LearnFile; Limit-Trims }
+if (-not $Generate -and -not $Calibrate -and -not $RestoreAuto -and -not $AmbientOnce) { Read-LearnFile; Limit-Trims; Read-HealthFile }
 
 # ---- temps (LHM also gives the lhm backend its fan controls) ----
 if ($cfgNote) { Write-Log $cfgNote }
@@ -2178,12 +2680,14 @@ function Get-PollFanRows([int]$current, $fanRead, $tmax) {
                 [ordered]@{ name = $_.name; role = $_.role; mode = $_.mode; pct = $(if ($_.mode -in $drvModes) { $_.st.pct } else { $null })
                     trimPct = $(if ($_.eff -and $null -ne $_.eff.trim) { [math]::Round([double]$_.eff.trim, 1) } else { $null }); learnWhy = $(if ($_.lr) { [string]$_.lr.why } else { '' })
                     gainC10 = $(if ($_.lr -and $null -ne $_.lr.gain) { [math]::Round([double]$_.lr.gain, 1) } else { $null }); settleSec = $(if ($null -ne $script:learn.tau[$_.name]) { [math]::Round([double]$script:learn.tau[$_.name]) } else { $null })
+                    floorPct = $(if ($null -ne ($fl = Get-Floor ([string]$_.name))) { [math]::Round($fl, 1) } else { $null })
                     pinnedPct = $script:ctl.pins[[string]$_.name]; note = $_.note } })
     } else {
         $frv = $(if ($null -ne $fanRead) { [int]$fanRead } else { '-' })
         $fanTxt = 'fan={0}rpm/{1}rpm/{2}C/{3}' -f $current, $frv, $(if ($null -ne $tmax) { ([double]$tmax).ToString('0.0', $invC) } else { '-' }), $script:lapTrimRpm.ToString('+0;-0;0', $invC)
         $fanRows = @([ordered]@{ name = 'fan'; role = 'laptop'; mode = $script:fan.name; rpm = $current; trimRpm = $script:lapTrimRpm; learnWhy = $(if ($script:lapLr) { [string]$script:lapLr.why } else { '' })
                 gainC10 = $(if ($script:lapLr -and $null -ne $script:lapLr.gain) { [math]::Round([double]$script:lapLr.gain, 1) } else { $null }); settleSec = $(if ($null -ne $script:learn.tau['fan']) { [math]::Round([double]$script:learn.tau['fan']) } else { $null })
+                floorPct = $(if ($null -ne ($fl = Get-Floor 'fan')) { [math]::Round($fl, 1) } else { $null })
                 pinnedRpm = $script:ctl.pinRpm; note = $(if ($script:ceil) { 'hard ceiling: ' + $script:ceilWhy } elseif ($null -ne $script:ctl.pinRpm) { 'pinned in the app' } else { '' }) })
     }
     return @{ txt = $fanTxt; rows = $fanRows }
@@ -2326,19 +2830,27 @@ function Update-Ambient {
     $script:ambNextAt = $now.AddSeconds($ambEvery)
     try { Start-AmbientFetch } catch { Set-AmbientFail $_.Exception.Message }
 }
+# the indoor estimate (the room-temp floor and, v1.2.2, the thermal health check read the same one): room = roomTempC
+# moved by the fresh outdoor temp; known = ambientEnabled and an outdoor temp at most 2 h old (else room = roomTempC
+# alone and why says what is missing)
+function Get-IndoorEstimate([datetime]$now) {
+    $a = $script:amb
+    $out = $null; $outNote = 'outdoor unknown'; $why = ''
+    if (-not $ambOn) { $why = 'ambientEnabled is false' }
+    elseif ($a -and $null -ne $a.tempC) {
+        $age = ($now - $a.at).TotalSeconds
+        if ($age -gt $ambStaleSec) { $outNote = 'outdoor stale {0} min' -f [int]($age / 60); $why = ('the outdoor temp is {0} min old' -f [int]($age / 60)) }
+        else { $out = [double]$a.tempC; $outNote = 'outdoor ' + $out.ToString('0.0', $invC) + 'C' }
+    } else { $why = 'no outdoor temp: no location set, or not fetched yet' }
+    $nudge = 0.0
+    if ($null -ne $out) { $nudge = [math]::Max(-$outNudgeMaxC, [math]::Min($outNudgeMaxC, ($out - $indoorSetC) * $outNudge)) }
+    return @{ room = [math]::Round($indoorSetC + $nudge, 1); known = ($ambOn -and $null -ne $out); nudge = $nudge; outNote = $outNote; why = $why }
+}
 function Get-AmbientFloor([datetime]$now) {
     # returns @{ floor = effective minRpm; note = why }
     if (-not $ambOn) { return @{ floor = $minRpm; note = 'off' } }
-    $a = $script:amb
-    $out = $null; $outNote = 'outdoor unknown'
-    if ($a -and $null -ne $a.tempC) {
-        $age = ($now - $a.at).TotalSeconds
-        if ($age -gt $ambStaleSec) { $outNote = 'outdoor stale {0} min' -f [int]($age / 60) }
-        else { $out = [double]$a.tempC; $outNote = 'outdoor ' + $out.ToString('0.0', $invC) + 'C' }
-    }
-    $nudge = 0.0
-    if ($null -ne $out) { $nudge = [math]::Max(-$outNudgeMaxC, [math]::Min($outNudgeMaxC, ($out - $indoorSetC) * $outNudge)) }
-    $room = [math]::Round($indoorSetC + $nudge, 1)
+    $ie = Get-IndoorEstimate $now
+    $room = [double]$ie.room; $nudge = [double]$ie.nudge; $outNote = $ie.outNote
     $src = 'indoor {0}C (room {1}C, {2} moves it {3}C)' -f $room.ToString('0.0', $invC), $indoorSetC.ToString('0.0', $invC), $outNote, $nudge.ToString('+0.0;-0.0;0.0', $invC)
     if ($room -le $ambBase) { return @{ floor = $minRpm; note = ('{0} <= {1}C +0' -f $src, $ambBase) } }
     $add = [int]([math]::Round($ambPerC * ($room - $ambBase) / 100.0, [MidpointRounding]::AwayFromZero) * 100)
@@ -2553,6 +3065,7 @@ try {
                 Update-ProfileConfig
                 $script:gpuLoadNow = Get-GpuLoad
                 $script:cpuWNow = $(try { Get-CpuPowerW } catch { $null })
+                $ck = $(try { Get-CpuClock } catch { @{ avg = $null; max = $null } }); $script:cpuMHzNow = $ck.avg; $script:cpuMaxMHzNow = $ck.max
                 Select-Profile (Get-Now)
                 $script:profErr = ''
             } catch { if ($script:profErr -ne $_.Exception.Message) { $script:profErr = $_.Exception.Message; Write-Log ('profile: error, the last profile stays: {0}' -f $_.Exception.Message) }
@@ -2750,6 +3263,8 @@ try {
             }
             $lastSig = $sig
             # v1.2.0: the thermal log row, fan-auto.json and, every 5 minutes when something was learned, fan-learn.json
+            # v1.2.2: the cooling health check of the single-curve fan (per header it runs in Invoke-Headers)
+            if (-not $script:perHeader) { Update-Health $cpu @{ cmd = $current; read = $(if ($fanTok -and $null -ne $fr) { [double]$fr } else { $null }); min = $minRpm; max = $maxRpm } }
             $pr = Get-PollFanRows $current $(if ($fanTok -and $null -ne $fr) { [int]$fr } else { $null }) $tmax
             Write-ThermalRow $now $cpu $gpu $pr.txt
             Write-AutoStatus $now $pr.rows
@@ -2775,6 +3290,7 @@ try {
     if (-not $Once -and ($script:simHdr -or (-not $DryRun -and $script:fan.name -ne 'lhm'))) { try { if ($script:simHdr) { Restore-HeadersOnExit 'sim, per header' } else { Restore-Headers } } catch { Write-Log "exit: header restore failed: $($_.Exception.Message)" } }
     # v1.2.0: what was learned since the last save
     if ($script:learnDirty) { try { Save-LearnFile } catch {} }
+    if ($script:healthDirty) { try { Save-HealthFile } catch {} }
     if ($lhm) { try { $lhm.Close() } catch {} }
     if ($mutex) { try { $mutex.ReleaseMutex() } catch {} }
 }

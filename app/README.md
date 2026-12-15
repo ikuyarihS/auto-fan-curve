@@ -112,6 +112,13 @@ Caption test (owner-runnable): `FanCurveApp.exe --why-caption-test [--script <fa
 only: 42 s; ramp only: 75 s; both; the room floor equal to the held step: the floor is named, never the hold; on the
 curve: no caption) through the app's caption and fan-curve.ps1's own Get-WhyPlain (run hidden by powershell). It prints
 PASS/FAIL per fixture and exits 0 = all pass, 1 = a fail, 2 = fan-curve.ps1 not found or not run.
+Toast test (v1.2.2): `FanCurveApp.exe --toast-test` runs the cooling-check toast record (`app/HealthToastTest.cs`)
+without a window or tray: a warning raised while the app was closed is not marked shown before the tray exists, toasts
+once after, not again on the next refresh or a restart, again when raised anew; exit 0 = all pass, 1 = a fail.
+Clock probe (read-only, the real CPU): `powershell -NoProfile -ExecutionPolicy Bypass -File tests/probe-lhm-clocks.ps1`
+loads LibreHardwareMonitor like the fan task (CPU only, nothing written, the fan task and the app untouched) and prints
+every CPU clock sensor and what Get-CpuClock reads from them; run it as admin for the values (`-Fixture <json>`
+saves them).
 The version lives in `app/FanCurveApp.csproj` (`<Version>`). A release is made by pushing a tag
 `v<major>.<minor>.<patch>`: `.github/workflows/release.yml` builds the app with that version, adds the script,
 LibreHardwareMonitor, the example config, this README and HOW-TO-TUNE.md, and attaches the zip. Headless check:
@@ -126,6 +133,9 @@ About showed "Checking..." until a click; now the start check is posted to the m
 label whether About is open or not (`FanCurveApp.exe --update-ui --app-start` tests that path headless).
 
 ## App
+
+The app's design rules (tokens, type, spacing, colours, motion, the health banner and toast) are in
+[app/DESIGN.md](DESIGN.md); a UI change follows it.
 
 - Layout: one window, the dashboard plus a Settings side panel (app/DESIGN.md, Layout).
   The dashboard shows the five stat cards, the Fans and Temperatures cards (desktop boards, v1.1.0) and the curve chart (with per-header control running: the Fan curves card instead of the curve chart and the Fan stat card, below), plus one round power toggle in its header (accent ring when the fan task is on, neutral outline when off; hover for the state); the Settings button (top right)
@@ -159,6 +169,8 @@ label whether About is open or not (`FanCurveApp.exe --update-ui --app-start` te
   mode and are hidden. Temperatures card: every temp the script reads (CPU, GPU, board and each board, CPU and GPU
   sensor) by its usual name (VRM MOS, VSoC MOS, PCH, PCIe x16, CCD1, GPU memory junction; never a raw key such as
   `board.vrmmos`, which is in the tooltip as the source key a header can use).
+- Cooling health banner (v1.2.2): when fan-status.json (fan-auto.json on the laptop) lists `"health"` warnings (HOW-TO-TUNE.md, Health warnings), a caution banner sits at the top of the dashboard above the stat cards: the warning icon, "Cooling check: N warning(s)", then per warning its plain sentence and "Since 14 Dec 08:04". It is announced to screen readers when it appears, slides in once (static with Windows animations off) and is gone (no gap) once the fan task clears the last warning. A warnings list left by a stopped task stays shown until a running task clears it.
+- Health toast (v1.2.2): each new warning id raises one Windows notification from the tray icon (title "Cooling check", the warning's sentence, about 10 s). The ids already shown (with their since time) are kept in `fan-health-toasted.json` beside the config, so a restart of the app does not repeat them; an id that clears drops out of that file, so the same condition raises a toast again if it comes back. Headless renders never toast. A warning raised while the app was closed toasts once when the app starts: nothing is marked as shown before the tray icon exists (the first refresh runs before it; `FanCurveApp.exe --toast-test` checks this without a window).
 - Settings > Fans (v1.1.0): pick a header; its role (a header the script reads as a pump stays read-only, the reason
   shows), Set by fan task, temp source (CPU, GPU, board, the hotter of two, or any temp the script reads; full width under its label),
   Min / Max (%), hysteresis, smoothing, step down, and its curve points (temp, percent) with a small chart and the live
@@ -179,7 +191,11 @@ label whether About is open or not (`FanCurveApp.exe --update-ui --app-start` te
   and the idle point's share (point 1's rpm / maxRpm) is named as the band edge: 4000 of 5000 with point 1 at 2600 reads
   "Mid, 80% of max (idle 52%)", 2600 of 5000 reads "Low, 52% of max (idle 52%)". A cue too long for a narrow card
   is trimmed; hover it for the whole line. CPU power has its own watt bands, the same three colours: Light (blue) under
-  45 W, Busy (orange) 45 to 100 W, Heavy (red) 100 W or more.
+  45 W, Busy (orange) 45 to 100 W, Heavy (red) 100 W or more. Since v1.2.2 its tooltip also gives the CPU clock of the
+  last poll (fan-status.json `cpuMHz` average, `cpuMaxMHz` fastest core) when the fan task reports it; the CPU card also shows it
+  under the temp as one line, "4850 MHz avg, 5050 max" (one of the two alone when only one reads; no line and no gap while no
+  clock has shown; once one has, a null clock or a report older than 30 s leaves the line's space empty, so the cards
+  never jump; fan-auto.json's copy on the laptop).
   Room (est.) is neutral
   unless above 30 °C (orange). The colours hold 4.5:1 on the card on the dark and light theme.
   The Room (est.) card and its caption hide while the Room-temp floor (`ambientEnabled`) is off, since the script then
@@ -315,16 +331,23 @@ temps are 5 °C under (`ceilingReleaseC`). It is logged and shown in red.
 
 **Learning (adjust on the fly).** Every `thermalLogEverySec` the fan task appends one row to `thermal-log.csv` beside
 fan-curve.json (time, profile, ceiling, CPU and GPU temp, CPU power, GPU load, then per fan: percent or rpm, rpm read,
-source temp, trim); at `thermalLogMaxKB` it moves to `thermal-log.csv.1` (one old file kept). From the same samples each
+source temp, trim, then since v1.2.2 `cpuMHz` and `cpuMaxMHz`, the average effective and the fastest core clock: the
+boost check); at `thermalLogMaxKB` it moves to `thermal-log.csv.1` (one old file kept), and a file with older columns
+moves there once. From the same samples each
 fan learns how many degrees 10% more speed buys at this load (load bins of CPU watts or GPU load) and how long its temp
 takes to settle. Then, at most once per settle time, it trims its speed: +1 to +4% while its temp stays over the
 profile's target (but not when 10% more buys under 0.5 °C there: that is noise for nothing), -1% while it stays 3 °C
 or more under (quieter), never past the profile's `learnUpPct` / `learnDownPct` or the fan's min and max. A negative
-trim goes back to 0 at once, at any poll, when the mean error of the last 30 s is over the target (a temp that stays
-over it, with or without dips under it), and at a decision whose mean is more than 1 C over the target; since v1.2.1 a short burst
-(an X3D CPU jumps 5 to 10 °C for a few seconds and falls back) keeps the 30 s mean under the target and no longer wipes
-it, so a trim builds up and stays. After a profile switch the last 30 s are read again against the new profile's
-targets. The hard ceiling still beats every trim. Trims are kept per profile in `fan-learn.json`; a kept trim outside the
+trim steps back toward 0 when the temp stays over the target (since v1.2.2, in proportion, not straight to 0): at any
+poll, the mean error of the last 20 s 3 °C or more over the target puts it back to 0 at once; else a mean error of the
+last 30 s over the target (more than 0 °C) steps it back by the part (°C over / 3) x (1 + the step backs already made
+in this overshoot) of the trim, at least ceil(°C over) %, at most once per 30 s; a decision more than 1 °C over the
+target does the same only while the 30 s window is not full yet. Each step back sets the fan's floor (the quietest
+trim that held the target, per profile, `floors` in `fan-learn.json`), and the trim does not walk under it again; the
+floor relaxes 1% after 30 min with every 30 s mean 2 °C or more under the target, and is cleared after 10 min with every
+one 6 °C or more under it. Since v1.2.1 a short burst (an X3D CPU jumps 5 to 10 °C for a few seconds and falls back)
+keeps those means under their bounds and no longer wipes the trim, so a trim builds up and stays. After a profile switch
+the last 30 s are read again against the new profile's targets. The hard ceiling still beats every trim. Trims are kept per profile in `fan-learn.json`; a kept trim outside the
 active profile's `learnUpPct` / `learnDownPct` (learned before you lowered one) is clamped to them when used and as soon
 as the bound is lowered (logged `learn: trim ... -> ...: inside the profile limits`). Off: the dashboard's
 "Adjust on the fly" box, the tray, `--learning off`, `"learning": false` in a profile or in the config; reset:
@@ -411,7 +434,8 @@ Files the script writes next to the config (never edit them): `hardware.json` (o
 rpm, role and why, every temp), `fan-status.json` (every poll: per header the name, role, rpm, percent set, mode,
 source temp, smoothed temp, and since v1.1.1 `curvePct` (the curve at the source temp), `held` and `heldWhy` (why the
 percent set is not `curvePct`: `smoothing`, `hysteresis`, `easing`, `stalled`, `no-temp`, or `""` on the curve); every
-temp; since v1.1.1 `cpuPowerW`, the CPU package watts the CPU power card shows, `null` without a power sensor). Editing from outside (an LLM or the owner): change `"headers"` in
+temp; since v1.1.1 `cpuPowerW`, the CPU package watts the CPU power card shows, `null` without a power sensor; since
+v1.2.2 `cpuMHz` and `cpuMaxMHz`, the average effective and the fastest core clock, `null` without a clock reading). Editing from outside (an LLM or the owner): change `"headers"` in
 fan-curve.json only, replace the whole file (write a new file, move it over), and check it with
 `FanCurveApp.exe --headers validate`; the running script picks it up within one poll.
 
@@ -505,9 +529,81 @@ LibreHardwareMonitor once the CPU temp driver is installed.
    on once (step 1). No config change. A Game auto rule you saved before keeps its own list: add `HeroesOfTheStorm_x64`
    and `HeroesOfTheStorm` to Settings > Profiles > Games if they are not there. A learned settle time over 300 s
    in `fan-learn.json` (1.2.0 kept 1751 s on the 7800X3D) is dropped on start and measured again; trims kept.
+11. v1.2.2 (CPU clocks in the thermal log, a learner that settles): replace the app and fan-curve.ps1, then turn the task
+   off and on once (step 1). No config change. The first row after it moves the old `thermal-log.csv` (no clock
+   columns) to `thermal-log.csv.1` and starts a new one with `cpuMHz,cpuMaxMHz` at the end. Trims in `fan-learn.json`
+   are kept; floors start empty and are learned.
 
 ## Changelog
 
+- 1.2.2: CPU clocks are logged, and the learner settles instead of saw-toothing. Clocks: every thermal-log.csv row ends
+  with `cpuMHz` (LibreHardwareMonitor `Cores (Average Effective)`, else the mean of the `Core #n (Effective)` clocks,
+  else `Cores (Average)`, else the mean of the `Core #n` clocks; `CPU Core #n`, `P-Core #n` and `E-Core #n` count as
+  `Core #n`) and `cpuMaxMHz` (the fastest `Core #n` in the sample), read from the CPU the poll already updated
+  (no extra process), empty without a clock reading (desktop and laptop alike); fan-status.json and fan-auto.json carry
+  them too and the CPU power card's tooltip shows them. The columns are appended at the end, so a reader that takes the
+  1.2.1 columns by position still works, and a kept file with the old column line is moved to `thermal-log.csv.1`
+  once, so one file never mixes two layouts. Learner: 1.2.1 put a negative trim straight back to 0 whenever the 30 s
+  mean went over the target (more than 0 °C; the decision path at more than 1 °C), so under a varying load it walked
+  down 1% at a time and jumped back (live log 08:32 to 08:36 at a 75 °C target), while the last 20% of radiator fan buys
+  0 to 1 °C. Chosen: a step back in proportion to how far and how long it is over (the part (°C over / 3) x (1 + earlier
+  steps in this overshoot) of the trim, at least ceil(°C over) %, once per 30 s), a floor per profile and fan at the
+  trim each step back leaves (the trim does not walk under it again; it relaxes 1% per 30 min with every 30 s mean 2 °C
+  or more under the target and clears after 10 min 6 °C or more under it), and the fast guard kept: a 20 s mean 3 °C or
+  more over (and at least the last 3 samples, two polls) puts the trim back to 0 at once. Both windows are set in seconds,
+  never in polls, so at every `intervalSec` (1 to 30 s) a temp held 3 °C or more over is back to 0 within 20 s at 1 to
+  10 s polls (18 s at 3 s) and after two polls at 10 to 30 s (24 s at 12 s, 30 s at 15 s):
+  never later than max(24 s, 2 polls). The decision path no longer
+  steps a negative trim back once the 30 s window is full: in the 1.2.1 `spike` case (GPU 85 °C for two 15 s polls
+  after a cool one) a decision over those two polls alone reset the trim to 0. Proof without hardware, deterministic
+  (seeded, simulated clock, no LLM): tests/learner.sim.tests.ps1 loads the script's own Step-Learn and drives it against
+  a thermal model of the 7800X3D radiator and the Blade 17 fan, and runs the same scenarios on 1.2.1 (git 088baf2) for
+  the comparison. 4 h at 3 s polls, 3 seeds each: 45 to 82 W, resets to 0 0 / 0 / 0 (1.2.1: 4 / 5 / 5), trim travel
+  0.3 / 0.7 / 1.3 %/h (1.2.1: 44 / 51 / 35), any step back in hours 2 to 4 at most 1 an hour; 70 to 90 W, resets 1 / 1
+  / 1 (1.2.1: 19 / 27 / 27), none after the first hour (1.2.1: 5.3 to 6.7 an hour); laptop 15 to 55 W, resets 0 / 0
+  (1.2.1: 8 / 5). Time at or over the 85 °C ceiling in hours 2 to 4, summed over the seeds, not above 1.2.1 (45 to 82 W
+  423 s against 477 s, 70 to 90 W 1857 s against 1887 s, laptop 0 s both); on each seed within 2 polls of 1.2.1
+  (192 s against 186 s on one, less on the others) and the peak within 0.5 °C. Why that one seed shows 6 s more: both
+  versions run the identical load and X3D spike schedule (one seeded random drawn in the same order whatever the fan
+  does), the die temp alone (without the spike) never reaches 85 °C on either (0 s both), and every poll over 85 °C is a
+  spike poll; 8 polls differ, spikes landing within 0.7 °C of 85 °C, 5 over only on 1.2.2 and 3 only on 1.2.1, while the
+  mean die temp of 1.2.2 is lower (71.72 against 71.77 °C). The test asserts exactly that per seed (die alone not more,
+  mean die not higher, any extra polls only spike polls, at most 2 net), stated in its header. The sim also checks steady loads at 70, 75, 77 and 79 °C (no step
+  back, the trim only goes down), a 3, 5 or 8 °C overshoot from in band, 3 °C under and 10 °C under at every
+  `intervalSec` from 1 to 30 s (trim back to 0 or more within 20 s at 1 to 10 s polls, two polls at 10 to 30 s; 270
+  cases), X3D spikes, the laptop rpm path, a sensor dropout, a restart
+  mid-trim (trim and floor kept), corrupt, missing and 1.2.1 learn files, and a profile switch. smart.tests.ps1: the
+  1.2.1 reset cases now expect the 20 s guard (`over target for 20 s`), `meandecision` the proportional step (2 °C over
+  a -8% trim: +6%), new `stepback`, `clocks` and `lap-clocks`; per-header.tests.ps1 gives its script slice a no-op
+  logger (Read-LearnFile now logs a missing fan-learn.json). Game list unchanged.
+
+- 1.2.2 (health warnings): the fan task warns about slow cooling problems, deterministic, no LLM (HOW-TO-TUNE.md
+  section 2c). Four checks against baselines it builds from your own readings over the first days (`fan-health.json`):
+  `fan-wear` (a fan 10% slower at the same setting; laptop: rpm read back against rpm set, skipped when razer-cli reads
+  none), `thermal` (the CPU 5 °C hotter over the room at the same power and fan setting, per profile), `pump` (the pump 10% slower) and
+  `learn-pinned` (a learner trim at the profile's limit). A warning comes after its 30 min average has stayed over the
+  threshold for 4 h, goes after 1 h under half of it, never during the hard ceiling, a profile switch, a stall or a
+  sensor dropout; one log line each way; `"health"` in fan-status.json and fan-auto.json lists the raised ones (an empty
+  array when all is well). Keys under `"health"` in fan-curve.json (`enabled`, `persistHours`, `clearHours`,
+  `baselineHours`, `baselineMinutes`, `fanDropPct`, `pumpDropPct`, `thermalRiseC`, `baselineDays`). Proof without
+  hardware: tests/health.tests.ps1 drives the script's own health check against a seeded model of the 7800X3D PC and the
+  Blade 17 (6 healthy days with noise, X3D spikes, load changes, restarts, dropouts, profile switches and ceiling hits:
+  nothing raised, peak deviation 0.7% and 1.7 °C; a gradual 20% fan loss, a gradual and a sudden +8 °C, a 20% pump drop
+  and a pinned trim: raised after the stated delay and cleared on recovery), plus one whole-script run. Gate fixes
+  (same release): a raised `learn-pinned` clears 1 h after learning goes off (fan-curve.json, the app, or the active or
+  pinned profile) or the stored trim is 2% under the limit, measured or not (it stayed raised forever with learning
+  off); a `fan-wear`, `pump` or `thermal` warning no longer measured for 24 h of running (header off, on board control,
+  monitor-only, dry-run or waiting, or removed; a stall or a missing reading keeps it) clears, logged
+  `cleared: no longer measured`; the thermal check reads the CPU temp over the indoor estimate
+  of the Room-temp floor (a hotter room is not a weaker cooler; without an estimate it compares as before and logs that
+  once) and bins by profile, 20 W and the fan setting (the learner's trim in 20% steps, or the held speed), not the raw
+  fan speed, which follows the temp and hid a sudden +8 °C for 12 h; a warning raised while the app was closed now
+  toasts once at start; `fan-health.json`, `fan-health.json.bad` and `fan-health-toasted.json` are in .gitignore. CPU
+  clock names: `tests/probe-lhm-clocks.ps1` (read-only, loads LHM like the fan task, CPU only) printed this PC's real
+  7800X3D names (`Cores (Average)`, `Cores (Average Effective)`, `Core #1` to `#8` and their `(Effective)`; values
+  need admin, the probe ran without it), kept as `tests/fixtures/lhm-clocks-7800x3d.json`; Get-CpuClock reads each of
+  them, and the laptop names (`P-Core #n`, `E-Core #n`, `Core #n`, `Cores (Average Effective)`) from
+  `tests/fixtures/lhm-clocks-12800h.json`.
 - 1.2.1: the learner converges on a spiky CPU. 1.2.0 put a negative trim back to 0 whenever the temp rose 3 °C
   within 20 s; a Ryzen X3D's Tctl does that on every short load burst (75 -> 57 °C within 20 s), so in 4 h of
   Heroes of the Storm every 1% step was wiped and every trim stayed 0. Chosen: the instant reset now reads the mean

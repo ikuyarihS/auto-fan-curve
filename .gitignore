@@ -32,3 +32,7 @@ fan-learn.json
 fan-learn.json.bad
 thermal-log.csv
 thermal-log.csv.1
+# v1.2.2 cooling health: the baselines and warnings (written by fan-curve.ps1), an unreadable copy moved aside, the app's toast record
+fan-health.json
+fan-health.json.bad
+fan-health-toasted.json

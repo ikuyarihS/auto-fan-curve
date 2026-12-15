@@ -284,6 +284,9 @@ try {
     $txt = [System.IO.File]::ReadAllText($script)
     $a0 = $txt.IndexOf('# ---- per-header control (v1.1.0) ----'); $a1 = $txt.IndexOf('# ---- temps (LHM also gives the lhm backend its fan controls) ----')
     $lhmPumpRx = '(?i)pump|aio|liquid|coolant|cooler|water'; $cfg = [pscustomobject]@{}; $cfgDir = $work; $cfgPath = Join-Path $work 'x.json'
+    # the slice runs the script's top-level learner start (Read-LearnFile logs a missing fan-learn.json since v1.2.2): a
+    # no-op logger stands in for the script's Write-Log, which is defined outside the slice
+    function Write-Log([string]$msg) { }
     . ([scriptblock]::Create($txt.Substring($a0, $a1 - $a0)))
     Test-That ((Get-PctOnCurve @(@(40, 35), @(70, 40), @(78, 65), @(85, 100)) 81.5) -eq 82.5) 'pure: curve interpolation 81.5 C -> 82.5%'
     Test-That ((Get-HeaderRole 'Fan 2' 3100 @(1200, 0)).role -eq 'pump') 'pure: rpm signature -> pump'

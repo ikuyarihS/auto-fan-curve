@@ -271,18 +271,116 @@ more fan, Quiet 85 °C; a profile without `cpuTargetC` gets 75 °C), so learning
 instead of trimming it down. A trim is always inside the active profile's `learnUpPct` / `learnDownPct`: one learned
 under a wider bound is clamped when used and as soon as you lower the bound (logged). A profile's pump speed only raises
 the pump's own fixed speed (`pumpFixedPct`): the pump runs at the higher of the two. A profile `minPct` of 0 = the fan's
-own min, never 0%. A negative trim goes back to 0 at once, at any poll, when the mean error of the last 30 s is over
-the target (dips under it or not), or when a decision's mean is more than 1 C over the target; a short burst (an X3D CPU's 5 to
-10 °C jumps for a few seconds) keeps that 30 s mean under the target and never resets it (v1.2.1; 1.2.0 reset it on any
-3 °C rise in 20 s, so no trim was kept). After a profile switch the last 30 s are read again against the new targets.
-The hard ceiling still beats every trim. A held fan (`--pin`) never runs under 20% or under the header's own `minPct`. With no temp readable at
+own min, never 0%. A negative trim steps back toward 0 when the temp stays over the target (v1.2.2; 1.2.1 put it
+straight back to 0, so under a varying load it saw-toothed -1, -2 ... -6, 0, down again). At any poll: when the mean
+error of the samples of the last 20 s (and at least the last 3 samples: two polls) is 3 °C or more over the target, it
+goes back to 0 at once. The windows are set in seconds, never in polls, so this holds at every `intervalSec` (1 to 30 s):
+a temp held 3 °C or more over is back to 0 within 20 s at 1 to 10 s polls (18 s at 3 s polls) and after two polls at
+10 to 30 s (24 s at 12 s polls, 30 s at 15 s polls), so never later than max(24 s, 2 polls), sooner the further over
+(the learner sim sweeps every `intervalSec` from 1 to 30 s); else, when the mean error of the last 30 s is over the target (more than 0 °C,
+dips under it or not), it steps back by the part (°C over / 3) x (1 + the step backs already made in this overshoot) of
+the trim, at least ceil(°C over) %, never past 0, at most once per 30 s (a -20% trim held 0.5 °C over: +4%, +6%, +5%,
++4%, +1%; 1.5 °C over: +10%, then the rest). A decision whose mean is more than 1 °C over the target steps it back the
+same way only while the 30 s window is not full yet (the first 30 s); after that the 30 s mean decides, so one burst
+over a short settle time does not. Each step back sets the fan's floor for that profile (`floors` in `fan-learn.json`,
+`floorPct` in `fan-auto.json`): the trim does not walk under it again, so it settles at the quietest trim that held the
+target under the loads seen. The floor relaxes 1% after 30 min in which every 30 s mean stayed 2 °C or more under the
+target, and is cleared after 10 min in which every one stayed 6 °C or more under it (an idle PC goes quiet again). A
+short burst (an X3D CPU's 5 to 10 °C jumps for a few seconds) keeps both means under their bounds and changes nothing
+(v1.2.1; 1.2.0 reset on any 3 °C rise in 20 s, so no trim was kept). After a profile switch the last 30 s are read
+again against the new targets. The hard ceiling still beats every trim. A held fan (`--pin`) never runs under 20% or under the header's own `minPct`. With no temp readable at
 all the hard ceiling runs every driven fan at 100% and the laptop fan at `maxRpm`, every poll.
 
 How to read it: `thermal-log.csv` (one row every 10 s) opens in Excel; the `fans` column holds per fan
-`name=percent/rpm/source temp/trim`. A trim that sits at the profile's limit for a long time means the curve itself is
+`name=percent/rpm/source temp/trim`. The last two columns (v1.2.2) are the CPU clocks: `cpuMHz` (the average effective
+core clock) and `cpuMaxMHz` (the fastest core in the sample); a boost shows as `cpuMaxMHz` near the CPU's rated boost
+(about 5000 MHz on a 7800X3D, 4800 MHz on a 12800H) while `cpuW` is high; empty = no clock reading (no
+LibreHardwareMonitor CPU). A thermal-log.csv written by 1.2.1 or older is moved to `thermal-log.csv.1` once, at the
+first row after the update. A trim that sits at the profile's limit for a long time means the curve itself is
 too low or too high there: move the curve point and reset learning. `fan-curve.log` says each trim and why
 (`learn: CPU Optional Fan (Game): 2.1 C over target: +2%; trim now +2%`), each switch (`profile: Balanced -> Game (auto: cs2.exe is running)`) and each
 hard ceiling (`ceiling: CPU 86.0 C ...`).
+
+## 2c. Health warnings (v1.2.2)
+
+The fan task watches for slow cooling problems on its own (a script, no LLM, the same result every time) and warns in
+the app, in `fan-curve.log`, and in `"health"` of `fan-status.json` and `fan-auto.json`. Four checks, each against a
+baseline of your own hardware that the task builds from its readings over the first days and keeps in `fan-health.json`
+beside fan-curve.json:
+
+| Check (`kind`) | What it compares | Warns at (default) | `target` |
+| --- | --- | --- | --- |
+| `fan-wear` | a driven fan's rpm at a speed setting (10% bins, a straight-line fit of rpm on percent inside the bin); laptop: the rpm read back against the rpm set (500 rpm bins) | 10% slower (`fanDropPct`) | the header name, `fan` on the laptop |
+| `thermal` | the CPU temp over the room temp (the indoor estimate) at a CPU package power (bins per profile, 20 W of power and the fan setting, a straight-line fit of temp on W inside the bin) | 5 °C hotter (`thermalRiseC`) | `cpu` |
+| `pump` | the pump header's rpm (per fixed percent, or per 10 °C CPU temp bin while the board drives it) | 10% slower (`pumpDropPct`) | the pump header name |
+| `learn-pinned` | a learner fan's trim against the active profile's `learnUpPct` | at the limit | the header name, `fan` on the laptop |
+
+The thermal bins (v1.2.2): the active profile (its curve sets another fan speed at the same temp), the package power in
+20 W bins, and the fan setting of the CPU's fan (the radiator when it follows the CPU, else the first driven fan on a
+CPU source; the laptop fan) in 20% steps: the learner's trim (`t-20` = a trim of -20 to -0.1%, `t0` = 0 to +19.9%, `t20`
+= +20%), or the held speed while that fan is pinned in the app (`p40` = held at 40 to 59.9%). So when the learner runs
+the fan quieter or faster at the same power, the CPU temp is compared with the baseline of that fan setting and the
+baseline of the other is not moved (a new bin is built, anchored to the old ones as below). Not the fan speed itself:
+on its curve the fan follows the temp, so a cooler that runs hotter would push its fan into a faster bin whose
+baseline was hotter too, and the rise would be hidden (a sudden +8 °C then warned after 12 h instead of 4 to 6 h in the
+test model).
+
+The thermal check reads the CPU temp over the room (v1.2.2), so a hotter room (AC off, a heatwave) does not read as a
+weaker cooler: it subtracts the indoor estimate the Room-temp floor uses (`roomTempC` moved by the fresh outdoor temp,
+`outdoorNudge`, at most `outdoorNudgeMaxC`; `ambientEnabled` and a place set) and keeps the estimate of the samples
+each bin is built from with the bin (their sum `sa` and count `na` in `fan-health.json`). With no estimate (ambient off, no place, or the outdoor temp
+more than 2 h old) it compares the CPU temp as it is, as before 1.2.2, read against the room its baseline was built at,
+and says so once in the log (`health: no indoor estimate (...): the thermal check compares the CPU temp as it is, as
+before 1.2.2, so a hotter room can read as a weaker cooler until the estimate comes back`), and once when the estimate
+is back. Bins built before any estimate keep comparing the CPU temp as it is. A laptop fan that reports no rpm back (razer-cli gives none)
+has no `fan-wear` check (logged once: `health: the laptop fan reports no rpm back: no fan-wear check`); its thermal and
+learn-pinned checks run.
+
+How a warning comes and goes:
+- A sample counts once its bin has held for 30 s (thermal 60 s, the temp follows the power). A bin's baseline is ready
+  after `baselineMinutes` (30) minutes of such samples spread over at least `baselineHours` (24) hours, so the first
+  warning can come a day or more after the first start. A bin first seen while the check already sees a deviation on its
+  other bins is anchored to the old baseline by the mean of that deviation over its samples.
+- After that a baseline moves only slowly (time constant `baselineDays`, 30 days) and only from samples within half
+  the threshold of it, so a slow loss is not learned away.
+- Each warning compares a 30 min average of the deviation with the threshold. It is raised once that average has stayed
+  at or over the threshold for `persistHours` (4) hours of samples, and cleared once it has stayed under half the
+  threshold for `clearHours` (1) hour: it never flaps between the two. `learn-pinned`: the trim at the limit for
+  `persistHours`, cleared after `clearHours` at 2% or more under it, measured or not: also after `clearHours` with
+  learning off (`"learning": false` in fan-curve.json, Learning off in the app, or `"learn": false` on the active
+  profile, a pinned one included), logged as `health: warning learn-pinned:<fan> cleared: learning is off ... for 1 h`.
+  A fan held in the app with learning on keeps the warning while its stored trim stays at the limit.
+- A `fan-wear`, `pump` or `thermal` warning no longer measured for 24 h of running clears with one log line
+  (`health: warning fan-wear:System Fan #1 cleared: no longer measured (for 24 h: ...)`): its header set off or to board
+  control (monitor-only, dry-run or waiting for the pump guard count: the task writes nothing to it), or removed from
+  the config or the hardware; for `thermal`, no fan on a CPU source driven by the task. Only
+  the hours the fan task runs count (a restart keeps the count in `fan-health.json`); a sample in between starts the
+  24 h again.
+- Nothing is sampled and no clock moves (the 24 h above included: the warning stays) while the hard ceiling holds and
+  for 120 s after it, for 120 s after a start or a profile switch, for a stalled fan (it already runs at its max), a fan
+  or pump with no rpm on a header still there, a CPU with no temp or no power reading (a dropout restarts the 30 s /
+  60 s hold), or a fan pinned in the app (`learn-pinned` only: its trim does not move while pinned).
+- One log line when a warning is raised (`health: warning fan-wear:CPU Optional Fan raised (since ...): CPU Optional Fan
+  spins 12% slower than it used to at the same speed setting: check it for dust or a worn bearing.`) and one when it
+  clears (`health: warning ... cleared: back within half the threshold of its baseline for 1 h`).
+
+Each item of `"health"` (an empty array when all is well or `health.enabled` is false): `id` (`<kind>:<target>`, the
+same for as long as the condition lasts), `kind`, `target`, `message` (one plain sentence), `since` (local time the
+deviation first stayed over the threshold, `yyyy-MM-ddTHH:mm:ss`), `level` (`warn`).
+
+The keys, all optional, in fan-curve.json (each number held inside its range, read again when the file changes):
+
+```json
+"health": { "enabled": true, "persistHours": 4, "clearHours": 1, "baselineHours": 24, "baselineMinutes": 30,
+            "fanDropPct": 10, "pumpDropPct": 10, "thermalRiseC": 5, "baselineDays": 30 }
+```
+
+Ranges: `persistHours` and `clearHours` 0.01 to 168, `baselineHours` 0 to 720, `baselineMinutes` 1 to 10000,
+`fanDropPct` and `pumpDropPct` 3 to 80, `thermalRiseC` 1 to 30, `baselineDays` 1 to 3650. After a cleaning the warning
+clears by itself. After a new fan, pump or cooler, build the baselines again: turn the fan task off, delete
+`fan-health.json`, then turn the task on. Delete it only while the task is off: a running task keeps its baselines in
+memory and would write them back. An unreadable `fan-health.json` is moved to `fan-health.json.bad` and the baselines
+start fresh (logged).
 
 ## 3. The knobs
 
