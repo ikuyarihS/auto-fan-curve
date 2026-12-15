@@ -115,6 +115,7 @@ namespace FanCurveApp
                 case "--after-swap": return MainWindow.Cli(args, cfg);
                 case "--why-caption-test": return WhyCaptionTest.Run(args);
                 case "--toast-test": return HealthToastTest.Run(args);
+                case "--room-estimate": return CliRoom(args, cfg);
             }
             // the window path takes only --config <json>, --tray and the tests' --run-key: any other leading argument (an
             // unknown option or a bare word / path; the app takes no positional argument) is a usage error (rc 2) that never
@@ -195,6 +196,8 @@ Test:
   --why-caption-test [--script <fan-curve.ps1>]   the chart caption fixtures (screenshot, hold only, ramp only,
                                    both, floor, on the curve) through the app's caption and fan-curve.ps1 Get-WhyPlain;
                                    prints PASS/FAIL per fixture, exit 0 = all pass, 1 = a fail, 2 = not measured
+  --room-estimate [<json>]         the Room (est.) value for the config and the ambient.json beside it (v1.2.3):
+                                   room=<C> source=fixed|outdoor|roomTempC, the same value fan-curve.ps1 logs
   --toast-test                     the cooling-check toast record (no window, no tray): a warning raised while the app
                                    was closed toasts once after the tray exists; exit 0 = all pass, 1 = a fail
   --smoke [--config <json>]        build the window without showing it
@@ -210,6 +213,23 @@ Config keys: app/README.md, section ""Driving it from Claude Code / scripts"".";
 
         // a config path given right after the command, else the default config
         static string CfgArg(string[] a, string cfg) => a.Length > 1 && !a[1].StartsWith("--", StringComparison.Ordinal) ? a[1] : cfg;
+
+        // v1.2.3: the indoor estimate the script uses for a config and the ambient.json beside it (the twin of the
+        // script's ambient=indoor X C and, with the Room-temp floor on, the Room (est.) value the dashboard shows; with
+        // ambientEnabled false the dashboard shows "-" and this prints roomTempC; tests/room.tests.ps1 compares the
+        // two): room=<C> source=fixed|outdoor|roomTempC
+        static int CliRoom(string[] a, string cfg)
+        {
+            string p = CfgArg(a, cfg);
+            if (!File.Exists(p)) { Console.Error.WriteLine("no config at " + Path.GetFullPath(p)); return 1; }
+            var amb = ReactiveStore.ReadAmbient(p, DateTimeOffset.Now);
+            // ambientEnabled false: fan-curve.ps1 uses no outdoor temp (it logs ambient=off; its estimate is roomTempC)
+            double? outC = MainWindow.DriveParams(p).AmbientOn ? amb?.FreshTempC : null;
+            var ip = ReactiveStore.IndoorParams(p);
+            double est = ReactiveStore.IndoorEstimate(ip, outC);
+            Console.WriteLine("room=" + est.ToString("0.0", CultureInfo.InvariantCulture) + " source=" + (ip.Fixed ? "fixed" : outC.HasValue ? "outdoor" : "roomTempC"));
+            return 0;
+        }
 
         static int CliShow(string[] a, string cfg)
         {

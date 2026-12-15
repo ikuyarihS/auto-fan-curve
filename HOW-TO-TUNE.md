@@ -326,10 +326,10 @@ baseline was hotter too, and the rise would be hidden (a sudden +8 °C then warn
 test model).
 
 The thermal check reads the CPU temp over the room (v1.2.2), so a hotter room (AC off, a heatwave) does not read as a
-weaker cooler: it subtracts the indoor estimate the Room-temp floor uses (`roomTempC` moved by the fresh outdoor temp,
-`outdoorNudge`, at most `outdoorNudgeMaxC`; `ambientEnabled` and a place set) and keeps the estimate of the samples
+weaker cooler: it subtracts the indoor estimate the Room-temp floor uses (v1.2.3: min(outdoor + `roomRiseC`,
+`roomTempC`) from the fresh outdoor temp, see Room-temp floor; `ambientEnabled` and a place set) and keeps the estimate of the samples
 each bin is built from with the bin (their sum `sa` and count `na` in `fan-health.json`). With no estimate (ambient off, no place, or the outdoor temp
-more than 2 h old) it compares the CPU temp as it is, as before 1.2.2, read against the room its baseline was built at,
+more than 2 h old or dated more than 10 min ahead) it compares the CPU temp as it is, as before 1.2.2, read against the room its baseline was built at,
 and says so once in the log (`health: no indoor estimate (...): the thermal check compares the CPU temp as it is, as
 before 1.2.2, so a hotter room can read as a weaker cooler until the estimate comes back`), and once when the estimate
 is back. Bins built before any estimate keep comparing the CPU temp as it is. A laptop fan that reports no rpm back (razer-cli gives none)
@@ -430,25 +430,49 @@ clamps to on its own; "suggested" = my advice only, nothing enforces it.
 | Key | What it does | Default | Safe range | Symptom it fixes |
 |---|---|---|---|---|
 | `ambientEnabled` | switch: raises the minimum fan when the room estimate is above the base; false = nothing fetched, no floor | true | true / false | idle too loud on a warm day (false, or raise the base) |
-| `roomTempC` | your indoor room temp: the base of the estimate the floor uses (the outdoor temp moves it once a location is set; `outdoorNudge` 0 pins it) | 26 | app and script: 10..40 | floor wrong for your room (set your real room temp) |
+| `roomTempC` | the temp your AC holds, the warmest the room gets: the estimate is never above it (hot outside = this value); with no fresh outdoor temp the estimate is this value | 24 | app and script: 10..40 | floor wrong for your room in hot weather (set the temp your AC holds) |
+| `roomRiseC` | how far an unheated room sits above a cold outdoor temp (body, PC and sun heat in a closed room) | 4 | script: 0..10 | Room (est.) too warm or too cold on a cold day (lower or raise) |
+| `roomTempFixed` | true = the estimate is `roomTempC` always, the outdoor temp is not used (a heated home, a room you measured); true, `"true"` (trimmed, any case) or 1 count as true | false | true / false | Room (est.) follows the weather but your room does not (true) |
 | `ambientBaseC` | room temp where the floor starts to rise | 25 | app: 15..40 | floor kicks in too early (raise) |
 | `ambientRpmPerC` | rpm added to the minimum per C above the base (capped at maxRpm) | 100 | app: 0..500 | room heat makes idle too loud (lower) or too warm (raise) |
 | `ambientEverySec` | how often the outdoor temp is fetched (Open-Meteo) | 900 | app: 60..3600; script: at least 60 | none for the fan; network use |
-| `outdoorNudge` | share of (outdoor - roomTempC) added to the estimate | 0.6 | script: 0..1 | estimate swings with the weather (lower) |
-| `outdoorNudgeMaxC` | largest move of the estimate in C either way | 6 | script: 0..10 | same |
+| `outdoorNudge` | before 1.2.3 the share of (outdoor - roomTempC) added to the estimate; since 1.2.3 only 0 is read (= `roomTempFixed` true), any other value is ignored | none | 0 | an old config that pinned the estimate |
+| `outdoorNudgeMaxC` | before 1.2.3 the largest move of the estimate; no longer read | none | - | an old config: remove it |
 | `indoorSetpointC` | older name of `roomTempC`, read only when `roomTempC` is missing | none | script: 10..40 (same clamp as roomTempC) | an old config: rename it to `roomTempC` |
-| `location` | `{ "name", "latitude", "longitude" }`: where the Open-Meteo outdoor temp that moves the estimate is fetched; only the coordinates rounded to 2 decimals are sent | none: nothing fetched, the estimate is roomTempC alone | script: latitude -90..90, longitude -180..180 (outside = not fetched, logged) | Room (est.) ignores the weather (set it), or you want nothing fetched (leave it unset) |
+| `location` | `{ "name", "latitude", "longitude" }`: where the Open-Meteo outdoor temp the estimate is derived from is fetched; only the coordinates rounded to 2 decimals are sent | none: nothing fetched, the estimate is roomTempC alone | script: latitude -90..90, longitude -180..180 (outside = not fetched, logged) | Room (est.) ignores the weather (set it), or you want nothing fetched (leave it unset) |
 | `latitude`, `longitude`, `locationName` | flat keys the script reads when `location` lacks them | none | as `location` | an old or hand-made config |
 | `locationMode` | read by the app only, never by the script: `auto` = Windows location (only when Windows already allows it), `manual` = city search or raw lat/lon; the app writes the result to `location` | `auto` | `auto` / `manual` | wrong city picked (`manual`) |
 
 Set the location in the app, Settings > Location (the script's log says the same when none is set), or headless:
 `FanCurveApp.exe --location detect` or `FanCurveApp.exe --location manual <city> [--pick n]`.
 
-Estimate: indoor = roomTempC + clamp((outdoor - roomTempC) * outdoorNudge, -outdoorNudgeMaxC, +outdoorNudgeMaxC).
-With no location set nothing is fetched and the estimate is roomTempC alone: with the defaults (room 26, base 25) the
-floor is then minRpm + 100. With a location the outdoor temp moves it (defaults nudge 0.6, max 6 C): outdoor 18.5 C
-(e.g. Hanoi in winter) gives 26 - 4.5 = 21.5 C, below the base, so the floor adds +0 (minRpm); outdoor 35 C gives 31.4 C,
-so the floor is minRpm + 600 (capped at maxRpm). Set `outdoorNudge` 0 to pin the estimate to roomTempC.
+Estimate (v1.2.3, deterministic, from the Open-Meteo outdoor temp alone):
+
+    indoor = clamp(min(outdoor + roomRiseC, roomTempC), 10, 40)     rounded to 0.1 C
+
+- Cold outside: no heating, so a closed room sits `roomRiseC` (4 C) above the outdoor temp. Inside is never far above
+  outside when it is cold: outdoor 16 C gives 20 C, whatever `roomTempC` is. (1.2.2 used a fixed `roomTempC`, default
+  26 C, nudged toward the outdoor temp by 0.6 of the gap, at most 6 C either way: 20 C at 16 C outside too, 32 C at 36 C.)
+- Hot outside: the AC holds the room at `roomTempC` (24 C), so the estimate stops there: outdoor 24, 30 or 35 C all give
+  24 C (outdoor 20 C and up reaches the cap).
+- No fresh outdoor temp (no location set, a failed fetch, `ambient.json` missing, of another place, more than 2 h
+  old or dated more than 10 min ahead of the clock): the estimate is `roomTempC` alone, the warm end, so an unknown
+  weather never lowers the fan; the thermal health check then has no estimate and compares the CPU temp as it is.
+- A fixed room: `roomTempFixed` true (or the older `outdoorNudge` 0) makes the estimate `roomTempC` always; a value set
+  this way wins over the outdoor temp.
+
+| Outdoor | 16 C | 24 C | 30 C | 35 C | stale or missing | `roomTempFixed` true, `roomTempC` 27 |
+|---|---|---|---|---|---|---|
+| Room (est.), defaults | 20 C | 24 C | 24 C | 24 C | 24 C | 27 C |
+
+Hot days no longer raise the fan floor unless `roomTempC` is raised (since 1.2.3; the estimate never goes above it):
+with the defaults (base 25) the floor adds +0 (minRpm) at every outdoor temp; raise `roomTempC` above `ambientBaseC`
+(a room the AC holds warmer, or no AC: `roomTempC` 40 lets the estimate follow outdoor + 4 C all the way up) for the
+floor to rise in hot weather. The log line of every poll says how the value was reached, e.g.
+`ambient=indoor 20.9C (outdoor 16.9C +4.0C unheated, under the AC cap 24.0C) <= 28C +0`, and the start line states
+the formula (`ambient floor uses the indoor estimate (min(outdoor + 4 C, roomTempC 24 C), ...)`).
+The app's Room (est.) card shows the same value (`FanCurveApp.exe --room-estimate` prints it); `tests/room.tests.ps1`
+checks the script, the app and these numbers.
 
 ### Target mode (only with `"mode": "target"`)
 

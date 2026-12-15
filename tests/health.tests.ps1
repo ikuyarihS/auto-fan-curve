@@ -60,7 +60,9 @@ $work = Join-Path ([System.IO.Path]::GetTempPath()) ('afc-health-' + [guid]::New
 New-Item -ItemType Directory -Path $work | Out-Null
 $script:healthPath = Join-Path $work 'fan-health.json'
 # the indoor estimate (Get-IndoorEstimate) reads these script values; ambient off unless a case turns it on
-$ambOn = $false; $indoorSetC = 26.0; $outNudge = 0.6; $outNudgeMaxC = 6.0; $ambStaleSec = 7200; $script:amb = $null
+# (v1.2.3: indoor = min(outdoor + roomRiseC, roomTempC); roomTempC 40 here caps no room the model uses, so the outdoor
+# temp fetched is the room minus roomRiseC)
+$ambOn = $false; $indoorSetC = 40.0; $roomRiseC = 4.0; $roomFixed = $false; $ambStaleSec = 7200; $script:amb = $null
 function New-Prof([double]$up = 20) { return @{ cpuTargetC = 80; gpuTargetC = 78; boardTargetC = 55; learnUpPct = $up; learnDownPct = 20; learn = $true } }
 function Reset-Health([hashtable]$cfg = $null) {
     $script:health = @{ base = @{}; cond = @{} }; $script:healthItems = @(); $script:healthDirty = $false; $script:healthSavedAt = [datetime]::MinValue
@@ -86,8 +88,8 @@ function Restart-Health { Save-HealthFile; $script:health = @{ base = @{}; cond 
 # $o = @{ days; seed; lo; hi; lo2; hi2; spikes; drops (bool: dropouts); restarts (bool: every 6 h); profSwitch (bool:
 # Game for 30 min every 8 h); ceilHits (bool: a hard ceiling for 2 polls every 12 h); wear = { fan = sb(day) -> factor };
 # therm = sb(day) -> factor; pump = sb(day) -> factor; trimAt = sb(day) -> radiator trim or $null; room = sb(day) -> the
-# room temp in C (v1.2.2: ambient on, roomTempC 26, the outdoor temp fetched fresh each poll at the value that moves the
-# indoor estimate to it; the CPU temp moves with it 1:1); noAmb (bool: ambient off, the room still moves the CPU temp);
+# room temp in C (v1.2.2: ambient on, the outdoor temp fetched fresh each poll at the value that moves the indoor
+# estimate to it, v1.2.3: room - roomRiseC; the CPU temp moves with it 1:1); noAmb (bool: ambient off, the room still moves the CPU temp);
 # addC = sb(day) -> C added to the die (a cooler loss the same at every power); trimMoves (bool: the radiator trim is added
 # to its curve percent); cfg = health keys over the defaults }
 function Invoke-Pc($o) {
@@ -108,7 +110,7 @@ function Invoke-Pc($o) {
         $sp = 0.0; if ($o.spikes -and $rng.NextDouble() -lt 0.06) { $sp = 5 + 5 * $rng.NextDouble() }
         $nz = ($rng.NextDouble() - 0.5) * 0.8
         $rm = $(if ($o.room) { [double](& $o.room $day) } else { 26.0 })
-        $script:ambOn = [bool]($o.room -and -not $o.noAmb); $script:amb = @{ tempC = 26.0 + ($rm - 26.0) / $outNudge; at = $script:simNow }
+        $script:ambOn = [bool]($o.room -and -not $o.noAmb); $script:amb = @{ tempC = $rm - $roomRiseC; at = $script:simNow }
         $Tdie = 33 + ($rm - 26.0) + $W * (0.45 * $tf + 0.10 + 0.20 * $x * $x) + $(if ($o.addC) { [double](& $o.addC $day) } else { 0.0 }); $T = [math]::Round($Tdie + $sp + $nz, 1)
         $wr = $(if ($o.wear) { & $o.wear $day } else { 1.0 }); $pf = $(if ($o.pump) { & $o.pump $day } else { 1.0 })
         $rad.st.pct = $pr; $case.st.pct = $pc; $rad.lastPct = $pr; $case.lastPct = $pc

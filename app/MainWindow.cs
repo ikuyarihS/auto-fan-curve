@@ -74,7 +74,8 @@ namespace FanCurveApp
         readonly Dictionary<TextBlock, Band> statBands = new Dictionary<TextBlock, Band>();
         bool? renderDark;
         const string GlyphPowerW = "", GlyphRoom = "";
-        readonly TextBlock ambText = new TextBlock { FontSize = Tokens.TextDense, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 0, 0, Tokens.S2) };
+        // the Room (est.) caption is read, not scanned: text.body (DESIGN.md Y-3 override, 14px body), not text.dense
+        readonly TextBlock ambText = new TextBlock { FontSize = Tokens.TextBody, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 0, 0, Tokens.S2) };
         ReactiveSettings loadedReactive = new ReactiveSettings();
         Place uiManual = ReactiveStore.Unset(), uiAuto;
         // the hero stat cards (name, card, label, value) for --render's bounds file; the fan backend, PawnIO and first-run lines
@@ -1223,7 +1224,7 @@ namespace FanCurveApp
             dashHead.Children.Add(toggleBtn);
 
             // first run (no location yet): one question, the city for the room-temp floor; the fan backend is detected
-            var frText = new TextBlock { Text = "First run: the script detects the fan backend and the sensors itself. Pick your city so the outdoor temp moves your room-temp estimate, or skip it (the floor then uses your room temp alone).", TextWrapping = TextWrapping.Wrap, FontSize = Tokens.TextBody };
+            var frText = new TextBlock { Text = "First run: the script detects the fan backend and the sensors itself. Pick your city so the outdoor temp sets your room-temp estimate, or skip it (the floor then uses your room temp alone).", TextWrapping = TextWrapping.Wrap, FontSize = Tokens.TextBody };
             var frBtn = new Button { Padding = Tokens.PadButton, HorizontalAlignment = HorizontalAlignment.Left, Margin = new Thickness(0, Tokens.S2, 0, 0) };
             SetIconContent(frBtn, GlyphPin, "Set location");
             frBtn.Click += (s, e) => { if (settingsEx != null) { settingsEx.IsExpanded = true; settingsEx.BringIntoView(); } citySearch.Focus(); };
@@ -1231,7 +1232,7 @@ namespace FanCurveApp
 
             // the stat cards: CPU, GPU, CPU power (package watts, when the fan task reports it) and Fan lead (the
             // primary row, larger numbers); Room (est.) (the indoor estimate that sets the floor) is its own group with its
-            // detail caption (the outdoor temp moves it, up to 6 °C by default); equal wrapping columns (StatRow), so nothing overlaps at any width
+            // detail caption (how the outdoor temp sets it, v1.2.3); equal wrapping columns (StatRow), so nothing overlaps at any width
             var cpuM = StatCard("CPU", GlyphCpu, cpuText, true);
             var gpuM = StatCard("GPU", GlyphGpu, gpuText, true);
             // v1.2.2: the CPU clock under the CPU card's cue (fan-status.json / fan-auto.json cpuMHz, cpuMaxMHz), hidden with no reading
@@ -1247,7 +1248,7 @@ namespace FanCurveApp
             roomM.SetBinding(VisibilityProperty, new System.Windows.Data.Binding("Visibility") { Source = ambGroup });
             var primary = StatRow(cpuM, gpuM, powerM, fanM, roomM);
             primary.Margin = new Thickness(0, 0, 0, Tokens.S4);
-            ToolTipService.SetToolTip(roomM, "Room (est.): the indoor estimate the Room-temp floor uses (the script logs it as ambient=indoor X C): your room temp (roomTempC, default 26 °C) moved toward the Open-Meteo outdoor temp by outdoorNudge (default 0.6) of the gap, at most outdoorNudgeMaxC (default 6 °C) either way: outdoor 18.5 °C gives 21.5 °C, 35 °C gives 31.4 °C. Orange above 30 °C.");
+            ToolTipService.SetToolTip(roomM, "Room (est.): the indoor estimate the Room-temp floor uses (the script logs it as ambient=indoor X C), from the Open-Meteo outdoor temp: outdoor + roomRiseC (default 4 °C: no heating, a closed room sits a little over a cold outdoor temp), at most your AC temp roomTempC (default 24 °C): outdoor 16 °C gives 20 °C, 30 or 35 °C gives 24 °C. No fresh outdoor temp, or roomTempFixed true = roomTempC. Orange above 30 °C.");
             ambText.SetResourceReference(TextBlock.ForegroundProperty, "TextFillColorSecondaryBrush");
             ambText.Margin = new Thickness(0, Tokens.S1, 0, 0);
             ambGroup.Children.Add(ambText);
@@ -2583,10 +2584,11 @@ namespace FanCurveApp
         void UpdateAmbient()
         {
             var a = ReactiveStore.ReadAmbient(cfgPath, DateTimeOffset.Now);
-            bool ok = a != null && !a.Stale;
-            // Room (est.): the indoor estimate as fan-curve.ps1 computes it (and logs it as ambient=indoor X C):
-            // roomTempC + clamp((outdoor - roomTempC) * nudge, -max, +max), defaults nudge 0.6 and max 6 °C (unheated homes track
-            // the weather); the outdoor temp shows only in this detail caption
+            // the outdoor temp the script uses: fresh, dated at most 10 min ahead, of the location set (FreshTempC)
+            // Room (est.): the indoor estimate as fan-curve.ps1 computes it (and logs it as ambient=indoor X C), v1.2.3:
+            // min(outdoor + roomRiseC, roomTempC) held in 10..40 (an unheated room sits a few degrees over a cold outdoor
+            // temp; the AC holds roomTempC when it is hot), roomTempC alone with a fixed room or no fresh outdoor temp
+            // (ReactiveStore.IndoorEstimate); the outdoor temp shows only in this detail caption
             // Room-temp floor off: fan-curve.ps1 applies no room floor, so the card and its caption leave the header
             // (they come back on the next refresh once the floor is switched on and saved)
             if (!DriveParams(cfgPath).AmbientOn)
@@ -2597,22 +2599,30 @@ namespace FanCurveApp
                 return;
             }
             ambGroup.Visibility = Visibility.Visible;
-            var ip = IndoorParams(cfgPath);
-            double? outC = ok && a.TempC.HasValue ? a.TempC : null;
-            double nud = outC.HasValue ? Math.Max(-ip.NudgeMax, Math.Min(ip.NudgeMax, (outC.Value - ip.Room) * ip.Nudge)) : 0;
-            var ic = CultureInfo.InvariantCulture;
-            SetStat(roomText, Shown.Temp(ip.Room + nud), "°C");
-            string basis = $"Room (est.) sets the fan floor: your room temp {Shown.Temp(ip.Room)} °C"
-                + (outC.HasValue ? $", moved {nud.ToString("+0.0;-0.0;0.0", ic)} °C by the outdoor temp" : ", not moved by the outdoor temp");
+            var ip = ReactiveStore.IndoorParams(cfgPath);
+            double? outC = a?.FreshTempC;
+            double est = ReactiveStore.IndoorEstimate(ip, outC);
+            SetStat(roomText, Shown.Temp(est), "°C");
+            // every "4.0 °C" of the caption stays on one line at any width: a no-break space before the ° and a word joiner
+            // (U+2060) between the ° and the C (WPF wraps after a ° otherwise)
+            string basis = "Room (est.) sets the fan floor: " + (ip.Fixed ? $"your fixed room temp {Shown.Temp(ip.Room)}\u00A0°\u2060C (roomTempFixed), the outdoor temp not used"
+                : !outC.HasValue ? $"your room temp {Shown.Temp(ip.Room)}\u00A0°\u2060C, no fresh outdoor temp"
+                : outC.Value + ip.Rise <= ip.Room ? $"outdoor +\u00A0{Shown.Temp(ip.Rise)}\u00A0°\u2060C (no heating), under your AC temp {Shown.Temp(ip.Room)}\u00A0°\u2060C"
+                : $"your AC temp {Shown.Temp(ip.Room)}\u00A0°\u2060C (outdoor +\u00A0{Shown.Temp(ip.Rise)}\u00A0°\u2060C would be warmer)");
             ambText.Text = basis + (a == null ? " (no outdoor reading yet: the script writes ambient.json next to the config)"
+                : a.NoPlace ? " (no location set: pick a city in Settings > Location)"
+                : a.OtherPlace ? $" (the last outdoor reading, {a.Name}, is of another place than the location set: the script fetches a new one)"
+                : a.Ahead ? $" (the last outdoor reading, {a.Name} {a.At.ToLocalTime():HH:mm}, is dated ahead of this PC's clock)"
                 : a.Stale ? $" (the last outdoor reading, {a.Name} {a.At.ToLocalTime():HH:mm}, is over 2 h old)"
-                : outC.HasValue ? $" (outdoor {Shown.Temp(outC.Value)} °C, {a.Name}, updated {a.At.ToLocalTime():HH:mm})"
+                : outC.HasValue ? $" (outdoor {Shown.Temp(outC.Value)}\u00A0°\u2060C, {a.Name}, updated {a.At.ToLocalTime():HH:mm})"
                 : $" (no outdoor temp in the last reading, {a.Name})");
             ApplyBands();
         }
 
-        // what drives the fan as fan-curve.ps1 reads it, read only: ambientEnabled (missing or null = on, else on only when
-        // true, as Get-CfgOn), mode "target" (trimmed, any case; else curve), cpuTargetC 75, gpuTargetC 70, targetMarginC 3 (at least 0)
+        // what drives the fan as fan-curve.ps1 reads it, read only: ambientEnabled (the script's Get-CfgOn rule: missing or
+        // null = on, else ReactiveStore.ScriptOn: a JSON true, a string "true" (trimmed, any case) or the number 1 = on; else
+        // off; the helper ReactiveStore.Load reads every switch with), mode "target"
+        // (trimmed, any case; else curve), cpuTargetC 75, gpuTargetC 70, targetMarginC 3 (at least 0)
         public static (bool AmbientOn, bool Target, double CpuTarget, double GpuTarget, double Margin) DriveParams(string cfg)
         {
             bool amb = true, target = false; double cpu = 75, gpu = 70, margin = 3;
@@ -2624,39 +2634,16 @@ namespace FanCurveApp
                 {
                     var r = d.RootElement;
                     if (r.TryGetProperty("ambientEnabled", out var a) && a.ValueKind != System.Text.Json.JsonValueKind.Null)
-                        amb = a.ValueKind == System.Text.Json.JsonValueKind.True
-                            || (a.ValueKind == System.Text.Json.JsonValueKind.String && string.Equals(a.GetString().Trim(), "true", StringComparison.OrdinalIgnoreCase))
-                            || (a.ValueKind == System.Text.Json.JsonValueKind.Number && a.TryGetDouble(out var an) && an == 1);
+                        amb = ReactiveStore.ScriptOn(a);
                     if (r.TryGetProperty("mode", out var m) && m.ValueKind == System.Text.Json.JsonValueKind.String)
                         target = string.Equals(m.GetString().Trim(), "target", StringComparison.OrdinalIgnoreCase);
-                    double num(string k, double def) => r.TryGetProperty(k, out var v) && v.ValueKind == System.Text.Json.JsonValueKind.Number && v.TryGetDouble(out var x) ? x : def;
+                    // as the script's Get-CfgNum ([double]: "75" counts as 75)
+                    double num(string k, double def) => r.TryGetProperty(k, out var v) && ReactiveStore.ScriptNum(v, out var x) && double.IsFinite(x) ? x : def;
                     cpu = num("cpuTargetC", 75); gpu = num("gpuTargetC", 70); margin = Math.Max(0, num("targetMarginC", 3));
                 }
             }
             catch { }
             return (amb, target, cpu, gpu, margin);
-        }
-
-        // the indoor estimate inputs as fan-curve.ps1 reads them, read only: "roomTempC" (the older indoorSetpointC when it
-        // is missing; default 26, held in 10..40), outdoorNudge (0.6, held in 0..1), outdoorNudgeMaxC (6, held in 0..10)
-        static (double Room, double Nudge, double NudgeMax) IndoorParams(string cfg)
-        {
-            double room = 26, nudge = 0.6, max = 6;
-            try
-            {
-                var b = File.ReadAllBytes(cfg);
-                int off = b.Length >= 3 && b[0] == 0xEF && b[1] == 0xBB && b[2] == 0xBF ? 3 : 0;
-                using (var d = System.Text.Json.JsonDocument.Parse(new ReadOnlyMemory<byte>(b, off, b.Length - off)))
-                {
-                    var r = d.RootElement;
-                    if (r.TryGetProperty("roomTempC", out var v) && v.ValueKind != System.Text.Json.JsonValueKind.Null) { if (v.TryGetDouble(out var x)) room = x; }
-                    else if (r.TryGetProperty("indoorSetpointC", out var v2) && v2.TryGetDouble(out var x2)) room = x2;
-                    if (r.TryGetProperty("outdoorNudge", out var n) && n.TryGetDouble(out var nx)) nudge = nx;
-                    if (r.TryGetProperty("outdoorNudgeMaxC", out var m) && m.TryGetDouble(out var mx)) max = mx;
-                }
-            }
-            catch { }
-            return (Math.Max(10, Math.Min(40, room)), Math.Max(0, Math.Min(1, nudge)), Math.Max(0, Math.Min(10, max)));
         }
 
         // the built-in preset into the editor: curve, fan limits, averaging, every reactive switch on with its default

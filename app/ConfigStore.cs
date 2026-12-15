@@ -55,7 +55,18 @@ namespace FanCurveApp
 
     public sealed class LocationResult { public Place Place; public string Source = "manual"; public string Note = ""; public bool Located; }
 
-    public sealed class AmbientReading { public double? TempC; public DateTimeOffset At; public string Name = ""; public bool Stale; }
+    // Stale: over 2 h old, or dated more than 10 min ahead of the clock (Ahead); NoPlace: the config has no location;
+    // OtherPlace: the reading's latitude / longitude are not the config's location. At is read as fan-curve.ps1
+    // Read-AmbientCache reads it: an offset or a Z = that instant, no offset = local time. fan-curve.ps1 uses the outdoor
+    // temp in none of these cases (Read-AmbientCache takes no cache of another place nor any with no location set;
+    // Get-IndoorEstimate skips one over 2 h old or over 10 min ahead), so FreshTempC, the outdoor temp the estimate uses,
+    // is null then. FreshTempC does not look at ambientEnabled: with it false the script uses roomTempC alone, and each
+    // caller checks it (MainWindow.DriveParams)
+    public sealed class AmbientReading
+    {
+        public double? TempC; public DateTimeOffset At; public string Name = ""; public bool Stale, Ahead, NoPlace, OtherPlace;
+        public double? FreshTempC => Stale || NoPlace || OtherPlace ? null : TempC;
+    }
 
     // where the app finds the place: Windows location (only when access is already Allowed, never a prompt) or a stub (tests)
     public interface ILocator { string Access(); Task<double[]> Locate(CancellationToken ct); }
@@ -113,7 +124,7 @@ namespace FanCurveApp
         {
             ("boostEnabled", "Rise boost", "When the hottest temp jumps by the rise or more since the last poll, adds the boost on top of the curve for the hold time, so a sudden load gets air before the average catches up."),
             ("rampDownEnabled", "Slow ramp-down", "On the way down the fan drops at most the step every so many seconds; going up stays immediate. Avoids the fan pumping up and down."),
-            ("ambientEnabled", "Room-temp floor", "Raises the minimum fan by the rpm per degree the room temp (est.) is above the base. The estimate is your room temp below, moved most of the way toward the outdoor temp for the location (Open-Meteo) once one is set: unheated homes track the weather. No location = your room temp alone. Off = nothing is fetched."),
+            ("ambientEnabled", "Room-temp floor", "Raises the minimum fan by the rpm per degree the room temp (est.) is above the base. The estimate comes from the outdoor temp for the location (Open-Meteo) once one is set: a few degrees over it when it is cold (no heating), held at your room temp below when it is hot (the AC). No location = your room temp alone. Off = nothing is fetched."),
         };
         public static readonly ReactiveField[] Fields =
         {
@@ -123,7 +134,7 @@ namespace FanCurveApp
             new ReactiveField("boostHoldSec", "boostEnabled", "Hold", "s", 0, 120, 1, 15, "How long a boost lasts after the last jump."),
             new ReactiveField("rampDownStep", "rampDownEnabled", "Step", "rpm", 100, 1000, 100, 100, "Largest fan drop per step on the way down."),
             new ReactiveField("rampDownEverySec", "rampDownEnabled", "Every", "s", 1, 120, 1, 15, "Seconds between two drops."),
-            new ReactiveField("roomTempC", "ambientEnabled", "Room temp", "°C", 10, 40, 1, 26, "Your room temp indoors, the base of the estimate, not a fixed value: once a location is set the outdoor temp moves the estimate by 0.6 of the gap, up to 6 °C either way (outdoor 18.5 °C gives 21.5 °C, 35 °C gives 31.4 °C). Only outdoorNudge 0 in fan-curve.json (or no location) pins the estimate to this value."),
+            new ReactiveField("roomTempC", "ambientEnabled", "Room temp", "°C", 10, 40, 1, 24, "Your AC temp, the warmest the room gets: once a location is set the estimate is the outdoor temp + 4 °C (roomRiseC: no heating, a closed room sits a little over a cold outdoor temp), at most this value (outdoor 16 °C gives 20 °C, 30 or 35 °C gives this). No location or no fresh outdoor temp = this value; roomTempFixed true in fan-curve.json pins the estimate to it."),
             new ReactiveField("ambientBaseC", "ambientEnabled", "Base", "°C", 15, 40, 1, 25, "Room temp where the floor starts to rise."),
             new ReactiveField("ambientRpmPerC", "ambientEnabled", "Per °C", "rpm", 0, 500, 10, 100, "Minimum fan added per degree above the base (capped at max fan)."),
             new ReactiveField("ambientEverySec", "ambientEnabled", "Fetch", "s", 60, 3600, 60, 900, "How often the script fetches the outdoor temp (it moves the Room (est.) value)."),
@@ -182,8 +193,9 @@ namespace FanCurveApp
         static Place PlaceOf(JsonElement o)
         {
             if (o.ValueKind != JsonValueKind.Object) return null;
+            // each number as the script's [double] cast reads it (ScriptNum: "21.03" = 21.03), as ScriptLocation does
             if (!o.TryGetProperty("latitude", out var la) || !o.TryGetProperty("longitude", out var lo) ||
-                !la.TryGetDouble(out var lat) || !lo.TryGetDouble(out var lon)) return null;
+                !ScriptNum(la, out var lat) || !ScriptNum(lo, out var lon) || !double.IsFinite(lat) || !double.IsFinite(lon)) return null;
             if (lat < -90 || lat > 90 || lon < -180 || lon > 180) return null;
             string nm = o.TryGetProperty("name", out var n) && n.ValueKind == JsonValueKind.String && n.GetString().Trim().Length > 0 ? n.GetString().Trim() : "custom";
             return new Place { Name = nm, Latitude = lat, Longitude = lon };
@@ -197,14 +209,15 @@ namespace FanCurveApp
             {
                 var r = d.RootElement;
                 foreach (var sw in Switches)
-                    if (r.TryGetProperty(sw.Key, out var v) && v.ValueKind != JsonValueKind.Null) s.On[sw.Key] = v.ValueKind == JsonValueKind.True;
+                    if (r.TryGetProperty(sw.Key, out var v) && v.ValueKind != JsonValueKind.Null) s.On[sw.Key] = ScriptOn(v);
+                // a number as the script's Get-CfgNum reads it ([double]: "28" counts as 28)
                 foreach (var f in Fields)
-                    if (r.TryGetProperty(f.Key, out var v) && v.TryGetDouble(out var x)) s.Num[f.Key] = Clamp(f, x);
+                    if (r.TryGetProperty(f.Key, out var v) && ScriptNum(v, out var x) && double.IsFinite(x)) s.Num[f.Key] = Clamp(f, x);
                 if (r.TryGetProperty("locationMode", out var m) && m.ValueKind == JsonValueKind.String)
                     s.LocationMode = m.GetString().Trim().ToLowerInvariant() == ModeManual ? ModeManual : ModeAuto;
                 Place loc = r.TryGetProperty("location", out var lo) ? PlaceOf(lo) : null;
                 if (loc == null && r.TryGetProperty("latitude", out var fla) && r.TryGetProperty("longitude", out var flo) &&
-                    fla.TryGetDouble(out var a) && flo.TryGetDouble(out var b) && a >= -90 && a <= 90 && b >= -180 && b <= 180)
+                    ScriptNum(fla, out var a) && ScriptNum(flo, out var b) && a >= -90 && a <= 90 && b >= -180 && b <= 180)
                     loc = new Place { Name = r.TryGetProperty("locationName", out var ln) && ln.ValueKind == JsonValueKind.String ? ln.GetString() : "custom", Latitude = a, Longitude = b };
                 Place man = r.TryGetProperty("manualLocation", out var mo) ? PlaceOf(mo) : null;
                 if (loc != null) s.Location = loc;
@@ -382,18 +395,126 @@ namespace FanCurveApp
                 {
                     var r = d.RootElement;
                     var a = new AmbientReading();
-                    if (r.TryGetProperty("tempC", out var t) && t.TryGetDouble(out var tv)) a.TempC = tv;
+                    if (r.TryGetProperty("tempC", out var t) && ScriptNum(t, out var tv) && double.IsFinite(tv)) a.TempC = tv;
                     if (r.TryGetProperty("name", out var n) && n.ValueKind == JsonValueKind.String) a.Name = n.GetString();
-                    // 'at' is written with ToString('o'): an offset when the clock was local; no offset = local time
+                    // 'at': Set-Ambient writes it with ToString('o') from a local clock, so with an offset; read as
+                    // fan-curve.ps1 Read-AmbientCache reads it (AssumeLocal): an offset or a Z = that instant, no offset = local time
                     if (!(r.TryGetProperty("at", out var at) && at.ValueKind == JsonValueKind.String &&
                           DateTimeOffset.TryParse(at.GetString(), Inv, DateTimeStyles.AssumeLocal, out var when))) return null;
                     a.At = when;
                     var age = now - when;
-                    a.Stale = age > TimeSpan.FromHours(2) || age < TimeSpan.FromMinutes(-10);
+                    a.Ahead = age < TimeSpan.FromMinutes(-10);
+                    a.Stale = age > TimeSpan.FromHours(2) || a.Ahead;
+                    // the place, as fan-curve.ps1 Read-AmbientCache checks it: the cache's latitude and longitude within 0.011 of
+                    // the config's location rounded to 2 decimals (the coordinates the script fetches for); no location = not read
+                    if (!ScriptLocation(cfgPath, out var lat, out var lon)) a.NoPlace = true;
+                    else
+                    {
+                        double cl = 0, cn = 0;
+                        bool hasLa = r.TryGetProperty("latitude", out var cla) && ScriptNum(cla, out cl);
+                        bool hasLo = r.TryGetProperty("longitude", out var clo) && ScriptNum(clo, out cn);
+                        a.OtherPlace = !hasLa || !hasLo || Math.Abs(cl - Math.Round(lat, 2)) > 0.011 || Math.Abs(cn - Math.Round(lon, 2)) > 0.011;
+                    }
                     return a;
                 }
             }
             catch { return null; }
+        }
+
+        // a JSON value as fan-curve.ps1's [double] cast reads it (Windows PowerShell 5.1): a number; a string in the
+        // invariant culture ("28" = 28, spaces around and thousands commas allowed, "" = 0); true = 1, false = 0; anything
+        // else (null, an array, an object, "abc", "  ") is not a number. A non-finite value is left to the caller
+        public static bool ScriptNum(JsonElement v, out double x)
+        {
+            x = 0;
+            switch (v.ValueKind)
+            {
+                case JsonValueKind.Number: return v.TryGetDouble(out x);
+                case JsonValueKind.True: x = 1; return true;
+                case JsonValueKind.False: return true;
+                case JsonValueKind.String:
+                    string s = v.GetString();
+                    return s.Length == 0 || double.TryParse(s, NumberStyles.Float | NumberStyles.AllowThousands, CultureInfo.InvariantCulture, out x);
+                default: return false;
+            }
+        }
+
+        // an on/off key as fan-curve.ps1's Test-CfgOn reads it, the one rule of every on/off key reader in the app (Load for
+        // boostEnabled / rampDownEnabled / ambientEnabled, MainWindow.DriveParams for ambientEnabled, IndoorParams for
+        // roomTempFixed): a JSON true / false as is; a string trimmed, any case, "true" = on (" true " on, "yes" off); a
+        // number == 1 = on (1, 1.0; 0 and 2 off); anything else (an array, an object) off. A missing or null key is the
+        // caller's default (a switch: on; roomTempFixed: off), as in the script
+        public static bool ScriptOn(JsonElement v)
+        {
+            switch (v.ValueKind)
+            {
+                case JsonValueKind.True: return true;
+                case JsonValueKind.String: return string.Equals(v.GetString().Trim(), "true", StringComparison.OrdinalIgnoreCase);
+                case JsonValueKind.Number: return v.TryGetDouble(out var n) && n == 1;
+                default: return false;
+            }
+        }
+
+        // the location as fan-curve.ps1 reads it: location { latitude, longitude }, else the flat latitude / longitude keys
+        // (each key on its own), held in -90..90 and -180..180; false = no location (the script fetches nothing then)
+        public static bool ScriptLocation(string cfg, out double lat, out double lon)
+        {
+            lat = 0; lon = 0;
+            try
+            {
+                var b = File.ReadAllBytes(cfg);
+                int off = b.Length >= 3 && b[0] == 0xEF && b[1] == 0xBB && b[2] == 0xBF ? 3 : 0;
+                using (var d = JsonDocument.Parse(new ReadOnlyMemory<byte>(b, off, b.Length - off)))
+                {
+                    var r = d.RootElement;
+                    bool lo = r.TryGetProperty("location", out var o) && o.ValueKind == JsonValueKind.Object;
+                    JsonElement pick(string k) =>
+                        lo && o.TryGetProperty(k, out var v) && v.ValueKind != JsonValueKind.Null ? v
+                        : r.TryGetProperty(k, out var f) ? f : default;
+                    JsonElement la = pick("latitude"), ln = pick("longitude");
+                    if (la.ValueKind == JsonValueKind.Undefined || la.ValueKind == JsonValueKind.Null || ln.ValueKind == JsonValueKind.Undefined || ln.ValueKind == JsonValueKind.Null) return false;
+                    if (!ScriptNum(la, out lat) || !ScriptNum(ln, out lon)) return false;
+                    return lat >= -90 && lat <= 90 && lon >= -180 && lon <= 180;
+                }
+            }
+            catch { return false; }
+        }
+
+        // ---- the indoor estimate (v1.2.3), the twin of fan-curve.ps1 Get-IndoorParams and Get-IndoorEstimate ----
+        // the inputs as the script reads them, read only: roomTempC (the older indoorSetpointC when it is missing; default
+        // 24, held in 10..40) = the AC temp, the warmest the room gets; roomRiseC (4, held in 0..10) = how far an unheated
+        // room sits above the outdoor temp; Fixed = roomTempFixed on (ScriptOn: true, " true ", 1), or the older outdoorNudge 0
+        // (roomTempC always).
+        // Each number is read as the script's [double] cast reads it (ScriptNum: "28" = 28)
+        public static (double Room, double Rise, bool Fixed) IndoorParams(string cfg)
+        {
+            double room = 24, rise = 4; bool fixedRoom = false;
+            try
+            {
+                var b = File.ReadAllBytes(cfg);
+                int off = b.Length >= 3 && b[0] == 0xEF && b[1] == 0xBB && b[2] == 0xBF ? 3 : 0;
+                using (var d = JsonDocument.Parse(new ReadOnlyMemory<byte>(b, off, b.Length - off)))
+                {
+                    var r = d.RootElement;
+                    if (r.TryGetProperty("roomTempC", out var v) && v.ValueKind != JsonValueKind.Null) { if (ScriptNum(v, out var x)) room = x; }
+                    else if (r.TryGetProperty("indoorSetpointC", out var v2) && ScriptNum(v2, out var x2)) room = x2;
+                    if (r.TryGetProperty("roomRiseC", out var s) && ScriptNum(s, out var sx)) rise = sx;
+                    fixedRoom = r.TryGetProperty("roomTempFixed", out var fx) && fx.ValueKind != JsonValueKind.Null && ScriptOn(fx);
+                    if (!fixedRoom && r.TryGetProperty("outdoorNudge", out var n) && ScriptNum(n, out var nx)) fixedRoom = nx == 0;
+                }
+            }
+            catch { }
+            if (double.IsNaN(room) || double.IsInfinity(room)) room = 24;
+            if (double.IsNaN(rise) || double.IsInfinity(rise)) rise = 4;
+            return (Math.Max(10, Math.Min(40, room)), Math.Max(0, Math.Min(10, rise)), fixedRoom);
+        }
+
+        // indoor = clamp(min(outdoor + roomRiseC, roomTempC), 10, 40) from a fresh outdoor temp (outC); roomTempC alone with a
+        // fixed room or no fresh outdoor temp (null). Rounded to 0.1 as the script rounds it
+        public static double IndoorEstimate((double Room, double Rise, bool Fixed) ip, double? outC)
+        {
+            double v = ip.Fixed || !outC.HasValue ? ip.Room : Math.Max(10, Math.Min(40, Math.Min(outC.Value + ip.Rise, ip.Room)));
+            return Math.Round(v, 1);
         }
     }
 
@@ -665,7 +786,7 @@ namespace FanCurveApp
             ["boostHoldSec"] = "short bursts of noise (lower)",
             ["rampDownStep"] = "fan stays loud long after load (raise)",
             ["rampDownEverySec"] = "slow to quiet down (lower), audible stepping (raise)",
-            ["roomTempC"] = "floor wrong for your room (set your real room temp)",
+            ["roomTempC"] = "floor wrong for your room in hot weather (set the temp your AC holds)",
             ["ambientBaseC"] = "floor kicks in too early (raise)",
             ["ambientRpmPerC"] = "room heat makes idle too loud (lower) or too warm (raise)",
             ["ambientEverySec"] = "none for the fan; network use",

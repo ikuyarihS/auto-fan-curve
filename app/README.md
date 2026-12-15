@@ -112,6 +112,23 @@ Caption test (owner-runnable): `FanCurveApp.exe --why-caption-test [--script <fa
 only: 42 s; ramp only: 75 s; both; the room floor equal to the held step: the floor is named, never the hold; on the
 curve: no caption) through the app's caption and fan-curve.ps1's own Get-WhyPlain (run hidden by powershell). It prints
 PASS/FAIL per fixture and exits 0 = all pass, 1 = a fail, 2 = fan-curve.ps1 not found or not run.
+Room estimate (v1.2.3): `FanCurveApp.exe --room-estimate [<fan-curve.json>]` prints the indoor estimate fan-curve.ps1
+uses for a config and the ambient.json beside it (`room=20.0 source=outdoor`; source `fixed`, `outdoor` or `roomTempC`).
+With the Room-temp floor on it is the Room (est.) value the dashboard shows and the value the script logs as
+`ambient=indoor X C`; with `ambientEnabled` false the dashboard hides the card (its value is `-`) and the script logs
+`ambient=off`, while the CLI still prints roomTempC (`room=24.0 source=roomTempC` with the defaults; source `fixed` with
+roomTempFixed on or outdoorNudge 0), the estimate the script keeps with no outdoor temp. Every on/off key (boostEnabled,
+rampDownEnabled, ambientEnabled, roomTempFixed) is read by one rule, the script's Test-CfgOn and the app's
+ReactiveStore.ScriptOn (Settings, the dashboard and `--room-estimate` all call it): true, `"true"` (trimmed, any case)
+or 1 = on, anything else off; a missing switch is on, a missing roomTempFixed off. `tests/room.tests.ps1` compares the
+two (fixtures for 16, 24, 30 and 35 C outside, a stale and a missing ambient.json, one of another place, none with no
+location set, one dated 30 min and one 5 min ahead of the clock, an `at` with no UTC offset (local time), ambientEnabled
+false, `" true "` (on) and `" False "` (off), a location with string latitude / longitude (nested and flat, also read by
+`--location show`), a fixed room (roomTempFixed true, `" True "` or 1; `"yes"` is not fixed), outdoorNudge 0 (fixed), a
+v1.2.2 nudge config (outdoorNudge 0.6, outdoorNudgeMaxC 6: not fixed), roomRiseC 3, roomTempC 32 and indoorSetpointC 32,
+string-valued keys; and every ambientEnabled on/off value (missing, null, true, false, `"true"`, `" true "`,
+`"\tTRUE\n"`, `" false "`, `"yes"`, `"1"`, 1, 1.0, 0, 2, [true]) through `--location show` (ambient=on / off) and
+`--room-estimate`, each against the script's Get-CfgOn).
 Toast test (v1.2.2): `FanCurveApp.exe --toast-test` runs the cooling-check toast record (`app/HealthToastTest.cs`)
 without a window or tray: a warning raised while the app was closed is not marked shown before the tray exists, toasts
 once after, not again on the next refresh or a restart, again when raised anew; exit 0 = all pass, 1 = a fail.
@@ -181,8 +198,9 @@ The app's design rules (tokens, type, spacing, colours, motion, the health banne
   which mostly equalled CPU) and Fan are the primary cards, each card with its icon; the CPU power card hides when the
   fan task does not report the package power (no sensor, a laptop, the razer backend) and the row re-flows; Room (est.) (the indoor estimate that sets the room-temp floor, logged by the
   script as `ambient=indoor X C`) is the fifth card in the same row, the same size and dial as the others; its detail
-  caption (your room temp, how far the outdoor temp moves it, and the Open-Meteo outdoor temp, location and updated time from
-  ambient.json; no outdoor reading = your room temp alone) is in Settings under the task state line.
+  caption (how the value was reached: outdoor + roomRiseC under your AC temp, or your AC temp, or your fixed room temp,
+  and the Open-Meteo outdoor temp, location and updated time from ambient.json; no fresh outdoor reading = your room temp
+  alone) is in Settings under the task state line.
   Each value is colour coded with a word under it (never colour alone): CPU and GPU on one scale from the saved
   curve, Cool (blue) below curve point 1's temp, Warm (orange) from it up to the temp where the curve reaches max fan,
   Hot (red) at or above that. Fan has its own rpm bands in the same three colours: Low (blue) at or below point 1's
@@ -413,9 +431,10 @@ Key schema (fan-curve.json; a missing key takes the default):
 | `hysteresisHoldSec` (s) | number, 0..600 | 60 | the hysteresis band holds the last curve step at most this long, then the curve value at the temp is followed |
 | `boostEnabled`, `riseC`, `boostMinTempC`, `boostRpm`, `boostHoldSec` | bool, number | true, 2, 65, 400, 15 | rise boost: a rise of riseC C held for 2 polls, only when the averaged temp is at least boostMinTempC (app: Boost from, 40..100); a boost under 20 s drops at once when it ends |
 | `rampDownEnabled`, `rampDownStep`, `rampDownEverySec` | bool, number | true, 100, 15 | slow ramp-down |
-| `ambientEnabled`, `ambientBaseC`, `ambientRpmPerC`, `ambientEverySec` | bool, number | true, 25, 100, 900 | room-temp floor: indoor estimate above ambientBaseC adds ambientRpmPerC per C (defaults with no outdoor reading: room 26 C, +100 rpm; with an outdoor reading the estimate moves, e.g. outdoor 18.5 C gives 21.5 C, +0 rpm; outdoor 35 C gives 31.4 C, +600 rpm) |
-| `roomTempC` (C) | number, 10..40 | 26 | your room temp (indoors); the base of the room-temp floor estimate, not a fixed value: once a location is set the outdoor temp moves the estimate (see `outdoorNudge`); only `outdoorNudge` 0 (or no location) pins the estimate to it. The older `indoorSetpointC` is read when it is missing |
-| `outdoorNudge`, `outdoorNudgeMaxC` (C) | number, 0..1 and 0..10 | 0.6, 6 | unheated homes track the weather, so the Open-Meteo OUTDOOR temp moves the estimate a lot: indoor = roomTempC + clamp((outdoor - roomTempC) * nudge, -max, +max); with the defaults outdoor 18.5 C gives 21.5 C, outdoor 35 C gives 31.4 C; no location = roomTempC alone |
+| `ambientEnabled`, `ambientBaseC`, `ambientRpmPerC`, `ambientEverySec` | bool, number | true, 25, 100, 900 | room-temp floor: indoor estimate above ambientBaseC adds ambientRpmPerC per C (with the defaults the estimate is at most 24 C, so +0 rpm; roomTempC 28 with outdoor 30 C gives 28 C, +300 rpm) |
+| `roomTempC` (C) | number, 10..40 | 24 | the temp your AC holds, the warmest the room gets: the estimate is never above it, and is this value with no fresh outdoor reading (no location, a failed fetch, ambient.json missing, of another place, over 2 h old or dated over 10 min ahead of the clock). The older `indoorSetpointC` is read when it is missing. Hot days raise the floor only when this is above `ambientBaseC`. A number written as a string (`"28"`) counts as that number, in the script and the app alike |
+| `roomRiseC` (C) | number, 0..10 | 4 | how far an unheated room sits above a cold outdoor temp. The indoor estimate (v1.2.3, deterministic, from the Open-Meteo outdoor temp): indoor = clamp(min(outdoor + roomRiseC, roomTempC), 10, 40), rounded to 0.1 C; with the defaults outdoor 16 C gives 20 C, outdoor 24, 30 and 35 C give 24 C, stale or missing ambient.json gives 24 C |
+| `roomTempFixed` | bool | false | true (or `"true"` trimmed, any case, or 1: the one on/off rule) = the estimate is `roomTempC` always, the outdoor temp not used: a set room value wins. The older `outdoorNudge` 0 does the same; `outdoorNudge` > 0 and `outdoorNudgeMaxC` (before 1.2.3: roomTempC moved x0.6 of the gap toward the outdoor temp, up to 6 C) are no longer read |
 | `targetDownEverySec` (s) | number, 3..120 | 15 | target mode: at most one down step per this many seconds (rate limit) |
 | `locationMode`, `location`, `manualLocation` | string, {name, latitude, longitude} | `auto`, none | where the outdoor temp is read |
 | `calibrateMaxC`, `calibrateHoldSec` | number | 90, 60 | -Calibrate safety cap and hold per level |
@@ -535,6 +554,29 @@ LibreHardwareMonitor once the CPU temp driver is installed.
    are kept; floors start empty and are learned.
 
 ## Changelog
+
+- 1.2.3: the indoor (room) temp is derived from the outdoor temp. 1.2.2 used a fixed roomTempC (default 26 C) nudged
+  toward the outdoor temp by 0.6 of the gap, at most 6 C either way (with the defaults 20 to 32 C; 16 C outside gave
+  20 C); 1.2.3 makes it outdoor + roomRiseC (new, 4 C), capped at roomTempC, now the AC temp (default 24 C, was 26 C).
+  The estimate (the Room-temp floor, the thermal health check's "CPU hotter over the room", the Room (est.) card) is
+  indoor = clamp(min(outdoor + roomRiseC, roomTempC), 10, 40): cold outside, an unheated room sits roomRiseC above the
+  outdoor temp (16 C gives 20 C); hot outside, the AC holds roomTempC (30 and 35 C give 24 C). No fresh outdoor temp
+  (no location, a failed fetch, ambient.json missing, of another place, over 2 h old or dated over 10 min ahead of the
+  clock) = roomTempC; roomTempFixed true (new; or the older outdoorNudge 0) = roomTempC always; outdoorNudge > 0 and
+  outdoorNudgeMaxC are no longer read. Hot days no longer raise the fan floor unless roomTempC is raised: the estimate
+  never goes above roomTempC, so with roomTempC at or under ambientBaseC (the defaults 24 and 25) the floor adds +0 at
+  every outdoor temp, where the 1.2.2 defaults added up to +700 rpm (32 C with 36 C outside); set roomTempC above
+  ambientBaseC (40 for a room with no AC) for the floor to rise in hot weather. At the same outdoor temp the estimate
+  differs from the 1.2.2 defaults (roomTempC 26, outdoorNudge 0.6, outdoorNudgeMaxC 6) by up to 10 C: 16 C outside
+  gives 20 C both; 20 C: 24 C, was 22.4 C; 10 C: 14 C, was 20 C; 6 C and below: 10 C, was 20 C; 30 C: 24 C, was 28.4 C;
+  35 C: 24 C, was 31.4 C; 36 C and up: 24 C, was 32 C.
+  The thermal bins of fan-health.json keep the room values they were built at: 1.2.2 was not released, but a
+  fan-health.json left by a 1.2.2 test build is best deleted once after the update (the baselines build again in 24 h)
+  so no bin reads the new room against the old one. The log's ambient= note and start line state how the value was
+  reached; the app reads the same keys the same way (ReactiveStore.IndoorParams and IndoorEstimate, the twin of
+  Get-IndoorParams and Get-IndoorEstimate; a number written as a string, "28", counts as 28 in both) and uses
+  ambient.json only when the script does (the location set, at most 2 h old, at most 10 min ahead);
+  `--room-estimate` prints its value; tests/room.tests.ps1 checks the script, its log and the app.
 
 - 1.2.2: CPU clocks are logged, and the learner settles instead of saw-toothing. Clocks: every thermal-log.csv row ends
   with `cpuMHz` (LibreHardwareMonitor `Cores (Average Effective)`, else the mean of the `Core #n (Effective)` clocks,

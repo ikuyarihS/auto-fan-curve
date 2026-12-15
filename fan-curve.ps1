@@ -2695,7 +2695,21 @@ function Get-PollFanRows([int]$current, $fanRead, $tmax) {
 
 # ---- reactive parts (each with an on/off switch in fan-curve.json, default on) ----
 function Get-CfgNum([string]$name, [double]$def) { $v = $cfg.$name; if ($null -eq $v) { return $def }; try { return [double]$v } catch { return $def } }
-function Get-CfgOn([string]$name) { $v = $cfg.$name; if ($null -eq $v) { return $true }; return ($v -eq $true) }
+# an on/off value, one rule for every on/off key (the switches below and roomTempFixed) and the same as the app's
+# ReactiveStore.ScriptOn (its Settings reader ReactiveStore.Load, MainWindow.DriveParams and ReactiveStore.IndoorParams
+# all call it): a JSON true = on; a string "true" (trimmed, any case, so " true " is on) or the number 1 = on; anything
+# else (false, "false", "yes", "1", 0, 2, an array) = off. A missing or null key is the caller's default
+function Test-CfgOn($v) {
+    if ($v -is [bool]) { return $v }
+    if ($v -is [string]) { return [string]::Equals($v.Trim(), 'true', [System.StringComparison]::OrdinalIgnoreCase) }
+    if ($v -is [int] -or $v -is [long] -or $v -is [double] -or $v -is [decimal]) { return ([double]$v -eq 1) }
+    return $false
+}
+# a switch (boostEnabled, rampDownEnabled, ambientEnabled): missing or null = on, else Test-CfgOn
+function Get-CfgOn([string]$name) {
+    $v = $cfg.$name; if ($null -eq $v) { return $true }
+    return [bool](Test-CfgOn $v)
+}
 # rise boost: raw max temp up >= riseC since the previous poll -> +boostRpm on the curve target for boostHoldSec.
 # v1.0.1: the rise must hold for 2 consecutive polls (a one-poll jitter never boosts) and the averaged temp must be at
 # least boostMinTempC (default 65 C: a cool CPU gets no boost). A boost shorter than $boostShortSec drops at once when it
@@ -2719,24 +2733,40 @@ $ambPerC = [math]::Max(0, (Get-CfgNum 'ambientRpmPerC' 100))
 $ambEvery = [math]::Max(60, (Get-CfgNum 'ambientEverySec' 900))
 $ambTimeoutSec = 10
 $ambStaleSec = 7200
-# indoor estimate (the owner is almost always indoors): roomTempC (default 26 C; the older key indoorSetpointC is read
-# when roomTempC is missing) is the base of the ambient floor. Unheated homes track the weather, so the Open-Meteo
-# OUTDOOR temp moves the estimate a lot:
-# indoor = roomTempC + clamp((outdoor - roomTempC) * outdoorNudge, -outdoorNudgeMaxC, +outdoorNudgeMaxC)
-# (defaults 0.6 and 6 C: outdoor 18.5 -> 21.5, outdoor 35 -> 31.4); no outdoor temp (no location, failed or stale
-# fetch) = roomTempC alone. Set outdoorNudge 0 to pin the estimate to roomTempC (the owner override).
-# Every key is held inside its README range (roomTempC 10..40, outdoorNudge 0..1, outdoorNudgeMaxC 0..10); a room
-# temp outside is logged and clamped
-$indoorSetC = 26.0
-if ($null -ne $cfg.roomTempC) { try { $indoorSetC = [double]$cfg.roomTempC } catch {} }
-elseif ($null -ne $cfg.indoorSetpointC) { try { $indoorSetC = [double]$cfg.indoorSetpointC } catch {} }
-if ([double]::IsNaN($indoorSetC)) { $indoorSetC = 26.0 }
-$roomRaw = $indoorSetC
-# double literals: [math]::Min(1, 0.1) picks the int overload in PowerShell and returns 0
-$indoorSetC = [double][math]::Max(10.0, [math]::Min(40.0, [double]$indoorSetC))
-if ($roomRaw -ne $indoorSetC) { Write-Log ('roomTempC {0} C is outside 10..40: using {1} C' -f $roomRaw.ToString([cultureinfo]::InvariantCulture), $indoorSetC.ToString([cultureinfo]::InvariantCulture)) }
-$outNudge = [math]::Max(0.0, [math]::Min(1.0, [double](Get-CfgNum 'outdoorNudge' 0.6)))
-$outNudgeMaxC = [math]::Max(0.0, [math]::Min(10.0, [double](Get-CfgNum 'outdoorNudgeMaxC' 6.0)))
+# indoor estimate (v1.2.3; the owner is almost always indoors), derived from the Open-Meteo OUTDOOR temp, deterministic:
+#   indoor = clamp(min(outdoor + roomRiseC, roomTempC), 10, 40)
+# - cold outside: no heating, so the room sits roomRiseC (default 4 C, 0..10) above the outdoor temp (body, PC and sun
+#   heat in a closed room): outdoor 16 -> 20;
+# - hot outside: the AC holds the room at roomTempC (default 24 C, 10..40; the older key indoorSetpointC is read when
+#   roomTempC is missing): the warmest the room gets, so outdoor 30 or 35 -> 24;
+# - no outdoor temp (no location, a failed fetch, ambient.json missing, of another place, older than 2 h or dated more
+#   than 10 min ahead of the clock) = roomTempC alone (the warm
+#   end: more fan, never less, while the weather is unknown);
+# - a fixed room (the owner override): roomTempFixed on (Test-CfgOn: true, " true ", 1; missing = off) or the older
+#   outdoorNudge 0 = roomTempC always, the outdoor
+#   temp ignored. outdoorNudge > 0 and outdoorNudgeMaxC (1.0.2 to 1.2.2: a fixed roomTempC, default 26, nudged x0.6
+#   of the gap toward the outdoor temp, up to 6 C either way) are no longer read.
+# Hot days raise the floor only when roomTempC is above ambientBaseC: the estimate never exceeds roomTempC.
+# Every number is held inside its README range; a room temp outside is logged and clamped. Get-IndoorParams is the one
+# reader of these keys (tests/room.tests.ps1 loads it; app ReactiveStore.IndoorParams is its twin)
+function Get-IndoorParams($c) {
+    $room = 24.0; $raw = $null
+    if ($null -ne $c.roomTempC) { try { $room = [double]$c.roomTempC; $raw = $room } catch {} }
+    elseif ($null -ne $c.indoorSetpointC) { try { $room = [double]$c.indoorSetpointC; $raw = $room } catch {} }
+    if ([double]::IsNaN($room) -or [double]::IsInfinity($room)) { $room = 24.0; $raw = $null }
+    # double literals: [math]::Min(1, 0.1) picks the int overload in PowerShell and returns 0
+    $room = [double][math]::Max(10.0, [math]::Min(40.0, [double]$room))
+    $rise = 4.0
+    if ($null -ne $c.roomRiseC) { try { $rise = [double]$c.roomRiseC } catch {} }
+    if ([double]::IsNaN($rise) -or [double]::IsInfinity($rise)) { $rise = 4.0 }
+    $rise = [double][math]::Max(0.0, [math]::Min(10.0, [double]$rise))
+    $fixed = ($null -ne $c.roomTempFixed -and [bool](Test-CfgOn $c.roomTempFixed))
+    if (-not $fixed -and $null -ne $c.outdoorNudge) { try { $fixed = ([double]$c.outdoorNudge -eq 0) } catch {} }
+    return @{ room = $room; raw = $raw; rise = $rise; fixed = $fixed }
+}
+$ip0 = Get-IndoorParams $cfg
+$indoorSetC = [double]$ip0.room; $roomRiseC = [double]$ip0.rise; $roomFixed = [bool]$ip0.fixed
+if ($null -ne $ip0.raw -and [double]$ip0.raw -ne $indoorSetC) { Write-Log ('roomTempC {0} C is outside 10..40: using {1} C' -f ([double]$ip0.raw).ToString([cultureinfo]::InvariantCulture), $indoorSetC.ToString([cultureinfo]::InvariantCulture)) }
 # location (owner-selectable in the app): location { name, latitude, longitude }; flat latitude/longitude also read
 # no built-in location: until one is set nothing is fetched and the room-temp floor uses roomTempC alone
 $locName = $null; $locLat = 0.0; $locLon = 0.0; $locSet = $false
@@ -2781,7 +2811,7 @@ function Set-Ambient([double]$t, $h) {
         ($o | ConvertTo-Json) | Set-Content -LiteralPath $tmp -Encoding utf8
         Move-Item -LiteralPath $tmp -Destination $ambCachePath -Force
     } catch { Write-Log "ambient cache write failed: $($_.Exception.Message)" }
-    # the Open-Meteo OUTDOOR temp (it moves the Room (est.) estimate, x0.6 up to 6 C by default); humidity drives nothing, so it is not logged
+    # the Open-Meteo OUTDOOR temp (the Room (est.) estimate is derived from it: min(outdoor + roomRiseC, roomTempC)); humidity drives nothing, so it is not logged
     Write-Log ("ambient: outdoor={0:N1} C (Open-Meteo, {1}, {2},{3})" -f $t, $locName, $locLatQ.ToString($invC), $locLonQ.ToString($invC))
 }
 function Read-AmbientCache {
@@ -2789,9 +2819,13 @@ function Read-AmbientCache {
         if (-not (Test-Path -LiteralPath $ambCachePath)) { return }
         $c = Get-Content -LiteralPath $ambCachePath -Raw | ConvertFrom-Json
         if ($null -eq $c.tempC -or -not $c.at) { return }
+        if ([double]::IsNaN([double]$c.tempC) -or [double]::IsInfinity([double]$c.tempC)) { return }
         # a cache of another location is not this room
         if ($null -eq $c.latitude -or $null -eq $c.longitude -or [math]::Abs([double]$c.latitude - $locLatQ) -gt 0.011 -or [math]::Abs([double]$c.longitude - $locLonQ) -gt 0.011) { return }
-        $at = if ($c.at -is [datetime]) { $c.at } else { [datetime]::Parse([string]$c.at, $invC, [System.Globalization.DateTimeStyles]::RoundtripKind) }
+        # 'at' as the app's ReadAmbient reads it (AssumeLocal): an offset or a Z = that instant; no offset = local time
+        # (Set-Ambient always writes an offset; a no-offset 'at' is a hand-edited or another tool's file)
+        $at = if ($c.at -is [datetime]) { $c.at } else { [datetime]::Parse([string]$c.at, $invC, [System.Globalization.DateTimeStyles]::AssumeLocal) }
+        if ($at.Kind -eq [DateTimeKind]::Unspecified) { $at = [datetime]::SpecifyKind($at, [DateTimeKind]::Local) }
         $script:amb = @{ tempC = [double]$c.tempC; humidity = $c.humidity; at = $at.ToLocalTime() }
     } catch { Write-Log "ambient cache unreadable: $($_.Exception.Message)" }
 }
@@ -2830,9 +2864,10 @@ function Update-Ambient {
     $script:ambNextAt = $now.AddSeconds($ambEvery)
     try { Start-AmbientFetch } catch { Set-AmbientFail $_.Exception.Message }
 }
-# the indoor estimate (the room-temp floor and, v1.2.2, the thermal health check read the same one): room = roomTempC
-# moved by the fresh outdoor temp; known = ambientEnabled and an outdoor temp at most 2 h old (else room = roomTempC
-# alone and why says what is missing)
+# the indoor estimate (the room-temp floor and, v1.2.2, the thermal health check read the same one; v1.2.3 formula
+# above): room = min(outdoor + roomRiseC, roomTempC) held in 10..40 from a fresh outdoor temp, roomTempC with a fixed
+# room or no fresh outdoor temp; known = ambientEnabled and an outdoor temp at most 2 h old and at most 10 min ahead
+# (else why says what is missing); basis = how the value was reached (the log's ambient= note)
 function Get-IndoorEstimate([datetime]$now) {
     $a = $script:amb
     $out = $null; $outNote = 'outdoor unknown'; $why = ''
@@ -2840,18 +2875,27 @@ function Get-IndoorEstimate([datetime]$now) {
     elseif ($a -and $null -ne $a.tempC) {
         $age = ($now - $a.at).TotalSeconds
         if ($age -gt $ambStaleSec) { $outNote = 'outdoor stale {0} min' -f [int]($age / 60); $why = ('the outdoor temp is {0} min old' -f [int]($age / 60)) }
+        # dated more than 10 min ahead of the clock (the clock was set back): not trusted, as the app's ReadAmbient
+        elseif ($age -lt -600) { $outNote = 'outdoor dated {0} min ahead' -f [int](-$age / 60); $why = ('the outdoor temp is dated {0} min ahead of the clock' -f [int](-$age / 60)) }
         else { $out = [double]$a.tempC; $outNote = 'outdoor ' + $out.ToString('0.0', $invC) + 'C' }
     } else { $why = 'no outdoor temp: no location set, or not fetched yet' }
-    $nudge = 0.0
-    if ($null -ne $out) { $nudge = [math]::Max(-$outNudgeMaxC, [math]::Min($outNudgeMaxC, ($out - $indoorSetC) * $outNudge)) }
-    return @{ room = [math]::Round($indoorSetC + $nudge, 1); known = ($ambOn -and $null -ne $out); nudge = $nudge; outNote = $outNote; why = $why }
+    $rs = $indoorSetC.ToString('0.0', $invC)
+    if ($roomFixed) { $room = $indoorSetC; $basis = 'fixed roomTempC {0}C, {1} not used' -f $rs, $outNote }
+    elseif ($null -eq $out) { $room = $indoorSetC; $basis = 'roomTempC {0}C, {1}' -f $rs, $outNote }
+    else {
+        $warm = $out + $roomRiseC
+        $room = [math]::Max(10.0, [math]::Min(40.0, [math]::Min($warm, $indoorSetC)))
+        $basis = $(if ($warm -le $indoorSetC) { '{0} +{1}C unheated, under the AC cap {2}C' -f $outNote, $roomRiseC.ToString('0.0', $invC), $rs }
+            else { '{0} +{1}C would be {2}C, the AC holds roomTempC {3}C' -f $outNote, $roomRiseC.ToString('0.0', $invC), $warm.ToString('0.0', $invC), $rs })
+    }
+    return @{ room = [math]::Round([double]$room, 1); known = ($ambOn -and $null -ne $out); out = $out; outNote = $outNote; why = $why; basis = $basis }
 }
 function Get-AmbientFloor([datetime]$now) {
     # returns @{ floor = effective minRpm; note = why }
     if (-not $ambOn) { return @{ floor = $minRpm; note = 'off' } }
     $ie = Get-IndoorEstimate $now
-    $room = [double]$ie.room; $nudge = [double]$ie.nudge; $outNote = $ie.outNote
-    $src = 'indoor {0}C (room {1}C, {2} moves it {3}C)' -f $room.ToString('0.0', $invC), $indoorSetC.ToString('0.0', $invC), $outNote, $nudge.ToString('+0.0;-0.0;0.0', $invC)
+    $room = [double]$ie.room
+    $src = 'indoor {0}C ({1})' -f $room.ToString('0.0', $invC), $ie.basis
     if ($room -le $ambBase) { return @{ floor = $minRpm; note = ('{0} <= {1}C +0' -f $src, $ambBase) } }
     $add = [int]([math]::Round($ambPerC * ($room - $ambBase) / 100.0, [MidpointRounding]::AwayFromZero) * 100)
     $f = [int][math]::Min($maxRpm, $minRpm + $add)
@@ -2968,9 +3012,10 @@ $tgtDownStep = [int][math]::Max(100, (Get-CfgNum 'targetDownStepRpm' 100))
 # every poll and never steps up while the temp is falling, so no error piles up while the fan sits at a bound)
 $tgtDownEvery = [math]::Max(3.0, [math]::Min(120.0, [double](Get-CfgNum 'targetDownEverySec' 15)))
 $script:tgtPrevErr = $null; $script:tgtDownAt = [datetime]::MinValue
-Write-Log ("mode: {0}{1}; ambient floor uses the indoor estimate (room {2} C, the outdoor temp moves it x{3} of the gap, up to {4} C)" -f $(if ($tmode) { 'target' } else { 'curve' }),
+Write-Log ("mode: {0}{1}; ambient floor uses the indoor estimate ({2})" -f $(if ($tmode) { 'target' } else { 'curve' }),
     $(if ($tmode) { " (cpu {0} C, gpu {1} C, margin {2} C, +{3} rpm/C up to +{4} while above and rising, -{5} rpm every {6} s below by the margin; the curve is the floor)" -f $cpuTargetC, $gpuTargetC, $tgtMargin, $tgtGain, $tgtMaxStep, $tgtDownStep, $tgtDownEvery } else { '' }),
-    $indoorSetC, $outNudge, $outNudgeMaxC)
+    $(if ($roomFixed) { 'fixed room {0} C: roomTempFixed true or outdoorNudge 0, the outdoor temp is not used' -f $indoorSetC.ToString($invC) }
+      else { 'min(outdoor + {0} C, roomTempC {1} C), roomTempC alone with no fresh outdoor temp' -f $roomRiseC.ToString($invC), $indoorSetC.ToString($invC) }))
 
 # -Calibrate: the fan from maxRpm down to minRpm of the backend in 5 levels, each held calibrateHoldSec (default 60 s),
 # the steady max(cpu, gpu) temp logged per level. A temp at or above calibrateMaxC (default 90) aborts at once; the fan
