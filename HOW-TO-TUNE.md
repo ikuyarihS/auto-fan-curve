@@ -291,6 +291,24 @@ short burst (an X3D CPU's 5 to 10 °C jumps for a few seconds) keeps both means 
 again against the new targets. The hard ceiling still beats every trim. A held fan (`--pin`) never runs under 20% or under the header's own `minPct`. With no temp readable at
 all the hard ceiling runs every driven fan at 100% and the laptop fan at `maxRpm`, every poll.
 
+When the hard ceiling fires and lets go (v1.2.4): a temp at or over its limit (CPU `hardCeilingC`, GPU `gpuCeilingC`)
+fires it only when it holds for 2 polls in a row (6 s at the default 3 s `intervalSec`) or when its average over the last
+`avgSamples` polls (at least 2) is at or over the limit. One raw reading over the limit between normal ones (a 3 s CPU
+spike, 67 -> 91 -> 68 C) no longer runs every fan at full speed; a real overheat still fires within 2 polls. The CPU
+temp lost for 2 polls, or no temp at all, fires it as before. A poll with no reading for a temp (null) neither counts as
+over its limit nor resets its run: CPU 90, no reading, 90 fires on the second 90. The release line is as before (both
+temps `ceilingReleaseC`, 5 C, under their limits; while the ceiling holds, one poll with no reading for a temp counts as that temp's last reading since the ceiling fired, so one lost poll during a real overheat keeps it on; a temp with no reading for 2 polls in a row, or not read at all since it fired, such as a GPU lost for good or never read, does not hold it, and the CPU lost for 2 polls fires the sensor-loss ceiling instead), but the average trigger keeps the ceiling on while a temp's average
+over the last `avgSamples` polls is still at or over its limit: it can release a poll or two after the raw temps drop
+under the release line (at most `avgSamples` - 1 polls, 3 with the default 4; 1.2.3 released on the first poll under
+it). On every release, also after a sensor-loss ceiling (no temp at all, or the CPU temp lost), each fan drops straight
+back to the speed it runs without the ceiling: the curve with
+boost, room floor, a pin and the ramp-down or easing state carried on under the ceiling, poll by poll the same as if the
+ceiling had never fired. Only the full speed the ceiling forced is dropped at once; from there the normal ramp-down
+applies (`rampDownStep` per `rampDownEverySec` on the laptop, `stepDownPct` a poll per header). 1.2.3 fired on one
+reading and then ramped down from 5000 rpm (on the laptop, rampDownStep 200 rpm per 15 s: about 3.5 min) or eased down from 100% (2% a poll).
+The log says `ceiling: CPU 90.0 C at or over 85 C for 2 polls in a row` (or `CPU average 87.0 C at or over 85 C`), and
+on the laptop the release poll `ramp=ceiling released: 5000 -> N` (N = the rpm it runs without the ceiling).
+
 How to read it: `thermal-log.csv` (one row every 10 s) opens in Excel; the `fans` column holds per fan
 `name=percent/rpm/source temp/trim`. The last two columns (v1.2.2) are the CPU clocks: `cpuMHz` (the average effective
 core clock) and `cpuMaxMHz` (the fastest core in the sample); a boost shows as `cpuMaxMHz` near the CPU's rated boost
@@ -402,7 +420,7 @@ clamps to on its own; "suggested" = my advice only, nothing enforces it.
 | Key | What it does | Default | Safe range | Symptom it fixes |
 |---|---|---|---|---|
 | `intervalSec` | seconds between two polls | 3 | app: 1..30 | reacts too slowly (lower) or log too busy (raise) |
-| `avgSamples` | readings averaged into the temp the curve reads | 4 | app: 1..10 | fan follows every spike (raise), reacts late (lower) |
+| `avgSamples` | readings averaged into the temp the curve reads (v1.2.4: also the hard ceiling's average, at least 2) | 4 | app: 1..10 | fan follows every spike (raise), reacts late (lower) |
 | `hysteresisC` | on the way down the last curve step holds until the temp is this many C lower | 3 | app: 0..10 | fan hunting up and down around one temp (raise) |
 | `hysteresisHoldSec` | the hysteresis hold lasts at most this long, then the curve value at the temp is followed | 60 | script: 0..600 | fan stays high too long after load (lower) |
 | `verifyEveryLoops` | razer only: every Nth poll the fan is read back and rewritten when it is not in manual mode at the set rpm (log `(re-assert)`); on lhm it has no effect on outside writes (it compares only the value the script set) | 5 | app: 1..50 | razer: another tool keeps taking the fan (lower); lhm: none, fix GCC's fan profile (section 2) |

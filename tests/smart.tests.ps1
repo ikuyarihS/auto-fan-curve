@@ -91,13 +91,14 @@ try {
     Test-That ($r.log -match 'profile: Balanced -> Cool \(default' -and $r.status.profile -eq 'Cool') "reload: an edited default profile applies within a poll (got $($r.status.profile))"
 
     # 4 pins and the hard ceiling: a pinned fan holds its percent; CPU at the ceiling runs every fan at 100% over the pin
+    # (v1.2.4: at or over it on 2 polls in a row)
     $d = New-Case 'pins'
-    $t = @(New-Temps 4 60 50) + @([ordered]@{ cpu = 86; gpu = 50; board = 40 })
+    $t = @(New-Temps 4 60 50) + @(New-Temps 2 86 50)
     $r = Invoke-Hdr $d (New-Fixture $d $t @{ control = @(@{ poll = 1; json = @{ pins = @{ 'System Fan #1' = 60 }; learning = $false } }) })
     $cs = Get-Sets $r.log 'System Fan #1'
     Test-That ($cs -contains 60 -and $cs[-1] -eq 100 -and (Get-Sets $r.log 'CPU Optional Fan')[-1] -eq 100) "pins: System Fan #1 pinned at 60%, then 100% at CPU 86 C (sets $($cs -join ','))"
     $cr = Get-Row $r.status 'System Fan #1'
-    Test-That ($cr.held -eq 'ceiling' -and $cr.heldWhy -match '^hard ceiling \(CPU 86\.0 C at or over 85 C\): run at 100%' -and $r.auto.ceiling.active -eq $true) "pins: status says why (got $($cr.held): $($cr.heldWhy))"
+    Test-That ($cr.held -eq 'ceiling' -and $cr.heldWhy -match '^hard ceiling \(CPU 86\.0 C at or over 85 C for 2 polls in a row\): run at 100%' -and $r.auto.ceiling.active -eq $true) "pins: status says why (got $($cr.held): $($cr.heldWhy))"
     $d = New-Case 'pinheld'
     $r = Invoke-Hdr $d (New-Fixture $d (New-Temps 3 60 50) @{ control = @(@{ poll = 0; json = @{ pins = @{ 'System Fan #1' = 60; 'CPU Optional Fan' = 5 }; learning = $false } }) })
     $cr = Get-Row $r.status 'System Fan #1'; $rr = Get-Row $r.status 'CPU Optional Fan'
@@ -110,9 +111,9 @@ try {
     Test-That ($r.log -match 'ceiling: sensor loss: no CPU temp for 2 polls' -and (Get-Sets $r.log 'System Fan #1')[-1] -eq 100) "loss: 2 polls with no CPU temp -> every fan 100% (sets $((Get-Sets $r.log 'System Fan #1') -join ','))"
     # GPU ceiling, and a pump opted in with pumpFixedPct runs at 100% under the ceiling
     $d = New-Case 'gpuceil' @{ headers = @(@{ match = 'System Fan #4 / Pump'; role = 'pump'; pumpFixedPct = 70 }) }
-    $t = @(New-Temps 2 60 50) + @([ordered]@{ cpu = 60; gpu = 88; board = 40 })
+    $t = @(New-Temps 2 60 50) + @(New-Temps 2 60 88)
     $r = Invoke-Hdr $d (New-Fixture $d $t @{ control = $noLearn })
-    Test-That ($r.log -match 'ceiling: GPU 88\.0 C at or over 87 C' -and (Get-Sets $r.log 'System Fan #4 / Pump') -join ',' -eq '70,100') "gpuceil: GPU 88 C -> ceiling; the opted-in pump 70% -> 100% (pump sets $((Get-Sets $r.log 'System Fan #4 / Pump') -join ','))"
+    Test-That ($r.log -match 'ceiling: GPU 88\.0 C at or over 87 C' -and (Get-Sets $r.log 'System Fan #4 / Pump') -join ',' -eq '70,100') "gpuceil: GPU 88 C on 2 polls -> ceiling; the opted-in pump 70% -> 100% (pump sets $((Get-Sets $r.log 'System Fan #4 / Pump') -join ','))"
 
     # 5 learning: over target -> the trim rises to the profile's limit; under target -> it falls; off -> none
     $d = New-Case 'learnup'
@@ -297,8 +298,9 @@ try {
     # 11b (rt gate 1) an auto rule process the wildcard parser refuses (unbalanced [) never stops the poll: it is matched
     # as plain text, logged; the fans are written every poll, the ceiling still runs
     $d = New-Case 'wild' @{ autoProfile = [pscustomobject]@{ rules = @([pscustomobject]@{ profile = 'Game'; processes = @('MyGame[x64') }) } }
-    $wl = @(@{ processes = @('explorer') }, @{ processes = @('explorer') }, @{ processes = @('MyGame[x64.exe') }, @{ processes = @('MyGame[x64.exe') })
-    $r = Invoke-Hdr $d (New-Fixture $d @([ordered]@{ cpu = 60; gpu = 50; board = 40 }, [ordered]@{ cpu = 60; gpu = 50; board = 40 }, [ordered]@{ cpu = 60; gpu = 50; board = 40 }, [ordered]@{ cpu = 90; gpu = 50; board = 40 }) @{ load = $wl; control = $noLearn })
+    # (v1.2.4: CPU 90 C on the last 2 polls, the ceiling fires on 2 polls in a row)
+    $wl = @(@{ processes = @('explorer') }, @{ processes = @('explorer') }, @{ processes = @('MyGame[x64.exe') }, @{ processes = @('MyGame[x64.exe') }, @{ processes = @('MyGame[x64.exe') })
+    $r = Invoke-Hdr $d (New-Fixture $d @([ordered]@{ cpu = 60; gpu = 50; board = 40 }, [ordered]@{ cpu = 60; gpu = 50; board = 40 }, [ordered]@{ cpu = 60; gpu = 50; board = 40 }, [ordered]@{ cpu = 90; gpu = 50; board = 40 }, [ordered]@{ cpu = 90; gpu = 50; board = 40 }) @{ load = $wl; control = $noLearn })
     $rs = Get-Sets $r.log 'CPU Optional Fan'
     Test-That ($r.log -notmatch 'error:' -and $rs.Count -ge 3 -and $rs[-1] -eq 100) "wild: no poll error, the radiator is written each poll and the ceiling still runs (got $($rs -join ','))"
     Test-That ($r.log -match 'auto rule process MyGame\[x64 is not a valid wildcard' -and $r.log -match 'profile: Balanced -> Game \(auto: MyGame\[x64\.exe is running\)') 'wild: the bad pattern is logged and matched as plain text (Game while MyGame[x64 runs)'

@@ -342,10 +342,16 @@ returns. The built-in Game rule (Settings > Profiles > Games) lists `PathOfExile
 the hotkey Ctrl+Alt+F (the next profile, pinned; a balloon says which) or `FanCurveApp.exe --profile <name>`.
 The card and `fan-auto.json` always say what runs and why ("auto: cs2.exe is running", "pinned", "default").
 
-**Hard ceiling.** CPU at or over `hardCeilingC` (85 °C), GPU at or over `gpuCeilingC` (87 °C), the CPU temp lost for
-2 polls after it was seen, or no temp at all: every driven fan (and a held pump) runs at full speed (the laptop fan at
-`maxRpm`, every poll, also with no temp readable at all), whatever the profile, a pin or learning says, until both
-temps are 5 °C under (`ceilingReleaseC`). It is logged and shown in red.
+**Hard ceiling.** CPU at or over `hardCeilingC` (85 °C) or GPU at or over `gpuCeilingC` (87 °C) for 2 polls in a row,
+or averaged over the last `avgSamples` polls (at least 2), the CPU temp lost for 2 polls after it was seen, or no temp
+at all: every driven fan (and a held pump) runs at full speed (the laptop fan at `maxRpm`, every poll, also with no
+temp readable at all), whatever the profile, a pin or learning says, until both temps are 5 °C under
+(`ceilingReleaseC`) and neither average is still at or over its limit. While it holds, one poll with no reading for a
+temp counts as that temp's last reading since the ceiling fired; a temp with no reading for 2 polls in a row, or not
+read since the ceiling fired (a GPU never read), does not hold it. One raw reading over the limit (a 3 s spike)
+does not fire it, and a poll with no reading for a temp neither counts as over nor resets its run (v1.2.4). On every
+release, also after a sensor loss, each fan drops straight back to the speed it runs without the ceiling, then the
+normal ramp-down. It is logged and shown in red.
 
 **Learning (adjust on the fly).** Every `thermalLogEverySec` the fan task appends one row to `thermal-log.csv` beside
 fan-curve.json (time, profile, ceiling, CPU and GPU temp, CPU power, GPU load, then per fan: percent or rpm, rpm read,
@@ -555,6 +561,18 @@ LibreHardwareMonitor once the CPU temp driver is installed.
 
 ## Changelog
 
+- 1.2.4: the hard ceiling ignores one-poll spikes and drops back on release. A temp at or over its limit fires it only
+  when it holds for 2 polls in a row (6 s at 3 s polls) or its average over the last avgSamples polls (at least 2)
+  reaches the limit; 1.2.3 fired on one raw reading (a laptop CPU 67 -> 91 -> 68 C ran the fan at 5000 rpm). A poll
+  with no reading for a temp neither counts as over nor resets its run (90, none, 90 fires on the second 90). While the ceiling holds, one poll with no reading for a
+  temp counts as its last reading since the ceiling fired, so one lost poll during a real overheat keeps full speed
+  (1.2.3 logged a release there and kept the fan up only through its slow ramp-down); a temp with no reading for 2 polls in a row, or not read since the ceiling fired, does not
+  hold it (a GPU lost for good or never read keeps the ceiling on only while its average still has a reading at or over the limit). Sensor loss and the release line (both temps ceilingReleaseC under) are unchanged, but while a temp's average is still at
+  or over its limit the ceiling holds, so it can release a poll or two later than 1.2.3 (at most avgSamples - 1 polls).
+  On every release, also after a sensor-loss ceiling (1.2.3 held 5000 rpm there and ramped down), each fan drops straight back to the
+  rpm or percent it runs without the ceiling (the laptop: the curve, not a ramp-down of 200 rpm per 15 s, its rampDownStep, from 5000 for
+  about 3.5 min; per header: the curve, not easing 2% a poll from 100%), then the normal ramp-down. No config change:
+  replace the app and fan-curve.ps1, then turn the task off and on once.
 - 1.2.3: the indoor (room) temp is derived from the outdoor temp. 1.2.2 used a fixed roomTempC (default 26 C) nudged
   toward the outdoor temp by 0.6 of the gap, at most 6 C either way (with the defaults 20 to 32 C; 16 C outside gave
   20 C); 1.2.3 makes it outdoor + roomRiseC (new, 4 C), capped at roomTempC, now the AC temp (default 24 C, was 26 C).

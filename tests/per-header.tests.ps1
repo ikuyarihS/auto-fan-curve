@@ -54,9 +54,11 @@ try {
     Test-That ($r.log -notmatch 'mock: default System Fan #4') 'pc: the pump never gets SetDefault either'
     $radSets = Get-Sets $r.log 'CPU Optional Fan'
     Test-That ($radSets.Count -ge 2 -and $radSets[0] -eq 39) "pc: radiator first write 39% at CPU 65 C (curve 40@35 .. 70@40; got $($radSets -join ','))"
-    # v1.2.0 hard ceiling (hardCeilingC, default 85 C): CPU 88 C runs every driven fan at 100% at once, whatever the curve;
-    # released at 80 C (5 C under), then the fan eases down stepDownPct a poll
-    Test-That (($radSets -join ',') -eq '39,100,98,96' -and $r.log -match 'ceiling: CPU 88\.0 C at or over 85 C' -and $r.log -match 'ceiling: released') "pc: CPU 88 C -> radiator 100% at once (hard ceiling 85 C), released at 60 C, eases down 2% a poll (got $($radSets -join ','))"
+    # v1.2.0 hard ceiling (hardCeilingC, default 85 C): CPU 88 C runs every driven fan at 100%, whatever the curve;
+    # released at 80 C (5 C under). v1.2.4: it fires on the second 88 C poll in a row (the first follows the curve, 44%),
+    # and on release the fan drops straight back to its curve (51%, the percent it runs without the ceiling), then eases
+    # down stepDownPct a poll as usual (1.2.3: 39,100,98,96, easing from 100%)
+    Test-That (($radSets -join ',') -eq '39,44,100,51,49' -and $r.log -match 'ceiling: CPU 88\.0 C at or over 85 C for 2 polls in a row' -and $r.log -match 'ceiling: released') "pc: CPU 88 C on 2 polls -> radiator 100% on the second (hard ceiling 85 C), released at 60 C straight back to its curve 51%, then eases down 2% a poll (got $($radSets -join ','))"
     # with the ceiling raised past 88 C the 1.1 behaviour holds: the radiator ramps through the EMA, no jump to 100
     $rEma = Invoke-Sim 'pc-ema' 'it8689e-idle-load.json' @{ hardCeilingC = 95 }
     $emaSets = Get-Sets $rEma.log 'CPU Optional Fan'

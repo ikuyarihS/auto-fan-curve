@@ -1050,7 +1050,13 @@ function Invoke-Headers($cpu, $gpu, [bool]$verify) {
         if (-not (Test-HeaderAllowed $h)) { $h.mode = 'off'; $h.note = 'not in lhmControls: the board keeps it'; Restore-Header $h; continue }
         if (-not $h.seen) { $h.mode = 'empty'; $h.note = 'never spun: not written'; continue }
         if (-not $h.ctl) { $h.mode = 'read-only'; $h.note = 'no fan control on this header'; continue }
-        $pct = Step-HeaderPct $h.st $h.raw $s
+        # v1.2.4: under the ceiling the curve goes on from the percent it would set without it (st.ceilPct, kept below),
+        # never from the 100% the ceiling forced: released, the fan drops straight back to its curve, no easing from 100%
+        if ($null -ne $h.st.ceilPct) { $h.st.pct = $h.st.ceilPct; $h.st.ceilPct = $null }
+        # no source temp while the ceiling holds (100% either way): the curve percent stays the last one it had, not its
+        # max, so a release after a sensor loss drops straight back to the curve too
+        if ($script:ceil -and $null -eq $h.raw -and $null -ne $h.st.pct) { $pct = [int]$h.st.pct }
+        else { $pct = Step-HeaderPct $h.st $h.raw $s }
         if ($null -eq $h.raw) { $h.note = 'no source temp: max' }
         # a written fan that stops (0 rpm two polls in a row) runs at its max: a stall is never left at a low percent
         if ($h.written -and $null -ne $h.rpm -and $h.rpm -le 0) { $h.zeroRun++ } else { $h.zeroRun = 0 }
@@ -1064,7 +1070,8 @@ function Invoke-Headers($cpu, $gpu, [bool]$verify) {
             $pct = [int][math]::Min(100, [math]::Max([int]$pin, $pinLo)); $h.st.pct = $pct; $h.st.why = 'pinned'
             $h.note = $(if ($pct -gt [int]$pin) { 'pinned at {0}% in the app, held at the fan''s min {1}%' -f $pin, $pct } else { 'pinned at {0}% in the app' -f $pct })
         }
-        if ($script:ceil) { $pct = 100; $h.st.pct = 100; $h.st.why = 'ceiling'; $h.note = ('hard ceiling ({0}): 100%' -f $script:ceilWhy) }
+        if ($script:ceil) { $h.st.ceilPct = $h.st.pct; $pct = 100; $h.st.pct = 100; $h.st.why = 'ceiling'; $h.note = ('hard ceiling ({0}): 100%' -f $script:ceilWhy) }
+        elseif ($script:ceilReleased -and -not $h.note) { $h.note = ('ceiling released: straight back to {0}%' -f $pct) }
         # the learner: not while pinned, at the ceiling, stalled or with no source temp; its load bin is the CPU package W
         # for a fan with a CPU source, else the GPU load
         if ($null -ne $h.raw -and [string]$h.st.why -notin @('pinned', 'ceiling', 'stalled') -and (Test-LearnOn)) {
@@ -1193,8 +1200,10 @@ function Write-HeaderStatus($tm) {
 # the app, the tray, the hotkey and FanCurveApp --profile), else the first "autoProfile" rule that matches (a listed game
 # process runs, or GPU load at or over gpuLoadPct for loadSec; held holdSec after it ends), else fan-curve.json "profile"
 # (default Balanced = the fans' own curves). Over everything: the hard ceiling (CPU >= hardCeilingC, default 85 C, GPU >=
-# gpuCeilingC, default 87 C, or no CPU temp for 2 polls in a row): every driven fan at 100% and the laptop fan at maxRpm,
-# whatever the profile, a pin or the learning says, held until both temps are ceilingReleaseC (5 C) under their limits.
+# gpuCeilingC, default 87 C, on 2 polls in a row or averaged over avgSamples polls (v1.2.4; one raw spike does not), or
+# no CPU temp for 2 polls in a row): every driven fan at 100% and the laptop fan at maxRpm, whatever the profile, a pin
+# or the learning says, held until both temps are ceilingReleaseC (5 C) under their limits; then each fan drops straight
+# back to the speed it runs without the ceiling (v1.2.4), not a ramp-down from full speed.
 $script:ctlPath = Join-Path $cfgDir 'fan-control.json'
 $script:learnPath = Join-Path $cfgDir 'fan-learn.json'
 $script:autoPath = Join-Path $cfgDir 'fan-auto.json'
@@ -1451,24 +1460,64 @@ function Select-Profile($now) {
 }
 
 # the hard ceiling: over every profile, pin and trim
-$script:ceil = $false; $script:ceilWhy = ''; $script:cpuSeen = $false; $script:cpuNullRun = 0
+$script:ceil = $false; $script:ceilWhy = ''; $script:cpuSeen = $false; $script:cpuNullRun = 0; $script:gpuNullRun = 0
+# v1.2.4: a temp at or over its limit fires the ceiling only when it holds for 2 polls in a row (6 s at 3 s polls) or its
+# average over the last avgSamples polls (at least 2) is at or over the limit: one raw 3 s spike (a laptop CPU 67 -> 91
+# -> 68 C) no longer runs every fan at full speed. Kept per limit: the run of polls at or over it and the last readings
+$script:ceilCpuOver = 0; $script:ceilGpuOver = 0; $script:ceilCpuHist = New-Object System.Collections.Generic.List[object]; $script:ceilGpuHist = New-Object System.Collections.Generic.List[object]
+# ceilReleased: true on the poll the ceiling released; ceilShadow: the laptop (single-curve) rpm the ramp would hold
+# without the ceiling, kept while it holds (the main loop)
+$script:ceilReleased = $false; $script:ceilShadow = $null
+# v1.2.4: the last real CPU and GPU reading of this ceiling episode (from the poll it fired on), $null for a sensor not
+# read since: while the ceiling holds, one poll with no reading counts as that last reading for the release (one lost poll
+# during a real overheat never releases it); a sensor with no reading for 2 polls in a row (lost: the CPU then fires the
+# sensor-loss ceiling) or never read in the episode (a GPU never read) does not block the release
+$script:ceilCpuLast = $null; $script:ceilGpuLast = $null
+# the average of the non-null readings of the last avgSamples polls (at least 2), $null when none; adds this poll's reading
+function Add-CeilReading($hist, $v) {
+    $n = 4; try { $n = [int]$cfg.avgSamples } catch {}
+    $n = [math]::Max(2, $n)
+    if ($null -ne $v) { $hist.Add([double]$v) } else { $hist.Add($null) }
+    while ($hist.Count -gt $n) { $hist.RemoveAt(0) }
+    $vs = @($hist | Where-Object { $null -ne $_ })
+    if ($vs.Count -eq 0) { return $null }
+    return [double](($vs | Measure-Object -Average).Average)
+}
+# one limit: the trigger text when this poll's reading and the one before are both at or over it, or the average is
+function Get-CeilTrig([string]$what, $v, $avg, [int]$run, [double]$lim) {
+    $ls = $lim.ToString('0.#', $invC)
+    if ($null -ne $v -and $run -ge 2) { return ('{0} {1} C at or over {2} C for {3} polls in a row' -f $what, ([double]$v).ToString('0.0', $invC), $ls, $run) }
+    if ($null -ne $avg -and [double]$avg -ge $lim) { return ('{0} average {1} C at or over {2} C' -f $what, ([double]$avg).ToString('0.0', $invC), $ls) }
+    return ''
+}
 function Update-Ceiling($cpu, $gpu) {
     if ($null -ne $cpu) { $script:cpuSeen = $true; $script:cpuNullRun = 0 } else { $script:cpuNullRun++ }
-    $trig = ''
-    if ($null -ne $cpu -and [double]$cpu -ge $script:ceilC) { $trig = ('CPU {0} C at or over {1} C' -f ([double]$cpu).ToString('0.0', $invC), $script:ceilC.ToString('0.#', $invC)) }
-    elseif ($null -ne $gpu -and [double]$gpu -ge $script:gpuCeilC) { $trig = ('GPU {0} C at or over {1} C' -f ([double]$gpu).ToString('0.0', $invC), $script:gpuCeilC.ToString('0.#', $invC)) }
-    elseif ($script:cpuSeen -and $script:cpuNullRun -ge 2) { $trig = ('sensor loss: no CPU temp for {0} polls' -f $script:cpuNullRun) }
-    elseif ($null -eq $cpu -and $null -eq $gpu) { $trig = 'sensor loss: no temperature' }
+    if ($null -ne $gpu) { $script:gpuNullRun = 0 } else { $script:gpuNullRun++ }
+    # v1.2.4: a null reading neither counts as over the limit nor resets the run (90, null, 90 fires on the second 90)
+    if ($null -ne $cpu) { if ([double]$cpu -ge $script:ceilC) { $script:ceilCpuOver++ } else { $script:ceilCpuOver = 0 } }
+    if ($null -ne $gpu) { if ([double]$gpu -ge $script:gpuCeilC) { $script:ceilGpuOver++ } else { $script:ceilGpuOver = 0 } }
+    $cAvg = Add-CeilReading $script:ceilCpuHist $cpu
+    $gAvg = Add-CeilReading $script:ceilGpuHist $gpu
+    $script:ceilReleased = $false
+    $trig = Get-CeilTrig 'CPU' $cpu $cAvg $script:ceilCpuOver $script:ceilC
+    if (-not $trig) { $trig = Get-CeilTrig 'GPU' $gpu $gAvg $script:ceilGpuOver $script:gpuCeilC }
+    # the sensor-loss triggers as before (no reading has no spike to ride out)
+    if (-not $trig -and $script:cpuSeen -and $script:cpuNullRun -ge 2) { $trig = ('sensor loss: no CPU temp for {0} polls' -f $script:cpuNullRun) }
+    elseif (-not $trig -and $null -eq $cpu -and $null -eq $gpu) { $trig = 'sensor loss: no temperature' }
     $why = $trig
     if (-not $why -and $script:ceil) {
-        $cOk = ($null -eq $cpu -or [double]$cpu -lt $script:ceilC - $script:ceilRelC)
-        $gOk = ($null -eq $gpu -or [double]$gpu -lt $script:gpuCeilC - $script:ceilRelC)
+        $cv = $(if ($null -ne $cpu) { $cpu } elseif ($script:cpuNullRun -lt 2) { $script:ceilCpuLast }); $gv = $(if ($null -ne $gpu) { $gpu } elseif ($script:gpuNullRun -lt 2) { $script:ceilGpuLast })
+        $cOk = ($null -eq $cv -or [double]$cv -lt $script:ceilC - $script:ceilRelC)
+        $gOk = ($null -eq $gv -or [double]$gv -lt $script:gpuCeilC - $script:ceilRelC)
         if (-not ($cOk -and $gOk)) { $why = $script:ceilWhy }
     }
     if ($why -and -not $script:ceil) { Write-Log ('ceiling: {0}: every driven fan at full speed (profile, pins and learning set aside)' -f $why) }
-    elseif (-not $why -and $script:ceil) { Write-Log ('ceiling: released (temps {0} C under the limits); back to profile {1}' -f $script:ceilRelC.ToString('0.#', $invC), $script:profName) }
+    elseif (-not $why -and $script:ceil) { Write-Log ('ceiling: released (temps {0} C under the limits); back to profile {1}, the fans straight back to their curve' -f $script:ceilRelC.ToString('0.#', $invC), $script:profName); $script:ceilReleased = $true }
     $script:ceil = [bool]$why
     if ($why) { $script:ceilWhy = $why }
+    # the episode's last real readings: kept from the poll the ceiling fires on, cleared when it is off
+    if (-not $script:ceil) { $script:ceilCpuLast = $null; $script:ceilGpuLast = $null }
+    else { if ($null -ne $cpu) { $script:ceilCpuLast = [double]$cpu }; if ($null -ne $gpu) { $script:ceilGpuLast = [double]$gpu } }
 }
 
 # learned state (fan-learn.json): trims per profile and fan (percent added to the profile's curve), the sensitivity table
@@ -1602,7 +1651,7 @@ function Get-SensGain([string]$fan, $load, [double]$pct) {
 # down into the next overshoot. The floor relaxes 1% after 30 min (learnFloorSec) in which every 30 s mean stayed 2 C or
 # more under the target (learnQuietC), and is cleared after 10 min (learnIdleSec) in which every one stayed 6 C or more
 # under it (learnIdleC: an idle PC goes quiet again). A burst whose 30 s mean stays under the target changes nothing. The hard
-# ceiling stays the instant guard (every fan at full speed at hardCeilingC); a profile switch reads the window again
+# ceiling stays the guard (every fan at full speed at hardCeilingC for 2 polls, v1.2.4); a profile switch reads the window again
 # against the new targets and starts a new overshoot count and quiet clock.
 $script:learnSustainSec = 30.0
 $script:learnHardSec = 20.0
@@ -3135,6 +3184,9 @@ try {
                 # fan's target is maxRpm every poll, written on a change and re-asserted on the verify poll; the log line, the
                 # thermal log and fan-auto.json go on. The curve state (samples, rise, hysteresis) waits for a temp
                 $now = Get-Now; $target = $maxRpm
+                # v1.2.4: the rpm the fan ran before the ceiling (and its ramp clock) kept as the ceiling's shadow, unless a
+                # ceiling that already holds keeps one: released, the fan drops straight back to its curve from there
+                if ($null -eq $script:ceilShadow) { $script:ceilShadow = @{ rpm = $current; at = $lastChangeAt } }
                 $verify = ($loop % [int]$cfg.verifyEveryLoops -eq 0)
                 $reassert = ($verify -and -not $DryRun -and $script:fan.name -ne 'none' -and -not (Test-FanState $target))
                 $why = 'final={0} ramp=ceiling (no temperature readable: the curve cannot run) profile={1} ceiling="{2}"' -f $target, $script:profName, $script:ceilWhy
@@ -3222,18 +3274,23 @@ try {
                 } else { $tgtNote = ' mode=target (no temp read: curve only)' }
             }
             $want = [int][math]::Min($maxRpm, [math]::Max($base, $af.floor) + $boost)
-            # 4 ramp: up immediate, down at most rampStep per rampEvery since the last change
+            # 4 ramp: up immediate, down at most rampStep per rampEvery since the last change. v1.2.4: under the hard
+            # ceiling the ramp goes on from the rpm it would run without it ($script:ceilShadow, kept below), never from
+            # the maxRpm the ceiling forced: released, the fan drops straight back to the curve, no ramp-down from maxRpm
+            $rCur = $current; $rAt = $lastChangeAt; $fromCeil = $false
+            if ($null -ne $script:ceilShadow) { $rCur = [int]$script:ceilShadow.rpm; $rAt = $script:ceilShadow.at; $script:ceilShadow = $null; $fromCeil = (-not $script:ceil) }
             $ramp = 'none'
-            if ($current -eq 0 -or $want -ge $current) { $target = $want; if ($current -ne 0 -and $want -gt $current) { $ramp = 'up' } }
+            if ($rCur -eq 0 -or $want -ge $rCur) { $target = $want; if ($rCur -ne 0 -and $want -gt $rCur) { $ramp = 'up' } }
             elseif (-not $rampOn) { $target = $want; $ramp = 'down direct' }
-            elseif ($boostDrop -gt 0) { $target = [int][math]::Max($want, $current - $boostDrop); $ramp = 'down -{0} (short boost)' -f ($current - $target) }
-            elseif (($now - $lastChangeAt).TotalSeconds -ge $rampEvery) { $target = [int][math]::Max($want, $current - $rampStep); $ramp = 'down -{0}' -f ($current - $target) }
-            else { $target = $current; $ramp = 'hold {0:N0}s' -f ($rampEvery - ($now - $lastChangeAt).TotalSeconds) }
+            elseif ($boostDrop -gt 0) { $target = [int][math]::Max($want, $rCur - $boostDrop); $ramp = 'down -{0} (short boost)' -f ($rCur - $target) }
+            elseif (($now - $rAt).TotalSeconds -ge $rampEvery) { $target = [int][math]::Max($want, $rCur - $rampStep); $ramp = 'down -{0}' -f ($rCur - $target) }
+            else { $target = $rCur; $ramp = 'hold {0:N0}s' -f ($rampEvery - ($now - $rAt).TotalSeconds) }
             $boostDrop = 0
             # v1.2.0: a pinned rpm (fan-control.json "pinRpm", the single-curve fan) replaces the target; the hard ceiling beats
             # everything: maxRpm at once
             if ($null -ne $script:ctl.pinRpm -and -not $script:perHeader) { $target = Get-ValidRpm $script:ctl.pinRpm; $ramp = 'pinned' }
-            if ($script:ceil) { $target = $maxRpm; $ramp = 'ceiling' }
+            if ($fromCeil -and $target -ne $current) { $ramp = 'ceiling released: {0} -> {1}{2}' -f $current, $target, $(if ($ramp -ne 'none') { ' (' + $ramp + ')' } else { '' }) }
+            if ($script:ceil) { $script:ceilShadow = @{ rpm = $target; at = $(if ($target -ne $rCur) { $now } else { $rAt }) }; $target = $maxRpm; $ramp = 'ceiling' }
             # v1.2.0: the single-curve learner (a per-header desktop learns per fan in Invoke-Headers); percent = of minRpm..maxRpm
             if (-not $script:perHeader -and -not $script:ceil -and $null -eq $script:ctl.pinRpm -and (Test-LearnOn)) {
                 $errs2 = @()
@@ -3306,6 +3363,8 @@ try {
             } elseif ($Once -or $sim -or $sig -ne $lastSig) {
                 Write-Log ("cpu={0} gpu={1} avg={2:N1} target={3} unchanged{4} | {5}" -f $cpu, $gpu, $tavg, $target, $fanTok, $why)
             }
+            # v1.2.4: released from the ceiling, the ramp-down clock is the one the fan had without it (as the rpm is)
+            if ($fromCeil) { $lastChangeAt = $(if ($target -ne $rCur) { $now } else { $rAt }) }
             $lastSig = $sig
             # v1.2.0: the thermal log row, fan-auto.json and, every 5 minutes when something was learned, fan-learn.json
             # v1.2.2: the cooling health check of the single-curve fan (per header it runs in Invoke-Headers)
