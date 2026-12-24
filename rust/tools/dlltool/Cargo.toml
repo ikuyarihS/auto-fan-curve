@@ -1,0 +1,12 @@
+[package]
+name = "dlltool"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Stands in for GNU dlltool when building with the x86_64-pc-windows-gnu toolchain and no MinGW installed"
+publish = false
+
+[dependencies]
+implib = "0.4"
+
+[workspace]

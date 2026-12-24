@@ -1,0 +1,13 @@
+{
+  "name": "fan-curve",
+  "title": "Fan curve",
+  "description": "The fan app (auto-fan-curve 2) itself: temperatures, fan speeds, its profile, its health warnings and who sets the fan speed.",
+  "kind": "adapter",
+  "exe": "FanCurveApp.exe",
+  "args": ["--plugin"],
+  "version": "2.0.0",
+  "publishes": ["temps.cpu", "temps.gpu", "fans.speeds", "fans.profile", "fans.warnings", "fans.app_running", "fans.control"],
+  "reads": [],
+  "changes": "nothing: it reads the files the fan task writes; the fan task runs on its own",
+  "undo": "nothing to undo"
+}

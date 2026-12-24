@@ -1,0 +1,779 @@
+//! What the app does outside its own files: the scheduled task, the Start with Windows entry, the weather place, the
+//! update check, the CPU temp driver.
+
+use super::state;
+use crate::json::J;
+use crate::{files, net, win};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+use windows_sys::Win32::System::Registry::*;
+
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+pub fn exe_dir() -> PathBuf {
+    std::env::current_exe().ok().and_then(|p| p.parent().map(|p| p.to_path_buf())).unwrap_or_default()
+}
+fn up(name: &str) -> Option<PathBuf> {
+    exe_dir().ancestors().take(6).map(|d| d.join(name)).find(|p| p.is_file())
+}
+/// fan-curve.json next to the exe or up to five folders above it, else where a first run writes it
+pub fn find_config() -> PathBuf {
+    up("fan-curve.json").or_else(|| up("fan-curve.ps1").or_else(|| up("fan-curve.exe")).map(|p| p.with_file_name("fan-curve.json"))).unwrap_or_else(|| exe_dir().join("fan-curve.json"))
+}
+/// the config the fan task runs with
+pub fn is_live(cfg: &Path) -> bool {
+    let full = |p: &Path| std::path::absolute(p).map(|p| p.to_string_lossy().to_lowercase()).unwrap_or_default();
+    full(cfg) == full(&find_config())
+}
+/// the control program: fan-curve.exe, else the script of a 1.x folder
+pub fn control_program(cfg: &Path) -> Option<PathBuf> {
+    ["fan-curve.exe", "fan-curve.ps1"].iter().find_map(|n| Some(exe_dir().join(n)).filter(|p| p.is_file()).or_else(|| Some(cfg.with_file_name(n)).filter(|p| p.is_file())).or_else(|| up(n)))
+}
+
+// ---- the scheduled task ----
+#[derive(Clone, Default, Debug)]
+pub struct Task {
+    /// Running, Ready, Queued, Disabled, NotFound, Error, Unknown
+    pub state: String,
+    pub detail: String,
+}
+impl Task {
+    fn new(s: &str, d: impl Into<String>) -> Task {
+        Task { state: s.into(), detail: d.into() }
+    }
+    pub fn running(&self) -> bool {
+        self.state == "Running"
+    }
+    pub fn can_toggle(&self) -> bool {
+        ["Running", "Ready", "Queued"].contains(&self.state.as_str())
+    }
+    /// the short word (tray tip)
+    pub fn word(&self) -> &str {
+        match self.state.as_str() {
+            "Running" => "On",
+            "Ready" | "Disabled" => "Off",
+            "Queued" => "Starting",
+            "NotFound" => "Not installed",
+            _ => "Unknown",
+        }
+    }
+    /// the whole sentence
+    pub fn line(&self) -> String {
+        let n = task_name();
+        match self.state.as_str() {
+            "Running" => format!("On: the {n} task is running"),
+            "Ready" => format!("Off: the {n} task is stopped"),
+            "Queued" => "Starting: the task is queued".into(),
+            "Disabled" => format!("The {n} task is disabled in Task Scheduler"),
+            "NotFound" => format!("Not installed: no scheduled task named {n}; run install-task.ps1 in an admin shell once"),
+            "Error" => format!("Could not read the fan task state: {}", self.detail),
+            _ => format!("The fan task state is not known: {}", self.detail),
+        }
+    }
+}
+/// COM for every thread of the program, once and until it ends: a server unloaded between two calls would take the
+/// objects (an error's text too) with it
+fn com() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| unsafe {
+        let _ = windows::Win32::System::Com::CoIncrementMTAUsage();
+    });
+}
+/// RazerFanCurve; the tests name another one (FANCURVE_TEST_TASK) so they never reach the real task
+pub fn task_name() -> String {
+    std::env::var("FANCURVE_TEST_TASK").ok().filter(|n| !n.is_empty()).unwrap_or("RazerFanCurve".into())
+}
+fn with_task<R>(f: impl FnOnce(&windows::Win32::System::TaskScheduler::IRegisteredTask) -> windows::core::Result<R>) -> Result<R, Task> {
+    use windows::core::BSTR;
+    use windows::Win32::System::Com::*;
+    use windows::Win32::System::TaskScheduler::*;
+    use windows::Win32::System::Variant::VARIANT;
+    com();
+    let r = (|| unsafe {
+        let s: ITaskService = CoCreateInstance(&TaskScheduler, None, CLSCTX_INPROC_SERVER)?;
+        let e = VARIANT::default();
+        s.Connect(&e, &e, &e, &e)?;
+        f(&s.GetFolder(&BSTR::from("\\"))?.GetTask(&BSTR::from(task_name()))?)
+    })();
+    r.map_err(|e| if e.code().0 as u32 == 0x8007_0002 { Task::new("NotFound", "") } else { Task::new("Error", e.message()) })
+}
+/// tests: a folder that stands for the task (state.txt, log.txt), so the real one is never reached
+fn stub() -> Option<PathBuf> {
+    std::env::var_os("FANCURVE_TEST_TASKDIR").filter(|d| !d.is_empty()).map(PathBuf::from)
+}
+fn stub_row(d: &Path, s: &str) {
+    let _ = crate::files::append(&d.join("log.txt"), &format!("{} {s}\n", std::process::id()));
+}
+pub fn query() -> Task {
+    if let Some(d) = stub() {
+        let mut s = std::fs::read_to_string(d.join("state.txt")).unwrap_or("NotFound".into()).trim().to_string();
+        // the stand-in fan task obeys the stop request, unless it is one that does not
+        if s == "Running" && find_config().with_file_name("fan-curve.stop").exists() && !d.join("deaf").exists() {
+            s = "Ready".into();
+            let _ = std::fs::write(d.join("state.txt"), &s);
+            stub_row(&d, "stop");
+        }
+        return Task::new(&s, "");
+    }
+    match with_task(|t| unsafe { t.State() }) {
+        Ok(s) => Task::new(["Unknown", "Disabled", "Queued", "Ready", "Running"].get(s.0 as usize).unwrap_or(&"Unknown"), ""),
+        Err(t) => t,
+    }
+}
+fn wait_state(want: &[&str], ms: u64) -> Task {
+    let t0 = Instant::now();
+    loop {
+        let q = query();
+        if want.contains(&q.state.as_str()) || q.state == "NotFound" || t0.elapsed() > Duration::from_millis(ms) {
+            return q;
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+}
+fn run_task() -> Result<(), Task> {
+    if let Some(d) = stub() {
+        let left = std::fs::read_to_string(d.join("startfails")).ok().and_then(|n| n.trim().parse::<u32>().ok()).unwrap_or(0);
+        if left > 0 {
+            let _ = std::fs::write(d.join("startfails"), (left - 1).to_string());
+            stub_row(&d, "start refused");
+            return Err(Task::new("Error", "refused"));
+        }
+        let _ = std::fs::write(d.join("state.txt"), "Running");
+        stub_row(&d, "start");
+        return Ok(());
+    }
+    with_task(|t| unsafe { t.Run(&windows::Win32::System::Variant::VARIANT::default()).map(|_| ()) })
+}
+pub fn start() -> Task {
+    if let Err(t) = run_task() {
+        return t;
+    }
+    let t = wait_state(&["Running"], 5000);
+    if !t.running() {
+        return Task::new("Error", "the task did not start; see fan-curve.log");
+    }
+    // a start that ends at once (a bad config, the lock still held) reads Running first
+    std::thread::sleep(Duration::from_millis(1500));
+    query()
+}
+fn lock_name() -> String {
+    std::env::var("FANCURVE_TEST_MUTEX").ok().filter(|n| !n.is_empty()).map(|n| format!(r"Global\FanCurveTest-{n}")).unwrap_or(r"Global\RazerFanCurve".into())
+}
+fn wait_lock_free(ms: u64) -> bool {
+    let t0 = Instant::now();
+    while win::Mutex::exists(&lock_name()) {
+        if t0.elapsed() > Duration::from_millis(ms) {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    true
+}
+/// asks the fan task to stop by itself (it hands the fans back on its way out); true = it did. `word`: "stop" ends a lost
+/// temp that still counts, "restart" (Save) keeps it
+fn ask_stop(cfg: &Path, ms: u64, word: &str) -> bool {
+    let f = cfg.with_file_name("fan-curve.stop");
+    if !query().running() || files::write_atomic(&f, word).is_err() {
+        return false;
+    }
+    let t = wait_state(&["Ready", "Disabled"], ms);
+    let _ = std::fs::remove_file(&f);
+    ["Ready", "Disabled"].contains(&t.state.as_str())
+}
+fn end_task() -> Task {
+    let r = match stub() {
+        Some(d) => {
+            // one that Windows carries out late
+            if let Some(s) = std::fs::read_to_string(d.join("latestop")).ok().and_then(|n| n.trim().parse().ok()) {
+                std::thread::sleep(Duration::from_secs(s));
+            }
+            let _ = std::fs::write(d.join("state.txt"), "Ready");
+            stub_row(&d, "end");
+            if d.join("stophangs").exists() {
+                std::thread::sleep(Duration::from_secs(300));
+            }
+            Ok(())
+        }
+        None => with_task(|t| unsafe { t.Stop(0) }),
+    };
+    if let Err(t) = r {
+        return t;
+    }
+    wait_state(&["Ready", "Disabled"], 5000)
+}
+pub fn stop() -> Task {
+    let cfg = find_config();
+    // a restart still under way (its window was ended by force) would start the task again after this: it ends first
+    let t0 = Instant::now();
+    while win::Mutex::exists(&restart_lock()) && t0.elapsed() < Duration::from_secs(150) {
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    let own = ask_stop(&cfg, 20000, "stop");
+    if !own {
+        let t = end_task();
+        if t.state == "Error" || t.state == "NotFound" || t.running() {
+            return t;
+        }
+    }
+    wait_lock_free(15000);
+    let mut t = query();
+    match restore_auto(&cfg) {
+        Err(e) => Task::new("Error", format!("the task stopped, but fan auto is not confirmed: {e}")),
+        Ok(_) => {
+            t.detail = if own { "the fan task put the fans back to board control as it stopped" } else { "fan back to auto" }.into();
+            t
+        }
+    }
+}
+fn restart_lock() -> String {
+    lock_name() + ".restart"
+}
+/// an explicit restart: it starts a task that is off too
+pub fn restart() -> Task {
+    restart_apart(true)
+}
+/// Save's restart: a task that is off stays off
+pub fn restart_if_running() -> Task {
+    restart_apart(false)
+}
+/// Stop and start of the fan task by a short program of its own, outside the window's job on purpose: a window ended by
+/// force in the middle never leaves the fans without their task. It ends by itself (finish_restart), within about a minute
+fn restart_apart(always: bool) -> Task {
+    use std::os::windows::process::CommandExt;
+    let mk = |flags: u32| {
+        let mut c = std::process::Command::new(std::env::current_exe()?);
+        c.args(["--task", if always { "finish-restart" } else { "finish-restart-running" }]).creation_flags(win::NO_WINDOW | flags);
+        c.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null()).spawn()
+    };
+    // a job without a door (another program started this one): inside it, as good as it gets
+    let c = match mk(win::BREAKAWAY).or_else(|_| mk(0)) {
+        Ok(c) => c,
+        Err(e) => return Task::new("Error", format!("restart failed: {e}")),
+    };
+    // it always ends by itself, so waiting for its last word is safe
+    let o = c.wait_with_output().map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
+    match o.trim().split_once('\t') {
+        Some((s, d)) => Task::new(s, d),
+        None if !o.trim().is_empty() => Task::new(o.trim(), ""),
+        None => {
+            let t = query();
+            if t.running() { t } else { Task::new("Error", "restart failed: Windows did not answer in time") }
+        }
+    }
+}
+/// The helper's side. One rule: from the stop on, for 60 s, a task that is not running is started, whatever the stop does. The
+/// stop runs on a thread of its own, so one that hangs or lands late holds nothing up; it is over at once when the stop is
+/// done and the task runs. Refused all the time: the fans go back to auto, then one last start. A clock of its own ends the
+/// program when Windows does not answer at all
+pub fn finish_restart(always: bool) -> Task {
+    use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
+    const LIMIT: u64 = 60;
+    static END: AtomicU64 = AtomicU64::new(u64::MAX);
+    // one restart at a time; a second one waits, so the task starts with the newest settings
+    let t0 = Instant::now();
+    let lock = loop {
+        let (l, made) = win::Mutex::new(&restart_lock());
+        if made || t0.elapsed() > Duration::from_secs(150) {
+            break l;
+        }
+        drop(l);
+        std::thread::sleep(Duration::from_millis(200));
+    };
+    let ends_in = |s: u64| END.store(win::awake_ms() + s * 1000, SeqCst);
+    ends_in(LIMIT);
+    std::thread::spawn(|| loop {
+        std::thread::sleep(Duration::from_millis(500));
+        if win::awake_ms() >= END.load(SeqCst) {
+            std::process::exit(1);
+        }
+    });
+    let q = query();
+    if !q.running() && !always {
+        return q;
+    }
+    // counted from the stop: a slow first answer costs none of it
+    ends_in(LIMIT + 15);
+    let t0 = Instant::now();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let done = !q.running() || ask_stop(&find_config(), 15000, "restart") || ["Ready", "Disabled"].contains(&end_task().state.as_str()) || !query().running();
+        if done {
+            wait_lock_free(10000);
+        }
+        let _ = tx.send(done);
+    });
+    // None: the stop is under way
+    let (mut stopped, mut t, mut ours) = (None, Task::default(), false);
+    while t0.elapsed() < Duration::from_secs(LIMIT) {
+        if stopped.is_none() {
+            stopped = rx.recv_timeout(Duration::from_millis(500)).ok();
+            // the steps of the stop take 30 s at most; one that takes longer hangs
+            if stopped.is_none() && t0.elapsed() < Duration::from_secs(32) {
+                continue;
+            }
+        } else {
+            std::thread::sleep(Duration::from_millis(if ours || !t.running() { 700 } else { 0 }));
+        }
+        t = query();
+        if t.state == "NotFound" {
+            break;
+        }
+        if !t.running() && t.state != "Queued" {
+            t = start();
+            ours |= t.running();
+        }
+        // a stop that was not confirmed may still land: watched to the end of the limit
+        if t.running() && stopped == Some(true) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(300));
+    }
+    if t.state != "NotFound" && !query().running() {
+        ends_in(75);
+        let r = restore_auto(&find_config());
+        t = start();
+        if !t.running() {
+            t = Task::new("Error", format!("Windows did not start the task for {LIMIT} s{}", if r.is_ok() { "; the fans are on board control" } else { ", and fan auto is not confirmed" }));
+        }
+    } else if stopped == Some(false) && !ours {
+        t = Task::new("Error", "the task did not stop: it runs on with the old settings");
+    }
+    drop(lock);
+    t
+}
+pub fn run_control(cfg: &Path, args: &[&str], ms: u64) -> Result<win::Out, String> {
+    let p = control_program(cfg).ok_or("fan-curve.exe not found next to the app")?;
+    let mut a: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+    a.extend(["-Config".to_string(), std::path::absolute(cfg).map_err(|e| e.to_string())?.to_string_lossy().into_owned()]);
+    win::run(&p.to_string_lossy(), &a, ms).map_err(|e| e.to_string())?.ok_or(format!("{} did not finish in {} s and was ended", p.display(), ms / 1000))
+}
+pub fn restore_auto(cfg: &Path) -> Result<(), String> {
+    if !cfg.exists() {
+        return Err("no fan-curve.json found, so the fan backend is unknown".into());
+    }
+    for _ in 0..4 {
+        let r = run_control(cfg, &["-RestoreAuto"], 60000)?;
+        match r.code {
+            0 => return Ok(()),
+            4 => {
+                wait_lock_free(5000);
+            }
+            c => {
+                let o = r.out + &r.err;
+                let l = o.lines().rev().find(|l| l.contains("restore failed")).or(o.lines().last()).unwrap_or("");
+                return Err(format!("-RestoreAuto exit {c}: {l}"));
+            }
+        }
+    }
+    Err("another control program still holds the fan (the task, or a calibrate run)".into())
+}
+
+// ---- Start with Windows ----
+const RUN: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+const RUN_TEST: &str = r"Software\FanCurveAppTest";
+pub struct Startup {
+    pub key: String,
+}
+impl Startup {
+    pub fn new() -> Startup {
+        Startup { key: RUN.into() }
+    }
+    /// tests only: a key under HKCU\Software\FanCurveAppTest, nothing else
+    pub fn test_key(p: &str) -> Option<Startup> {
+        let p = p.trim().replace('/', "\\");
+        let p = p.trim_matches('\\');
+        let p = ["HKCU\\", "HKEY_CURRENT_USER\\"].iter().find(|h| p.len() > h.len() && p.is_char_boundary(h.len()) && p[..h.len()].eq_ignore_ascii_case(h)).map(|h| &p[h.len()..]).unwrap_or(p);
+        let l = p.to_lowercase();
+        let ok = (l == RUN_TEST.to_lowercase() || l.starts_with(&(RUN_TEST.to_lowercase() + "\\"))) && !p.split('\\').any(|s| ["", ".", ".."].contains(&s.trim()));
+        ok.then(|| Startup { key: p.into() })
+    }
+    pub fn command(exe: &str) -> String {
+        format!("\"{exe}\" --tray")
+    }
+    pub fn get(&self) -> Option<String> {
+        let mut b = [0u16; 2048];
+        let mut n = std::mem::size_of_val(&b) as u32;
+        let r = unsafe { RegGetValueW(HKEY_CURRENT_USER, win::wide(&self.key).as_ptr(), win::wide("FanCurveApp").as_ptr(), RRF_RT_REG_SZ, std::ptr::null_mut(), b.as_mut_ptr() as _, &mut n) };
+        (r == 0).then(|| String::from_utf16_lossy(&b[..(n as usize / 2).saturating_sub(1)])).filter(|s| !s.is_empty())
+    }
+    pub fn set(&self, on: bool, exe: &str) -> Result<(), String> {
+        let (k, v) = (win::wide(&self.key), win::wide("FanCurveApp"));
+        let r = unsafe {
+            if on {
+                let d = win::wide(Self::command(exe));
+                RegSetKeyValueW(HKEY_CURRENT_USER, k.as_ptr(), v.as_ptr(), REG_SZ, d.as_ptr() as _, (d.len() * 2) as u32)
+            } else {
+                match RegDeleteKeyValueW(HKEY_CURRENT_USER, k.as_ptr(), v.as_ptr()) {
+                    2 => 0,
+                    r => r,
+                }
+            }
+        };
+        if r == 0 {
+            Ok(())
+        } else {
+            Err(std::io::Error::from_raw_os_error(r as i32).to_string())
+        }
+    }
+    pub fn line(&self) -> String {
+        let me = std::env::current_exe().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+        match self.get() {
+            None => "Off: Windows does not start the app when you sign in.".into(),
+            Some(v) if v.eq_ignore_ascii_case(&Self::command(&me)) => "On: the app starts in the tray when you sign in to Windows.".into(),
+            Some(v) => format!("On, but the entry starts {v}. Turn it off and on again to point it at this copy."),
+        }
+    }
+}
+
+// ---- the place for the outdoor temp ----
+#[derive(Clone, Debug, PartialEq)]
+pub struct Place {
+    pub name: String,
+    pub lat: f64,
+    pub lon: f64,
+}
+impl Place {
+    pub fn of(j: &J) -> Option<Place> {
+        let (a, b) = (j.get("latitude").dbl()?, j.get("longitude").dbl()?);
+        let ok = !j.get("latitude").is_null() && !j.get("longitude").is_null() && (-90.0..=90.0).contains(&a) && (-180.0..=180.0).contains(&b);
+        let n = j.get("name").text();
+        ok.then(|| Place { name: if n.trim().is_empty() { "custom".into() } else { n.trim().into() }, lat: a, lon: b })
+    }
+    pub fn json(&self) -> J {
+        crate::obj! { "name" => &self.name, "latitude" => self.lat, "longitude" => self.lon }
+    }
+    pub fn text(&self) -> String {
+        format!("{} ({}, {})", self.name, net::g(self.lat), net::g(self.lon))
+    }
+}
+/// Open-Meteo city search
+pub fn search_city(q: &str) -> Result<Vec<Place>, String> {
+    let body = match std::env::var("FANCURVE_GEOCODE_STUB") {
+        Ok(f) if !f.is_empty() => std::fs::read_to_string(f).map_err(|e| e.to_string())?,
+        _ => {
+            let enc: String = q.trim().bytes().map(|b| if b.is_ascii_alphanumeric() { (b as char).to_string() } else { format!("%{b:02X}") }).collect();
+            let (c, b) = win::https_get(&format!("https://geocoding-api.open-meteo.com/v1/search?name={enc}&count=8&language=en&format=json"), 10, 1 << 20)?;
+            if c != 200 {
+                return Err(format!("the search answered {c}"));
+            }
+            String::from_utf8_lossy(&b).into_owned()
+        }
+    };
+    let j = J::parse(&body)?;
+    Ok(j.get("results").items().iter().filter_map(|r| {
+        let mut p = Place::of(r)?;
+        let more: Vec<String> = ["admin1", "country"].iter().map(|k| r.get(k).text()).filter(|t| !t.is_empty() && *t != p.name).collect();
+        if !more.is_empty() {
+            p.name = format!("{}, {}", p.name, more.join(", "));
+        }
+        p.lat = net::rd(p.lat, 2);
+        p.lon = net::rd(p.lon, 2);
+        Some(p)
+    }).collect())
+}
+/// the Windows location, only when Windows already allows it for desktop apps: never a prompt
+pub fn windows_location() -> Result<Place, String> {
+    let near = |a: f64, b: f64| Place { name: "Windows location".into(), lat: net::rd(a, 2), lon: net::rd(b, 2) };
+    if let Ok(s) = std::env::var("FANCURVE_LOCATOR_STUB") {
+        let v: Vec<f64> = s.strip_prefix("allowed:").unwrap_or("").split(',').filter_map(|x| x.parse().ok()).collect();
+        return if v.len() == 2 { Ok(near(v[0], v[1])) } else { Err(if s == "denied" { "Windows does not allow it for desktop apps".into() } else { "Windows location failed".into() }) };
+    }
+    const K: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\location";
+    let allow = |h: HKEY, k: &str| {
+        let mut b = [0u16; 32];
+        let mut n = 64;
+        let r = unsafe { RegGetValueW(h, win::wide(k).as_ptr(), win::wide("Value").as_ptr(), RRF_RT_REG_SZ, std::ptr::null_mut(), b.as_mut_ptr() as _, &mut n) };
+        r == 0 && String::from_utf16_lossy(&b).starts_with("Allow")
+    };
+    if !(allow(HKEY_LOCAL_MACHINE, K) && allow(HKEY_CURRENT_USER, K) && allow(HKEY_CURRENT_USER, &format!(r"{K}\NonPackaged"))) {
+        return Err("Windows does not allow it for desktop apps (Settings > Privacy > Location)".into());
+    }
+    // on its own thread: a location service that never answers is left behind, not waited for
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let r = (|| -> windows::core::Result<(f64, f64)> {
+            use windows::Devices::Geolocation::*;
+            com();
+            let p = Geolocator::new()?.GetGeopositionAsync()?.join()?.Coordinate()?.Point()?.Position()?;
+            Ok((p.Latitude, p.Longitude))
+        })();
+        let _ = tx.send(r.map_err(|e| e.message()));
+    });
+    match rx.recv_timeout(Duration::from_secs(20)) {
+        Ok(Ok((a, b))) => Ok(near(a, b)),
+        Ok(Err(e)) => Err(format!("Windows location failed: {e}")),
+        Err(_) => Err("Windows location did not answer in 20 s".into()),
+    }
+}
+/// where the outdoor temp is read, for "auto": the Windows location, else the last manual city
+pub fn resolve_auto(c: &J) -> (Option<Place>, String) {
+    match windows_location() {
+        Ok(p) => (Some(p), "auto, from Windows".into()),
+        Err(e) => {
+            let m = Place::of(c.get("manualLocation")).or_else(|| Place::of(c.get("location")));
+            let n = if m.is_some() { "the last manual city is used" } else { "pick a city" };
+            (m, format!("{e}: {n}"))
+        }
+    }
+}
+
+// ---- updates and the driver ----
+pub type Ver = (u32, u32, u32);
+pub fn ver(s: &str) -> Option<Ver> {
+    let mut p = s.trim().trim_start_matches(['v', 'V']).split(['.', '-', '+']).map(|x| x.parse::<u32>());
+    Some((p.next()?.ok()?, p.next()?.ok()?, p.next().and_then(|x| x.ok()).unwrap_or(0)))
+}
+pub fn ver_text(v: Ver) -> String {
+    format!("{}.{}.{}", v.0, v.1, v.2)
+}
+pub const RELEASES: &str = "https://github.com/ikuyarihS/auto-fan-curve/releases";
+pub struct Release {
+    pub ver: Ver,
+    pub url: String,
+}
+fn latest(repo: &str, stub: &str, asset: &dyn Fn(&str) -> bool) -> Result<Release, String> {
+    let body = match std::env::var(stub) {
+        Ok(f) if f == "fail" => return Err("no connection (stub)".into()),
+        Ok(f) if !f.is_empty() => std::fs::read_to_string(f).map_err(|e| e.to_string())?,
+        _ => {
+            let (c, b) = win::https_get(&format!("https://api.github.com/repos/{repo}/releases/latest"), 15, 4 << 20)?;
+            match c {
+                200 => String::from_utf8_lossy(&b).into_owned(),
+                404 => return Err("no release yet".into()),
+                c => return Err(format!("GitHub answered {c}")),
+            }
+        }
+    };
+    let j = J::parse(&body)?;
+    let v = ver(&j.get("tag_name").text()).ok_or("the release has no version")?;
+    let url = j.get("assets").items().iter().find(|a| asset(&a.get("name").text())).map(|a| a.get("browser_download_url").text()).unwrap_or_default();
+    Ok(Release { ver: v, url })
+}
+pub fn check_update() -> Result<Release, String> {
+    latest("ikuyarihS/auto-fan-curve", "FANCURVE_UPDATE_FEED", &|n| n.ends_with(".zip"))
+}
+pub fn driver_installed() -> bool {
+    match std::env::var("FANCURVE_PAWNIO_STUB") {
+        Ok(s) if !s.is_empty() => s != "missing",
+        _ => win::reg_key_exists(r"SYSTEM\CurrentControlSet\Services\PawnIO"),
+    }
+}
+pub fn driver_version() -> Option<Ver> {
+    if let Ok(s) = std::env::var("FANCURVE_PAWNIO_STUB") {
+        return ver(&s);
+    }
+    win::reg_text(r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\PawnIO", "DisplayVersion").and_then(|v| ver(&v))
+}
+pub fn latest_driver() -> Result<Release, String> {
+    latest("namazso/PawnIO.Setup", "FANCURVE_PAWNIO_FEED", &|n| n.eq_ignore_ascii_case("PawnIO_setup.exe"))
+}
+/// (button text, can be pressed)
+pub fn driver_button(latest: Option<Ver>) -> (String, bool) {
+    if !driver_installed() {
+        return ("Install CPU temp driver".into(), true);
+    }
+    match (driver_version(), latest) {
+        (Some(v), Some(l)) if v < l => (format!("Update CPU temp driver (installed {}, latest {})", ver_text(v), ver_text(l)), true),
+        (Some(v), Some(_)) => (format!("CPU temp driver {} (latest)", ver_text(v)), false),
+        (Some(v), None) => (format!("CPU temp driver {} installed", ver_text(v)), false),
+        (None, Some(l)) => (format!("Update CPU temp driver (installed version unknown, latest {})", ver_text(l)), true),
+        (None, None) => ("CPU temp driver installed".into(), false),
+    }
+}
+/// Ok(signer) when Windows trusts the file's signature
+pub fn signer(p: &Path) -> Result<String, String> {
+    use windows_sys::Win32::Security::Cryptography::*;
+    use windows_sys::Win32::Security::WinTrust::*;
+    unsafe {
+        let f = win::wide(p);
+        let mut fi = std::mem::zeroed::<WINTRUST_FILE_INFO>();
+        fi.cbStruct = std::mem::size_of_val(&fi) as u32;
+        fi.pcwszFilePath = f.as_ptr();
+        let mut d = std::mem::zeroed::<WINTRUST_DATA>();
+        d.cbStruct = std::mem::size_of_val(&d) as u32;
+        d.dwUIChoice = WTD_UI_NONE;
+        d.fdwRevocationChecks = WTD_REVOKE_NONE;
+        d.dwUnionChoice = WTD_CHOICE_FILE;
+        d.Anonymous.pFile = &mut fi;
+        d.dwStateAction = WTD_STATEACTION_VERIFY;
+        let mut g = WINTRUST_ACTION_GENERIC_VERIFY_V2;
+        let r = WinVerifyTrust(std::ptr::null_mut(), &mut g, &mut d as *mut _ as *mut _);
+        let mut name = String::new();
+        if r == 0 {
+            let pd = WTHelperProvDataFromStateData(d.hWVTStateData);
+            let sg = if pd.is_null() { std::ptr::null_mut() } else { WTHelperGetProvSignerFromChain(pd, 0, 0, 0) };
+            let c = if sg.is_null() { std::ptr::null_mut() } else { WTHelperGetProvCertFromChain(sg, 0) };
+            if !c.is_null() {
+                let mut b = [0u16; 512];
+                let n = CertNameToStrW(X509_ASN_ENCODING, &(*(*(*c).pCert).pCertInfo).Subject, CERT_X500_NAME_STR, b.as_mut_ptr(), 512);
+                name = String::from_utf16_lossy(&b[..(n as usize).saturating_sub(1)]);
+            }
+        }
+        d.dwStateAction = WTD_STATEACTION_CLOSE;
+        WinVerifyTrust(std::ptr::null_mut(), &mut g, &mut d as *mut _ as *mut _);
+        if r != 0 {
+            return Err(format!("the signature is not valid (0x{r:08X})"));
+        }
+        Ok(name)
+    }
+}
+fn pinned(s: &str) -> bool {
+    let parts: Vec<&str> = s.split(',').map(str::trim).collect();
+    parts.contains(&"CN=namazso.eu") && parts.contains(&"O=namazso")
+}
+pub fn verify_driver(p: &Path) -> Result<(), String> {
+    let s = signer(p)?;
+    if pinned(&s) {
+        Ok(())
+    } else {
+        Err(format!("signed by {s}, not by namazso"))
+    }
+}
+/// the official installer in a fresh folder of its own, its signature checked; the folder is gone when dropped
+pub struct Setup {
+    dir: PathBuf,
+    pub file: PathBuf,
+    /// held open without write or delete sharing, so the checked file is the one that runs
+    hold: Option<std::fs::File>,
+}
+impl Drop for Setup {
+    fn drop(&mut self) {
+        self.hold = None;
+        // a virus scanner may still read it
+        for _ in 0..30 {
+            if std::fs::remove_dir_all(&self.dir).is_ok() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+}
+pub fn fetch_driver() -> Result<Setup, String> {
+    use std::os::windows::fs::OpenOptionsExt;
+    let r = latest_driver()?;
+    if !r.url.starts_with("https://github.com/namazso/PawnIO.Setup/") {
+        return Err("the release names no installer on github.com".into());
+    }
+    let (c, b) = win::https_get(&r.url, 30, 64 << 20)?;
+    if c != 200 || b.len() < 1000 {
+        return Err(format!("the download answered {c}"));
+    }
+    let mut id = [0u8; 16];
+    unsafe { windows_sys::Win32::Security::Cryptography::BCryptGenRandom(std::ptr::null_mut(), id.as_mut_ptr(), 16, 2) };
+    let dir = std::env::temp_dir().join(format!("pawnio-{}", id.iter().map(|b| format!("{b:02x}")).collect::<String>()));
+    std::fs::create_dir(&dir).map_err(|e| e.to_string())?;
+    let file = dir.join("PawnIO_setup.exe");
+    std::fs::write(&file, b).map_err(|e| e.to_string())?;
+    let hold = std::fs::OpenOptions::new().read(true).share_mode(1).open(&file).map_err(|e| e.to_string())?;
+    let s = Setup { dir, file, hold: Some(hold) };
+    verify_driver(&s.file)?;
+    Ok(s)
+}
+/// runs the installer elevated (Windows asks) and waits for it
+pub fn install_driver() -> Result<String, String> {
+    use windows_sys::Win32::UI::Shell::*;
+    let s = fetch_driver()?;
+    verify_driver(&s.file)?;
+    unsafe {
+        let (v, f) = (win::wide("runas"), win::wide(&s.file));
+        let mut i = std::mem::zeroed::<SHELLEXECUTEINFOW>();
+        i.cbSize = std::mem::size_of_val(&i) as u32;
+        i.fMask = SEE_MASK_NOCLOSEPROCESS;
+        i.lpVerb = v.as_ptr();
+        i.lpFile = f.as_ptr();
+        i.nShow = 1;
+        if ShellExecuteExW(&mut i) == 0 {
+            return Err("not installed: the Windows prompt was closed".into());
+        }
+        if !i.hProcess.is_null() {
+            windows_sys::Win32::System::Threading::WaitForSingleObject(i.hProcess, 600_000);
+            windows_sys::Win32::Foundation::CloseHandle(i.hProcess);
+        }
+    }
+    if driver_installed() {
+        Ok("CPU temp driver installed. Turn the fan task off and on once.".into())
+    } else {
+        Err("the installer ended, but the driver is not there".into())
+    }
+}
+/// opens a page of ours in the owner's browser
+pub fn open_page(url: &str) {
+    use windows_sys::Win32::UI::Shell::ShellExecuteW;
+    if url.starts_with("https://github.com/") || url.starts_with("https://pawnio.eu") {
+        unsafe { ShellExecuteW(std::ptr::null_mut(), win::wide("open").as_ptr(), win::wide(url).as_ptr(), std::ptr::null(), std::ptr::null(), 1) };
+    }
+}
+
+/// a config for the first run; an existing file is never touched
+pub fn first_run(cfg: &Path) -> Result<bool, String> {
+    if cfg.exists() {
+        return Ok(false);
+    }
+    let mut d = crate::engine::default_config();
+    for (k, v) in [("cpuSource", J::from("lhm")), ("hwinfoEnabled", false.into()), ("boostEnabled", true.into()), ("rampDownEnabled", true.into()), ("ambientEnabled", true.into()), ("roomTempC", 24.into()), ("roomRiseC", 4.into()), ("locationMode", "auto".into())] {
+        d.set(k, v);
+    }
+    files::write_atomic(cfg, &d.pretty()).map(|_| true)
+}
+
+// ---- the health warnings already shown as a notification ----
+/// (warnings to show now, the record to keep): each id once per raise; an id that cleared drops out, so it shows again
+/// when it comes back
+pub fn plan_toasts(items: &[J], seen: &J) -> (Vec<String>, J) {
+    let mut fresh = vec![];
+    let mut next = vec![];
+    for i in items {
+        let (id, since) = (i.get("id").text(), i.get("since").text());
+        if id.is_empty() {
+            continue;
+        }
+        if seen.get(&id).text() != since || !seen.has(&id) {
+            fresh.push(i.get("message").text());
+        }
+        next.push((id, J::from(since)));
+    }
+    (fresh, J::Obj(next))
+}
+pub fn health_items(cfg: &Path) -> Vec<J> {
+    let s = state::read_json(&cfg.with_file_name("fan-status.json"));
+    let a = state::read_json(&cfg.with_file_name("fan-auto.json"));
+    let j = if s.get("at").text() >= a.get("at").text() && s.has("health") { s } else { a };
+    j.get("health").arr().to_vec()
+}
+pub fn new_toasts(cfg: &Path) -> Vec<String> {
+    let p = cfg.with_file_name("fan-health-toasted.json");
+    let seen = state::read_json(&p);
+    let (f, next) = plan_toasts(&health_items(cfg), &seen);
+    if !super::store::same(&next, &seen) && !(next.entries().is_empty() && !p.exists()) {
+        let _ = files::write_atomic(&p, &next.pretty());
+    }
+    f
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn toasts_once_per_raise() {
+        let i = |id: &str, s: &str| crate::obj! { "id" => id, "since" => s, "message" => id };
+        let (f, r) = plan_toasts(&[i("a", "1"), i("b", "1")], &J::Null);
+        assert_eq!(f, ["a", "b"]);
+        let (f, r) = plan_toasts(&[i("a", "1")], &r);
+        assert!(f.is_empty());
+        let (f, _) = plan_toasts(&[i("a", "1"), i("b", "2")], &r);
+        assert_eq!(f, ["b"]);
+    }
+    #[test]
+    fn test_run_key_only() {
+        assert!(Startup::test_key(r"HKCU\Software\FanCurveAppTest\x").is_some());
+        for k in [r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run", r"Software\FanCurveAppTest\..\x", r"Software\FanCurveAppTestx", ""] {
+            assert!(Startup::test_key(k).is_none(), "{k}");
+        }
+    }
+    #[test]
+    fn versions() {
+        assert_eq!(ver("v1.2.5"), Some((1, 2, 5)));
+        assert!(ver("2.0.0") > ver("1.9.9"));
+        assert!(pinned("C=HU, O=namazso, CN=namazso.eu") && !pinned("CN=namazso.eu.evil, O=namazso"));
+    }
+}

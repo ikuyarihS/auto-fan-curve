@@ -36,3 +36,10 @@ thermal-log.csv.1
 fan-health.json
 fan-health.json.bad
 fan-health-toasted.json
+# the Rust version (rust/): build output, the record of the board's own fan settings, the shadow mode's files
+rust/target/
+rust/tools/dlltool/target/
+fan-defaults.json
+shadow/
+!rust/Cargo.lock
+!rust/tools/dlltool/Cargo.lock

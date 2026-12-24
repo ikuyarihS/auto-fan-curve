@@ -1,0 +1,571 @@
+//! Windows calls: time, processes in job objects, the single-instance lock, power and rights, HTTPS.
+
+use crate::net::T;
+use std::ffi::OsStr;
+use std::io::Read;
+use std::os::windows::ffi::OsStrExt;
+use std::os::windows::io::AsRawHandle;
+use std::os::windows::process::CommandExt;
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+use windows_sys::Win32::Foundation::*;
+use windows_sys::Win32::Networking::WinHttp::*;
+use windows_sys::Win32::System::Diagnostics::ToolHelp::*;
+use windows_sys::Win32::System::JobObjects::*;
+use windows_sys::Win32::System::Memory::*;
+use windows_sys::Win32::System::Power::*;
+use windows_sys::Win32::System::Registry::*;
+use windows_sys::Win32::System::SystemInformation::*;
+use windows_sys::Win32::System::Threading::*;
+use windows_sys::Win32::System::Time::*;
+use windows_sys::Win32::System::WindowsProgramming::QueryUnbiasedInterruptTime;
+
+pub fn wide(s: impl AsRef<OsStr>) -> Vec<u16> {
+    s.as_ref().encode_wide().chain([0]).collect()
+}
+fn from_wide(b: &[u16]) -> String {
+    String::from_utf16_lossy(&b[..b.iter().position(|c| *c == 0).unwrap_or(b.len())])
+}
+
+/// what the PC's clock shows. The tests set it wrong by the seconds in the file FANCURVE_TEST_CLOCK
+pub fn now() -> T {
+    static WRONG: std::sync::OnceLock<Option<std::ffi::OsString>> = std::sync::OnceLock::new();
+    let by = WRONG.get_or_init(|| std::env::var_os("FANCURVE_TEST_CLOCK")).as_ref().and_then(|p| std::fs::read_to_string(p).ok()?.trim().parse().ok());
+    let t = unsafe {
+        let mut s = std::mem::zeroed::<SYSTEMTIME>();
+        GetLocalTime(&mut s);
+        T::from_parts(s.wYear as i64, s.wMonth as u32, s.wDay as u32, s.wHour as u32, s.wMinute as u32, s.wSecond as u32, s.wMilliseconds as u32)
+    };
+    by.map_or(t, |s| t.plus(s))
+}
+/// a clock for waits and ages: local time at the first call, then the time that has passed since. Setting the PC's clock
+/// (summer time, a correction, another time zone) does not move it. Not for what is written or shown
+pub fn steady() -> T {
+    static FROM: std::sync::OnceLock<(T, u64)> = std::sync::OnceLock::new();
+    let f = FROM.get_or_init(|| (now(), up_ms()));
+    T(f.0 .0 + (up_ms() - f.1) as i64)
+}
+/// minutes local time is ahead of UTC now
+pub fn tz_minutes() -> i64 {
+    unsafe {
+        let mut z = std::mem::zeroed::<TIME_ZONE_INFORMATION>();
+        let k = GetTimeZoneInformation(&mut z);
+        -(z.Bias + if k == 2 { z.DaylightBias } else { z.StandardBias }) as i64
+    }
+}
+/// ms since Windows started, sleep included; no clock change moves it
+pub fn up_ms() -> u64 {
+    unsafe { GetTickCount64() }
+}
+/// the number Windows gives each of its starts
+pub fn boot_id() -> Option<f64> {
+    use windows_sys::Win32::System::Registry::*;
+    let (mut v, mut n) = (0u32, 4u32);
+    let r = unsafe { RegGetValueW(HKEY_LOCAL_MACHINE, wide(r"SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management\PrefetchParameters").as_ptr(), wide("BootId").as_ptr(), RRF_RT_REG_DWORD, std::ptr::null_mut(), &mut v as *mut u32 as *mut _, &mut n) };
+    (r == 0).then_some(v as f64)
+}
+/// milliseconds the PC has been awake: a sleep does not count, so nothing reads as hung after one
+pub fn awake_ms() -> u64 {
+    let mut t = 0u64;
+    unsafe { QueryUnbiasedInterruptTime(&mut t) };
+    t / 10_000
+}
+
+// ---- the sign of life the watcher reads ----
+static BEAT: AtomicPtr<AtomicU64> = AtomicPtr::new(std::ptr::null_mut());
+/// one page shared by the watcher and the control program: the last sign of life (awake_ms)
+pub struct BeatPage {
+    h: HANDLE,
+    p: *mut AtomicU64,
+}
+unsafe impl Send for BeatPage {}
+impl BeatPage {
+    pub fn open(name: &str, create: bool) -> Option<BeatPage> {
+        unsafe {
+            let n = wide(name);
+            let h = if create { CreateFileMappingW(INVALID_HANDLE_VALUE, std::ptr::null(), PAGE_READWRITE, 0, 4096, n.as_ptr()) } else { OpenFileMappingW(FILE_MAP_ALL_ACCESS, 0, n.as_ptr()) };
+            if h.is_null() {
+                return None;
+            }
+            let p = MapViewOfFile(h, FILE_MAP_ALL_ACCESS, 0, 0, 4096).Value as *mut AtomicU64;
+            if p.is_null() {
+                CloseHandle(h);
+                return None;
+            }
+            Some(BeatPage { h, p })
+        }
+    }
+    pub fn last(&self) -> u64 {
+        unsafe { (*self.p).load(Ordering::Relaxed) }
+    }
+    pub fn stamp(&self) {
+        unsafe { (*self.p).store(awake_ms(), Ordering::Relaxed) }
+    }
+    /// this process gives its signs of life here from now on
+    pub fn use_it(self) {
+        BEAT.store(self.p, Ordering::Release);
+        std::mem::forget(self);
+        beat();
+    }
+}
+impl Drop for BeatPage {
+    fn drop(&mut self) {
+        unsafe {
+            UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: self.p as *mut _ });
+            CloseHandle(self.h);
+        }
+    }
+}
+/// "still working": called by the control loop's own thread only, never by a helper thread
+pub fn beat() {
+    let p = BEAT.load(Ordering::Acquire);
+    if !p.is_null() {
+        unsafe { (*p).store(awake_ms(), Ordering::Relaxed) }
+    }
+}
+
+// ---- processes ----
+/// ends every program in it, with all they started, when dropped or when this process ends in any way
+pub struct Job(HANDLE);
+unsafe impl Send for Job {}
+impl Job {
+    pub fn new() -> Option<Job> {
+        Job::with(0)
+    }
+    /// a job one program may leave on purpose (BREAKAWAY): the restart of the fan task
+    pub fn with_door() -> Option<Job> {
+        Job::with(JOB_OBJECT_LIMIT_BREAKAWAY_OK)
+    }
+    fn with(more: u32) -> Option<Job> {
+        unsafe {
+            let h = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+            if h.is_null() {
+                return None;
+            }
+            let mut i = std::mem::zeroed::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>();
+            i.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | more;
+            if SetInformationJobObject(h, JobObjectExtendedLimitInformation, &i as *const _ as *const _, std::mem::size_of_val(&i) as u32) == 0 {
+                CloseHandle(h);
+                return None;
+            }
+            Some(Job(h))
+        }
+    }
+    pub fn add(&self, c: &Child) -> bool {
+        unsafe { AssignProcessToJobObject(self.0, c.as_raw_handle() as HANDLE) != 0 }
+    }
+}
+impl Drop for Job {
+    fn drop(&mut self) {
+        unsafe { CloseHandle(self.0) };
+    }
+}
+pub const NO_WINDOW: u32 = CREATE_NO_WINDOW;
+/// out of the job of the program that starts it, when that job has a door
+pub const BREAKAWAY: u32 = CREATE_BREAKAWAY_FROM_JOB;
+
+pub struct Out {
+    pub code: i32,
+    pub out: String,
+    pub err: String,
+}
+/// starts it suspended, puts it in its job, then lets it run: nothing it starts can slip out
+pub fn spawn_in_job(c: &mut Command, flags: u32) -> std::io::Result<(Child, Option<Job>)> {
+    spawn_in(Job::new(), c, flags)
+}
+pub fn spawn_in(job: Option<Job>, c: &mut Command, flags: u32) -> std::io::Result<(Child, Option<Job>)> {
+    let mut ch = c.creation_flags(flags | CREATE_SUSPENDED).spawn()?;
+    if let Some(j) = &job {
+        j.add(&ch);
+    }
+    if !resume(ch.id()) {
+        let _ = ch.kill();
+        let _ = ch.wait();
+        return Err(std::io::Error::other("the program did not start"));
+    }
+    Ok((ch, job))
+}
+fn resume(pid: u32) -> bool {
+    unsafe {
+        let s = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+        if s == INVALID_HANDLE_VALUE {
+            return false;
+        }
+        let mut e = std::mem::zeroed::<THREADENTRY32>();
+        e.dwSize = std::mem::size_of::<THREADENTRY32>() as u32;
+        let mut ok = false;
+        let mut more = Thread32First(s, &mut e);
+        while more != 0 {
+            if e.th32OwnerProcessID == pid {
+                let t = OpenThread(THREAD_SUSPEND_RESUME, 0, e.th32ThreadID);
+                if !t.is_null() {
+                    ok |= ResumeThread(t) != u32::MAX;
+                    CloseHandle(t);
+                }
+            }
+            more = Thread32Next(s, &mut e);
+        }
+        CloseHandle(s);
+        ok
+    }
+}
+/// runs a program hidden and waits at most `ms`; Ok(None) = it did not answer and was ended with all it started
+pub fn run(file: &str, args: &[String], ms: u64) -> std::io::Result<Option<Out>> {
+    let mut c = if file.to_lowercase().ends_with(".ps1") {
+        let mut c = Command::new("powershell.exe");
+        c.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", file]);
+        c
+    } else {
+        Command::new(file)
+    };
+    c.args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let (mut ch, job) = spawn_in_job(&mut c, NO_WINDOW)?;
+    fn read(r: impl Read + Send + 'static) -> std::sync::mpsc::Receiver<String> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut r = r;
+            let mut b = vec![];
+            let _ = r.read_to_end(&mut b);
+            let _ = tx.send(String::from_utf8_lossy(&b).into_owned());
+        });
+        rx
+    }
+    let so = read(ch.stdout.take().unwrap());
+    let se = read(ch.stderr.take().unwrap());
+    let t0 = Instant::now();
+    let code = loop {
+        beat();
+        if wait_handle(ch.as_raw_handle() as HANDLE, 200) {
+            break Some(ch.wait()?.code().unwrap_or(-1));
+        }
+        if t0.elapsed() > Duration::from_millis(ms) {
+            break None;
+        }
+    };
+    drop(job); // whatever still runs of it goes now, so the two readers end too
+    if code.is_none() {
+        let _ = ch.kill();
+        let _ = ch.wait();
+        return Ok(None);
+    }
+    let two = Duration::from_secs(2);
+    Ok(Some(Out { code: code.unwrap(), out: so.recv_timeout(two).unwrap_or_default(), err: se.recv_timeout(two).unwrap_or_default() }))
+}
+fn wait_handle(h: HANDLE, ms: u32) -> bool {
+    unsafe { WaitForSingleObject(h, ms) == WAIT_OBJECT_0 }
+}
+pub fn wait_child(c: &Child, ms: u32) -> bool {
+    wait_handle(c.as_raw_handle() as HANDLE, ms)
+}
+
+/// another process, watched
+pub struct Proc(HANDLE);
+unsafe impl Send for Proc {}
+impl Proc {
+    pub fn open(pid: u32) -> Option<Proc> {
+        let h = unsafe { OpenProcess(PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE, 0, pid) };
+        let h = if h.is_null() { unsafe { OpenProcess(PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) } } else { h };
+        (!h.is_null()).then_some(Proc(h))
+    }
+    pub fn gone(&self, ms: u32) -> bool {
+        wait_handle(self.0, ms)
+    }
+    pub fn kill(&self) -> bool {
+        unsafe { TerminateProcess(self.0, 1) != 0 }
+    }
+    pub fn path(&self) -> Option<String> {
+        let mut b = [0u16; 1024];
+        let mut n = b.len() as u32;
+        (unsafe { QueryFullProcessImageNameW(self.0, 0, b.as_mut_ptr(), &mut n) } != 0).then(|| from_wide(&b[..n as usize]))
+    }
+    /// start (local clock) and CPU time so far in ms
+    pub fn times(&self) -> Option<(T, f64)> {
+        unsafe {
+            let mut f = [std::mem::zeroed::<FILETIME>(); 4];
+            let [c, e, k, u] = &mut f;
+            if GetProcessTimes(self.0, c, e, k, u) == 0 {
+                return None;
+            }
+            let v = |x: &FILETIME| ((x.dwHighDateTime as u64) << 32 | x.dwLowDateTime as u64) as i64;
+            let start = v(&f[0]) / 10_000 - 11_644_473_600_000 + tz_minutes() * 60_000;
+            Some((T(start), (v(&f[2]) + v(&f[3])) as f64 / 10_000.0))
+        }
+    }
+}
+/// this process: (CPU time in 100 ns, working set in bytes)
+pub fn self_usage() -> (u64, u64) {
+    use windows_sys::Win32::System::ProcessStatus::*;
+    unsafe {
+        let me = GetCurrentProcess();
+        let mut f = [std::mem::zeroed::<FILETIME>(); 4];
+        let [c, e, k, u] = &mut f;
+        GetProcessTimes(me, c, e, k, u);
+        let v = |x: &FILETIME| (x.dwHighDateTime as u64) << 32 | x.dwLowDateTime as u64;
+        let mut m = std::mem::zeroed::<PROCESS_MEMORY_COUNTERS>();
+        m.cb = std::mem::size_of_val(&m) as u32;
+        GetProcessMemoryInfo(me, &mut m, m.cb);
+        (v(&f[2]) + v(&f[3]), m.WorkingSetSize as u64)
+    }
+}
+impl Drop for Proc {
+    fn drop(&mut self) {
+        unsafe { CloseHandle(self.0) };
+    }
+}
+/// every running process: id, parent id, exe name
+pub fn processes() -> Vec<(u32, u32, String)> {
+    let mut v = vec![];
+    unsafe {
+        let s = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if s == INVALID_HANDLE_VALUE {
+            return v;
+        }
+        let mut e = std::mem::zeroed::<PROCESSENTRY32W>();
+        e.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+        let mut more = Process32FirstW(s, &mut e);
+        while more != 0 {
+            v.push((e.th32ProcessID, e.th32ParentProcessID, from_wide(&e.szExeFile)));
+            more = Process32NextW(s, &mut e);
+        }
+        CloseHandle(s);
+    }
+    v
+}
+/// a process name as .NET gives it (no .exe)
+pub fn bare(n: &str) -> String {
+    if n.len() > 4 && n.is_char_boundary(n.len() - 4) && n[n.len() - 4..].eq_ignore_ascii_case(".exe") {
+        n[..n.len() - 4].into()
+    } else {
+        n.into()
+    }
+}
+
+/// a named lock: the first process that makes it holds it until it ends
+pub struct Mutex(HANDLE);
+unsafe impl Send for Mutex {}
+impl Mutex {
+    /// (lock, true when this call made it)
+    pub fn new(name: &str) -> (Option<Mutex>, bool) {
+        unsafe {
+            let h = CreateMutexW(std::ptr::null(), 1, wide(name).as_ptr());
+            let e = GetLastError();
+            if h.is_null() {
+                return (None, false);
+            }
+            (Some(Mutex(h)), e != ERROR_ALREADY_EXISTS)
+        }
+    }
+    /// waits for the lock itself (bus locks shared with other monitoring programs)
+    pub fn wait(&self, ms: u32) -> bool {
+        let r = unsafe { WaitForSingleObject(self.0, ms) };
+        r == WAIT_OBJECT_0 || r == WAIT_ABANDONED
+    }
+    pub fn free(&self) {
+        unsafe { ReleaseMutex(self.0) };
+    }
+    /// a shared lock made without taking it
+    pub fn shared(name: &str) -> Option<Mutex> {
+        let h = unsafe { CreateMutexW(std::ptr::null(), 0, wide(name).as_ptr()) };
+        (!h.is_null()).then_some(Mutex(h))
+    }
+    pub fn exists(name: &str) -> bool {
+        unsafe {
+            let h = OpenMutexW(SYNCHRONIZATION_SYNCHRONIZE, 0, wide(name).as_ptr());
+            if h.is_null() {
+                return GetLastError() == ERROR_ACCESS_DENIED;
+            }
+            CloseHandle(h);
+            true
+        }
+    }
+}
+impl Drop for Mutex {
+    fn drop(&mut self) {
+        unsafe { CloseHandle(self.0) };
+    }
+}
+
+pub fn is_admin() -> bool {
+    use windows_sys::Win32::Security::*;
+    unsafe {
+        let mut t = std::ptr::null_mut();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut t) == 0 {
+            return false;
+        }
+        let mut e = TOKEN_ELEVATION { TokenIsElevated: 0 };
+        let mut n = 0;
+        let ok = GetTokenInformation(t, TokenElevation, &mut e as *mut _ as *mut _, 4, &mut n) != 0;
+        CloseHandle(t);
+        ok && e.TokenIsElevated != 0
+    }
+}
+/// Some(true) = a battery (a laptop, or a UPS Windows lists as one); None = Windows does not say
+pub fn battery() -> Option<bool> {
+    unsafe {
+        let mut s = std::mem::zeroed::<SYSTEM_POWER_STATUS>();
+        if GetSystemPowerStatus(&mut s) == 0 || s.BatteryFlag == 255 {
+            return None;
+        }
+        Some(s.BatteryFlag & 128 == 0)
+    }
+}
+pub fn reg_key_exists(sub: &str) -> bool {
+    unsafe {
+        let mut k = std::ptr::null_mut();
+        let ok = RegOpenKeyExW(HKEY_LOCAL_MACHINE, wide(sub).as_ptr(), 0, KEY_QUERY_VALUE, &mut k) == 0;
+        if ok {
+            RegCloseKey(k);
+        }
+        ok
+    }
+}
+/// a text value under HKEY_LOCAL_MACHINE
+pub fn reg_text(sub: &str, name: &str) -> Option<String> {
+    let mut b = [0u16; 512];
+    let mut n = std::mem::size_of_val(&b) as u32;
+    let r = unsafe { RegGetValueW(HKEY_LOCAL_MACHINE, wide(sub).as_ptr(), wide(name).as_ptr(), RRF_RT_REG_SZ, std::ptr::null_mut(), b.as_mut_ptr() as *mut _, &mut n) };
+    (r == 0).then(|| from_wide(&b))
+}
+/// (idle, all) CPU time of the whole PC so far
+pub fn cpu_times() -> (u64, u64) {
+    unsafe {
+        let mut f = [std::mem::zeroed::<FILETIME>(); 3];
+        let [i, k, u] = &mut f;
+        GetSystemTimes(i, k, u);
+        let v = |x: &FILETIME| (x.dwHighDateTime as u64) << 32 | x.dwLowDateTime as u64;
+        (v(&f[0]), v(&f[1]) + v(&f[2]))
+    }
+}
+/// the logical processors of each core (the first 64)
+pub fn cores() -> Vec<Vec<usize>> {
+    unsafe {
+        let mut b = vec![std::mem::zeroed::<SYSTEM_LOGICAL_PROCESSOR_INFORMATION>(); 512];
+        let sz = std::mem::size_of::<SYSTEM_LOGICAL_PROCESSOR_INFORMATION>();
+        let mut n = (b.len() * sz) as u32;
+        if GetLogicalProcessorInformation(b.as_mut_ptr(), &mut n) == 0 {
+            return vec![];
+        }
+        b[..n as usize / sz].iter().filter(|x| x.Relationship == RelationProcessorCore).map(|x| (0..64).filter(|i| x.ProcessorMask >> i & 1 != 0).collect()).collect()
+    }
+}
+/// a program on PATH
+pub fn on_path(exe: &str) -> Option<String> {
+    std::env::split_paths(&std::env::var_os("PATH")?).map(|d| d.join(exe)).find(|p| p.is_file()).map(|p| p.to_string_lossy().into_owned())
+}
+/// no error box when a part crashes: it would hold the crashed process open, fans and all
+pub fn quiet_crashes() {
+    use windows_sys::Win32::System::Diagnostics::Debug::*;
+    unsafe { SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX) };
+}
+
+/// a program without a console writes to the one it was started from, unless its output goes somewhere already
+pub fn use_parent_console() {
+    use windows_sys::Win32::Storage::FileSystem::*;
+    use windows_sys::Win32::System::Console::*;
+    unsafe {
+        if !GetStdHandle(STD_OUTPUT_HANDLE).is_null() || AttachConsole(ATTACH_PARENT_PROCESS) == 0 {
+            return;
+        }
+        let h = CreateFileW(wide("CONOUT$").as_ptr(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_WRITE | FILE_SHARE_READ, std::ptr::null(), OPEN_EXISTING, 0, std::ptr::null_mut());
+        if h != INVALID_HANDLE_VALUE {
+            SetStdHandle(STD_OUTPUT_HANDLE, h);
+            SetStdHandle(STD_ERROR_HANDLE, h);
+        }
+    }
+}
+
+// ---- HTTPS ----
+/// GET over WinHTTP with a limit per step; Err says why. `max` bytes at most
+pub fn https_get(url: &str, sec: u32, max: usize) -> Result<(u32, Vec<u8>), String> {
+    struct H(*mut core::ffi::c_void);
+    impl Drop for H {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe { WinHttpCloseHandle(self.0) };
+            }
+        }
+    }
+    let err = |w: &str| format!("{w} failed (Windows error {})", unsafe { GetLastError() });
+    let (host, path) = match url.strip_prefix("https://") {
+        Some(r) => r.split_once('/').map(|(h, p)| (h, format!("/{p}"))).unwrap_or((r, "/".into())),
+        None => return Err("not an https address".into()),
+    };
+    unsafe {
+        let s = H(WinHttpOpen(wide("auto-fan-curve").as_ptr(), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, std::ptr::null(), std::ptr::null(), 0));
+        if s.0.is_null() {
+            return Err(err("open"));
+        }
+        let ms = (sec * 1000) as i32;
+        WinHttpSetTimeouts(s.0, ms, ms, ms, ms);
+        let c = H(WinHttpConnect(s.0, wide(host).as_ptr(), 443, 0));
+        let r = H(WinHttpOpenRequest(c.0, wide("GET").as_ptr(), wide(&path).as_ptr(), std::ptr::null(), std::ptr::null(), std::ptr::null(), WINHTTP_FLAG_SECURE));
+        if r.0.is_null() {
+            return Err(err("request"));
+        }
+        if WinHttpSendRequest(r.0, std::ptr::null(), 0, std::ptr::null(), 0, 0, 0) == 0 || WinHttpReceiveResponse(r.0, std::ptr::null_mut()) == 0 {
+            return Err(err("connection"));
+        }
+        let mut code = 0u32;
+        let mut n = 4u32;
+        WinHttpQueryHeaders(r.0, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, std::ptr::null(), &mut code as *mut _ as *mut _, &mut n, std::ptr::null_mut());
+        let mut out = vec![];
+        let mut b = vec![0u8; 16384];
+        loop {
+            let mut got = 0u32;
+            if WinHttpReadData(r.0, b.as_mut_ptr() as *mut _, b.len() as u32, &mut got) == 0 {
+                return Err(err("read"));
+            }
+            if got == 0 {
+                break;
+            }
+            out.extend_from_slice(&b[..got as usize]);
+            if out.len() > max {
+                return Err("the answer is too large".into());
+            }
+        }
+        Ok((code, out))
+    }
+}
+
+/// a named shared memory block, read only (HWiNFO)
+pub struct View {
+    h: HANDLE,
+    p: *const u8,
+    n: usize,
+}
+impl View {
+    pub fn open(name: &str) -> Option<View> {
+        unsafe {
+            let h = OpenFileMappingW(FILE_MAP_READ, 0, wide(name).as_ptr());
+            if h.is_null() {
+                return None;
+            }
+            let p = MapViewOfFile(h, FILE_MAP_READ, 0, 0, 0).Value as *const u8;
+            let mut i = std::mem::zeroed::<MEMORY_BASIC_INFORMATION>();
+            if p.is_null() || VirtualQuery(p as *const _, &mut i, std::mem::size_of_val(&i)) == 0 {
+                CloseHandle(h);
+                return None;
+            }
+            Some(View { h, p, n: i.RegionSize })
+        }
+    }
+    pub fn bytes(&self, at: usize, n: usize) -> Option<Vec<u8>> {
+        if at.checked_add(n)? > self.n {
+            return None;
+        }
+        // another program writes here meanwhile: copied out, never borrowed
+        Some((0..n).map(|i| unsafe { std::ptr::read_volatile(self.p.add(at + i)) }).collect())
+    }
+    pub fn u32(&self, at: usize) -> Option<u32> {
+        self.bytes(at, 4).map(|b| u32::from_le_bytes(b.try_into().unwrap()))
+    }
+}
+impl Drop for View {
+    fn drop(&mut self) {
+        unsafe {
+            UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: self.p as *mut _ });
+            CloseHandle(self.h);
+        }
+    }
+}

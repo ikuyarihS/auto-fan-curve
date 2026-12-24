@@ -1,0 +1,134 @@
+name: release-rust
+
+# The Rust programs (rust/) as a pre-release of their own: tag rust-v<major>.<minor>.<patch>. A pre-release is never
+# "latest", so no 1.x app offers it as its update, and release.yml (tags v*) does not run for it.
+on:
+  push:
+    tags:
+      - 'rust-v*'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: windows-latest
+    env:
+      TOOLCHAIN: 1.100.1-x86_64-pc-windows-gnu
+    steps:
+      - uses: actions/checkout@v4
+
+      # the tag's version is the one in Cargo.toml: the programs show that one
+      - name: Version from the tag
+        shell: bash
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          [[ "$TAG" =~ ^rust-v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::Tag $TAG is not rust-v<major>.<minor>.<patch>."; exit 1; }
+          VER="${TAG#rust-v}"
+          HAVE="$(sed -n 's/^version = "\(.*\)"$/\1/p' rust/Cargo.toml | head -n 1)"
+          [ "$HAVE" = "$VER" ] || { echo "::error::rust/Cargo.toml says $HAVE, the tag says $VER."; exit 1; }
+          echo "VER=$VER" >> "$GITHUB_ENV"
+
+      - name: Build
+        shell: bash
+        run: |
+          rustup toolchain install "$TOOLCHAIN" --profile minimal --component rust-docs
+          rustup default "$TOOLCHAIN"
+          cd rust
+          cargo test --release --locked --lib
+          RUSTFLAGS="--remap-path-prefix=$(cygpath -w "$HOME/.cargo")=cargo --remap-path-prefix=$(cygpath -w "$PWD")=rust" cargo build --release --locked
+          mkdir -p ../dist/pkg/pawnio ../dist/pkg/licences
+          cp target/release/fan-curve.exe target/release/FanCurveApp.exe README.md ../dist/pkg/
+          cp -r paceline ../dist/pkg/
+          python tools/licences.py --out ../dist/pkg/licences
+
+      # The four PawnIO modules are the ones 1.x runs: they are inside LibreHardwareMonitorLib.dll v0.9.6. Pinned by hash.
+      - name: PawnIO modules
+        shell: powershell
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          gh release download v0.9.6 --repo LibreHardwareMonitor/LibreHardwareMonitor --pattern LibreHardwareMonitor.zip --dir dist/lhm
+          if ($LASTEXITCODE) { throw 'LibreHardwareMonitor v0.9.6 could not be downloaded' }
+          if ((Get-FileHash dist/lhm/LibreHardwareMonitor.zip).Hash -ne '086D9F1B5A99E643EDC2CFAAAC16051685B551E4C5AC0B32A57C58C0E529C001') { throw 'LibreHardwareMonitor.zip has another hash' }
+          Expand-Archive dist/lhm/LibreHardwareMonitor.zip dist/lhm/x
+          $dll = (Get-ChildItem dist/lhm/x -Recurse -Filter LibreHardwareMonitorLib.dll | Select-Object -First 1).FullName
+          $lib = [Reflection.Assembly]::Load([IO.File]::ReadAllBytes($dll))
+          $want = [ordered]@{
+            'LpcIO'       = @('LpcIO.bin',       '3DCF8B2BC80FF642D97C4608511A818642B5BF315FF53DF3DF393D043E71D101')
+            'AMDFamily17' = @('AMDFamily17.bin', '099DC01D6DB97EA997FEC4A461E191CC64B9D7CE47C9D2153C451C56C2ADCF50')
+            'IntelMSR'    = @('IntelMSR.bin',    'ED41A0D0DE082F4668A9CACCB9681EBBAD97A8ED3452C41918DDA1EB454B77A9')
+            'IsaBridgeEC' = @('IsaBridgeEc.bin', '7218C633384BD019CCE09E8DF91F74996F980765AC44DDE0F22B0B5318C20F03')
+          }
+          foreach ($n in $want.Keys) {
+            $out = Join-Path (Resolve-Path dist/pkg/pawnio).Path $want[$n][0]
+            $s = $lib.GetManifestResourceStream("LibreHardwareMonitor.Resources.PawnIo.$n.bin")
+            if (-not $s) { throw "$n.bin is not in LibreHardwareMonitorLib.dll" }
+            $f = [IO.File]::Create($out); $s.CopyTo($f); $f.Close(); $s.Close()
+            if ((Get-FileHash $out).Hash -ne $want[$n][1]) { throw "$($want[$n][0]) has another hash" }
+          }
+
+      - name: Licence texts
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -eo pipefail
+          L=dist/pkg/licences
+          cp LICENSE "$L/MIT.txt"
+          gh api 'repos/LibreHardwareMonitor/LibreHardwareMonitor/contents/LICENSE?ref=v0.9.6' --jq .content | base64 -d > "$L/MPL-2.0.txt"
+          gh api 'repos/namazso/PawnIO.Modules/contents/COPYING?ref=0.2.2' --jq .content | base64 -d > "$L/LGPL-2.1.txt"
+          grep -q 'Mozilla Public License Version 2.0' "$L/MPL-2.0.txt"
+          grep -q 'LESSER GENERAL PUBLIC LICENSE' "$L/LGPL-2.1.txt"
+          cat > "$L/README.txt" <<EOF
+          Auto Fan Curve $VER (Rust)
+          Source: https://github.com/$GITHUB_REPOSITORY/tree/$GITHUB_REF_NAME/rust
+
+          MIT.txt       the program, but for the two files below
+          MPL-2.0.txt   rust/src/board.rs and rust/src/boards.tsv, from LibreHardwareMonitor v0.9.6,
+                        Copyright (C) LibreHardwareMonitor and Contributors; their source is at the link above
+          LGPL-2.1.txt  the modules in the folder pawnio, unchanged, as LibreHardwareMonitor v0.9.6 ships them.
+                        Copyright (C) namazso. Source: https://github.com/namazso/PawnIO.Modules/tree/0.2.2
+                        They are files of their own: replace them with your own build (signed for PawnIO) at any time.
+          CRATES.txt    the Rust crates compiled in
+          RUST-STANDARD-LIBRARY.html  the Rust standard library
+          EOF
+
+      # the zip holds every part, no settings file, and both programs start with nothing but Windows on PATH
+      - name: Package and check
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $need = 'fan-curve.exe','FanCurveApp.exe','README.md','pawnio\LpcIO.bin','pawnio\AMDFamily17.bin','pawnio\IntelMSR.bin','pawnio\IsaBridgeEc.bin','licences\README.txt','licences\MIT.txt','licences\MPL-2.0.txt','licences\LGPL-2.1.txt','licences\CRATES.txt','licences\RUST-STANDARD-LIBRARY.html'
+          foreach ($n in $need) { $f = Get-Item "dist\pkg\$n"; if ($f.Length -eq 0) { throw "$n is empty" } }
+          if (Get-ChildItem dist\pkg -Recurse -Filter fan-curve.json) { throw 'the package holds a fan-curve.json' }
+          $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot"
+          foreach ($e in 'fan-curve.exe','FanCurveApp.exe') {
+            $a = if ($e -eq 'fan-curve.exe') { '-Help' } else { '--help' }
+            $p = Start-Process "dist\pkg\$e" $a -PassThru -NoNewWindow -RedirectStandardOutput "dist\$e.txt"
+            $null = $p.Handle
+            if (-not $p.WaitForExit(30000)) { $p.Kill(); throw "$e $a did not end" }
+            if ($p.ExitCode -ne 0) { throw "$e $a ended with $($p.ExitCode)" }
+          }
+          Compress-Archive dist\pkg\* "dist\auto-fan-curve-rust-$env:VER.zip"
+
+      - name: Publish the pre-release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -eo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          ZIP="dist/auto-fan-curve-rust-${VER}.zip"
+          N="$(gh release list --limit 1000 --json tagName --jq "[.[] | select(.tagName == \"$TAG\")] | length")"
+          [ "$N" = "0" ] || { echo "::error::A release for $TAG already exists."; exit 1; }
+          gh release create "$TAG" "$ZIP" --verify-tag --prerelease --latest=false --title "$VER (Rust, preview)" --notes-file rust/RELEASE-NOTES.md
+          GOT="$(gh release view "$TAG" --json isDraft,isPrerelease,assets --jq '[(.isDraft|tostring), (.isPrerelease|tostring), ([.assets[].name] | join(","))] | join(" ")')"
+          [ "$GOT" = "false true auto-fan-curve-rust-${VER}.zip" ] || { echo "::error::Release $TAG is not as wanted: $GOT"; exit 1; }
+          echo "Released $TAG: $GOT"

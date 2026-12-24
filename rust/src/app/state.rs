@@ -1,0 +1,282 @@
+//! What the fan task reports, read for the window, the tray and the command line.
+
+use super::store::{self, Profiles};
+use crate::engine::profile::is_true;
+use crate::json::J;
+use crate::net::{self, T};
+use crate::{files, obj, win};
+use std::path::{Path, PathBuf};
+
+pub fn read_json(p: &Path) -> J {
+    files::read(p).and_then(|t| J::parse(&t)).unwrap_or_default()
+}
+
+/// fan-control.json: the owner's live choices, applied by the fan task within one poll
+#[derive(Clone, Debug, PartialEq)]
+pub struct Control {
+    pub pin: Option<String>,
+    pub learning: bool,
+    pub pins: Vec<(String, i32)>,
+    pub pin_rpm: Option<i32>,
+    pub reset_at: String,
+}
+impl Control {
+    pub fn read(cfg: &Path) -> Control {
+        let j = read_json(&cfg.with_file_name("fan-control.json"));
+        Control {
+            pin: j.get("pin").str().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
+            learning: j.get("learning").is_null() || is_true(j.get("learning")),
+            pins: j.get("pins").entries().iter().filter_map(|(k, v)| v.num().map(|v| (k.clone(), net::rint(v.clamp(20.0, 100.0)) as i32))).collect(),
+            pin_rpm: j.get("pinRpm").num().map(|v| v.clamp(500.0, 10000.0) as i32),
+            reset_at: j.get("resetLearnAt").text(),
+        }
+    }
+    pub fn write(&self, cfg: &Path) -> Result<(), String> {
+        let o = obj! { "pin" => self.pin.clone(), "learning" => self.learning, "pins" => J::Obj(self.pins.iter().map(|(k, v)| (k.clone(), (*v).into())).collect()), "pinRpm" => self.pin_rpm, "resetLearnAt" => &self.reset_at };
+        files::write_atomic(&cfg.with_file_name("fan-control.json"), &o.pretty())
+    }
+    /// read, changed and written in one go, so a click here never undoes one made elsewhere a moment before
+    pub fn change(cfg: &Path, f: impl FnOnce(&mut Control)) -> Result<Control, String> {
+        let _l = files::lock_config(&cfg.with_file_name("fan-control.json"), || {})?;
+        let mut c = Control::read(cfg);
+        f(&mut c);
+        c.write(cfg)?;
+        Ok(c)
+    }
+}
+
+/// fan-auto.json: what the automation does and why
+#[derive(Clone, Default)]
+pub struct Auto {
+    pub j: J,
+    pub fresh: bool,
+}
+impl Auto {
+    pub fn read(cfg: &Path) -> Auto {
+        let j = read_json(&cfg.with_file_name("fan-auto.json"));
+        let fresh = T::parse(&j.get("at").text()).is_some_and(|t| win::now().since(t).abs() <= 90.0);
+        Auto { j, fresh }
+    }
+    pub fn active(&self, s: &Profiles, c: &Control) -> String {
+        if self.fresh {
+            if let Some(e) = s.find(&self.j.get("profile").text()) {
+                return e.name.clone();
+            }
+        }
+        c.pin.as_ref().and_then(|p| s.find(p)).map(|e| e.name.clone()).unwrap_or(s.default.clone())
+    }
+    /// temps that are not read any more and still count, a sentence each
+    pub fn lost(&self) -> Vec<String> {
+        if self.fresh { self.j.get("lost").items().iter().map(|r| r.get("text").text()).filter(|t| !t.is_empty()).collect() } else { vec![] }
+    }
+    pub fn ceiling(&self) -> Option<String> {
+        let c = self.j.get("ceiling");
+        (self.fresh && c.get("active").bool() == Some(true)).then(|| c.get("why").text())
+    }
+}
+
+/// fan-status.json: one row per board header
+#[derive(Clone, Default)]
+pub struct Status {
+    pub j: J,
+    pub age: f64,
+}
+impl Status {
+    /// None when there is none or it is over 10 minutes old
+    pub fn read(cfg: &Path) -> Option<Status> {
+        let j = read_json(&cfg.with_file_name("fan-status.json"));
+        let age = win::now().since(T::parse(&j.get("at").text())?);
+        (age <= 600.0 && j.get("headers").items().iter().any(|h| h.is_obj())).then_some(Status { j, age })
+    }
+    pub fn fresh(&self) -> bool {
+        self.age <= 30.0
+    }
+}
+
+/// the last poll line and the source lines of fan-curve.log
+#[derive(Clone, Default, Debug)]
+pub struct Log {
+    pub cpu: String,
+    pub gpu: String,
+    pub avg: String,
+    pub rpm: String,
+    pub time: String,
+    /// monitor, fallback, exit or ""
+    pub state: String,
+    pub why: String,
+    pub last: String,
+    pub source: String,
+    pub source_at: String,
+    pub source_was: String,
+    pub pref: String,
+    pub hwinfo: String,
+    pub started_at: String,
+    pub backend: String,
+    pub backend_why: String,
+    pub stopped: bool,
+    pub ambient: String,
+    pub watch: Vec<String>,
+    pub watch_path: PathBuf,
+}
+fn word(s: &str, k: &str) -> String {
+    s.split(k).nth(1).map(|r| r.split(' ').next().unwrap_or("").to_string()).unwrap_or_default()
+}
+fn tail_lines(p: &Path, bytes: u64) -> Vec<String> {
+    let Ok((b, len)) = files::tail(p, bytes) else { return vec![] };
+    let t = String::from_utf8_lossy(&b).into_owned();
+    let mut v: Vec<String> = t.lines().filter(|l| !l.trim().is_empty()).map(|l| l.trim_start_matches('\u{feff}').to_string()).collect();
+    if len > bytes && !v.is_empty() {
+        v.remove(0);
+    }
+    v
+}
+impl Log {
+    pub fn read(cfg: &Path) -> Log {
+        let p = cfg.with_file_name("fan-curve.log");
+        let mut l = Log::default();
+        let mut lines = tail_lines(&p, 256 << 10);
+        // the start line of a long run can be further back
+        if !lines.iter().any(|x| x.get(20..).is_some_and(|m| m.starts_with("start pid="))) {
+            lines = tail_lines(&files::with_ext(&p, ".1"), 1 << 20);
+            lines.extend(tail_lines(&p, 1 << 20));
+        }
+        for x in &lines {
+            let (Some(ts), Some(m)) = (x.get(..19), x.get(20..)) else { continue };
+            l.last = x.clone();
+            if m.starts_with("cpu=") {
+                if m.contains(" avg=") || m.contains("-> ") || m.contains(" target=") {
+                    l.cpu = word(m, "cpu=");
+                    l.gpu = word(m, " gpu=");
+                    l.avg = word(m, " avg=");
+                    l.state = if m.contains(" monitor-only") { "monitor".into() } else { String::new() };
+                    l.rpm = if m.contains("-> ") && !m.contains(" target=") { word(m, "-> ") } else { word(m, " target=") };
+                    let head = m.split(" | ").next().unwrap_or("");
+                    if head.contains(" fan=") {
+                        l.rpm = word(head, " fan=");
+                    } else if l.state == "monitor" {
+                        l.rpm = "-".into();
+                    }
+                    l.time = ts.into();
+                    l.why = m.split(" why=\"").nth(1).and_then(|w| w.split('"').next()).unwrap_or("").into();
+                    if let Some(a) = m.split(" ambient=").nth(1).and_then(|a| a.split(" floor=").next()) {
+                        l.ambient = a.into();
+                    }
+                }
+            } else if let Some(r) = m.strip_prefix("cpu source: ") {
+                l.source = r.split(' ').next().unwrap_or("").into();
+                l.source_at = ts.into();
+                l.source_was = r.split("(was ").nth(1).map(|w| w.trim_end_matches(')').into()).unwrap_or_default();
+                l.stopped = false;
+            } else if m.starts_with("start pid=") {
+                l.pref = word(m, "cpuSource=");
+                l.hwinfo = word(m, "hwinfo=");
+                l.started_at = ts.into();
+                l.source.clear();
+                l.source_at.clear();
+                l.source_was.clear();
+                l.backend.clear();
+                l.backend_why.clear();
+                l.stopped = false;
+            } else if let Some(r) = m.strip_prefix("fan backend: ") {
+                let (n, w) = r.split_once(" (").unwrap_or((r, ""));
+                l.backend = n.into();
+                l.backend_why = w.strip_suffix(')').unwrap_or(w).into();
+            } else if m.starts_with("exit: ") {
+                l.stopped = true;
+                l.state = "exit".into();
+                if let Some(r) = m.strip_prefix("exit: set ") {
+                    l.rpm = r.split(' ').next().unwrap_or("").into();
+                }
+            } else if let Some(r) = m.strip_prefix("fallback ") {
+                l.rpm = r.split(' ').next().unwrap_or("").into();
+                l.state = "fallback".into();
+            }
+        }
+        let w = read_json(cfg).get("cpuWatch").get("log").text();
+        l.watch_path = cfg.with_file_name(if w.is_empty() { "cpu-watch.log" } else { &w });
+        l.watch = tail_lines(&l.watch_path, 16 << 10);
+        l.watch = l.watch.split_off(l.watch.len().saturating_sub(8));
+        l
+    }
+    pub fn source_line(&self) -> String {
+        let hw = if self.hwinfo.eq_ignore_ascii_case("true") { ", older extra source on" } else { "" };
+        let pref = if self.pref.is_empty() { String::new() } else { format!(" (set to {}{hw})", source_label(&self.pref)) };
+        if self.stopped {
+            return format!("CPU source: none, the fan program has stopped{pref}");
+        }
+        if self.source.is_empty() {
+            return format!("CPU source: {}{pref}", if self.started_at.is_empty() { "not in the log yet" } else { "starting" });
+        }
+        format!("CPU source: {} since {}{pref}", source_label(&self.source), self.source_at)
+    }
+    pub fn backend_line(&self) -> String {
+        match self.backend.as_str() {
+            "lhm" => format!("Fan control: board fan headers ({})", self.backend_why.replace("LibreHardwareMonitor, ", "")),
+            "razer" => "Fan control: Razer laptop fans through razer-cli".into(),
+            "none" => format!("Fan control: none, temps are shown and no fan is set ({})", self.backend_why),
+            "" => "Fan control: not in the log yet".into(),
+            b => format!("Fan control: {b}"),
+        }
+    }
+}
+pub fn source_label(s: &str) -> String {
+    match s.to_lowercase().as_str() {
+        "throttlestop" => "older source (log file)".into(),
+        "hwinfo" => "older source (shared memory)".into(),
+        "lhm" => "the CPU's own sensor (PawnIO)".into(),
+        "gpu-only" => "none, GPU temp only".into(),
+        _ => s.into(),
+    }
+}
+/// a log line for people: no humidity, temps to one decimal
+pub fn clean_line(l: &str) -> String {
+    l.split(' ').filter(|w| !w.starts_with("humidity=") && !w.starts_with("rh=")).map(|w| match w.split_once('=') {
+        Some((k, v)) if ["cpu", "gpu", "avg", "outdoor", "room"].contains(&k) => v.parse::<f64>().map(|v| format!("{k}={}", net::f1(v))).unwrap_or(w.into()),
+        _ => w.to_string(),
+    }).collect::<Vec<_>>().join(" ")
+}
+
+/// ambient.json: (outdoor temp, place, "updated" time) when it is fresh and of the configured place
+pub fn outdoor(cfg: &Path, c: &J) -> Option<(f64, String, String)> {
+    let a = read_json(&cfg.with_file_name("ambient.json"));
+    let near = |k: &str| {
+        let w = if c.get("location").get(k).is_null() { c.get(k) } else { c.get("location").get(k) };
+        a.get(k).num().zip(w.dbl()).is_some_and(|(x, y)| (x - net::rd(y, 2)).abs() <= 0.011)
+    };
+    let at = a.get("at").text();
+    let t = T::parse(&at)?;
+    let off = at.get(19..).unwrap_or("").trim_start_matches(|c: char| c == '.' || c.is_ascii_digit());
+    let mut t = t;
+    if off.starts_with('Z') {
+        t = T(t.0 + win::tz_minutes() * 60000);
+    } else if off.len() == 6 {
+        let m = off[1..3].parse::<i64>().ok()? * 60 + off[4..6].parse::<i64>().ok()?;
+        t = T(t.0 + (win::tz_minutes() - if off.starts_with('-') { -m } else { m }) * 60000);
+    }
+    let age = win::now().since(t);
+    (near("latitude") && near("longitude") && (-600.0..=7200.0).contains(&age)).then(|| Some((a.get("tempC").num()?, a.get("name").text(), t.hms()[..5].to_string())))?
+}
+pub fn amb_on(c: &J) -> bool {
+    c.get("ambientEnabled").is_null() || crate::engine::cfg_on(c.get("ambientEnabled"))
+}
+/// (estimate, where from)
+pub fn room(cfg: &Path, c: &J) -> (f64, &'static str) {
+    let p = store::indoor_params(c);
+    let o = if amb_on(c) { outdoor(cfg, c).map(|o| o.0) } else { None };
+    (store::indoor(p, o), if p.2 { "fixed" } else if o.is_some() { "outdoor" } else { "roomTempC" })
+}
+/// every fan header the config or the fan task knows
+pub fn fan_names(cfg: &Path) -> Vec<String> {
+    let mut v: Vec<String> = vec![];
+    let c = read_json(cfg);
+    let s = read_json(&cfg.with_file_name("fan-status.json"));
+    for (o, k) in [(&c, "match"), (&c, "name"), (&s, "name")] {
+        for h in o.get("headers").items() {
+            let n = h.get(k).text();
+            if !n.is_empty() && !v.iter().any(|x| x.eq_ignore_ascii_case(&n)) {
+                v.push(n);
+            }
+        }
+    }
+    v
+}

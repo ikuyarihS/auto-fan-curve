@@ -1,0 +1,35 @@
+//! FanCurveApp.exe: tray, window, headless commands.
+
+pub mod cli;
+pub mod gui;
+pub mod plugin;
+pub mod raster;
+pub mod state;
+pub mod store;
+pub mod sys;
+pub mod tray;
+
+use std::path::PathBuf;
+
+pub fn main() -> i32 {
+    let a: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(c) = cli::run(&a) {
+        return c;
+    }
+    let first = a.first().map(|s| s.as_str()).unwrap_or("");
+    let known = first.is_empty() || first == "--config" || first == "--window" || first.eq_ignore_ascii_case("--tray") || first == "--run-key" || first.starts_with("--run-key=");
+    if !known {
+        eprintln!("unknown option {first}: usage FanCurveApp.exe [--config <json>] [--tray] | <command> (--help lists them)");
+        return 2;
+    }
+    let key = match cli::run_key(&a) {
+        Ok(k) => k,
+        Err(c) => return c,
+    };
+    let cfg = cli::arg(&a, "--config").map(PathBuf::from).unwrap_or_else(sys::find_config);
+    let cfg = std::path::absolute(&cfg).unwrap_or(cfg);
+    if first == "--window" {
+        return gui::run(cfg, key);
+    }
+    tray::run(cfg, !a.iter().any(|x| x.eq_ignore_ascii_case("--tray")))
+}

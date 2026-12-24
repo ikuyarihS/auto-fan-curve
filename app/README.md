@@ -458,6 +458,9 @@ Run these from the repo root (any drive):
    one too). Undo: same command with `-Remove`.
 3. Run "Fan Curve" from the Start Menu. No admin prompt.
 
+The fan task and the app also exist in Rust (`rust/`, 2.0.0, a preview: a pre-release of its own, tag `rust-v2.0.0`): the same settings and files, a
+fraction of the memory. Build, shadow mode, switching and what it supports: `rust/README.md` in the repo.
+
 ## Driving it from Claude Code / scripts
 
 Every command runs headless (no window) and exits 0 on success. `FanCurveApp.exe --help` and
