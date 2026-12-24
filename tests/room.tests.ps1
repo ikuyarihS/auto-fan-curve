@@ -45,6 +45,7 @@ $Script = Join-Path $root 'fan-curve.ps1'
 $fails = New-Object System.Collections.Generic.List[string]; $passed = 0
 function Test-Run([string]$s) { return (-not $Only -or @($Only -split ',') -contains $s) }
 function Test-That([bool]$ok, [string]$what) { if ($ok) { $script:passed++ } else { $script:fails.Add($what) } }
+. (Join-Path $root 'tests\shared.ps1')
 
 $perr = $null
 $ast = [System.Management.Automation.Language.Parser]::ParseFile($Script, [ref]$null, [ref]$perr)
@@ -207,8 +208,8 @@ try {
 
     # ---- 3 the app's twin: FanCurveApp.exe --room-estimate (the Room (est.) value) equals the script's for every fixture ----
     if (Test-Run 'app') {
-        $exe = Get-ChildItem -LiteralPath (Join-Path $root 'app\bin') -Recurse -Filter 'FanCurveApp.exe' -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 1
-        if (-not $exe) { $fails.Add('app: FanCurveApp.exe not built (dotnet build app -c Release)') } else {
+        $exe = Get-AppExe $root
+        if (-not $exe) { $fails.Add('app: FanCurveApp.exe is not there and could not be built') } else {
             foreach ($f in $fx) {
                 # a WinExe: run it with its stdout redirected to a file (as tests/smart.tests.ps1 does) and wait for it
                 $so = Join-Path $work ($f.n + '.app.out')

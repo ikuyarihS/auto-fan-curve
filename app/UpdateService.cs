@@ -128,8 +128,10 @@ namespace FanCurveApp
         // end, copies the app files over the exe's folder and fan-curve.ps1, install-task.ps1, fan-curve.example.json and lhm\
         // over the folder that holds fan-curve.ps1 (your fan-curve.json is not in the zip, so it is never replaced; in the
         // split layout the files there are backed up to <stage>\_root-backup first) and starts the app again; null when the
-        // swap started, else the reason it did not
-        public static async Task<string> DownloadAndSwapAsync(Release r, IProgress<string> progress)
+        // swap started, else the reason it did not. ready: awaited right before the swap starts (the app then ends within the
+        // 60 s the swap waits for it); false = the app is closing, no swap
+        internal static Action<ProcessStartInfo> StartSwap = psi => Process.Start(psi)?.Dispose();   // a test puts its own here
+        public static async Task<string> DownloadAndSwapAsync(Release r, IProgress<string> progress, Func<Task<bool>> ready = null)
         {
             var dir = InstallDir();
             var scripts = ScriptDir() ?? dir;
@@ -152,7 +154,9 @@ namespace FanCurveApp
             var psi = new ProcessStartInfo("powershell.exe",
                 $"-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File \"{ps1}\" -WaitPid {Environment.ProcessId} -From \"{stage}\" -To \"{dir}\" -Scripts \"{scripts}\" -Exe \"{exe}\"")
             { UseShellExecute = false, CreateNoWindow = true };
-            Process.Start(psi);
+            // not in a job (Helper): it has to outlive this app. It ends by itself: 60 s for the app, then the copy
+            if (ready != null && !await ready()) return "the app is closing";
+            StartSwap(psi);
             var where = string.Equals(scripts, dir, StringComparison.OrdinalIgnoreCase) ? "" : " (app in " + dir + ", fan-curve.ps1 in " + scripts + ")";
             progress?.Report("Installing " + r.Tag + where + ", the app starts again in a moment.");
             return null;

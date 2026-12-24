@@ -197,6 +197,7 @@ namespace FanCurveApp
         readonly List<(Point A, Point B)> plotSegs = new List<(Point A, Point B)>();
         Canvas PlotCanvas => plotCanvas ?? chart;
         bool startupSync, entered;
+        bool targetShown;   // the Target mode group is drawn ("mode" was "target" when the file was read)
         readonly bool liveConfig;
         Dictionary<string, string> loadedTexts = new Dictionary<string, string>();
         static readonly (string Value, string Label)[] CpuChoices =
@@ -249,14 +250,47 @@ namespace FanCurveApp
             Loaded += (s, e) => Entrance();
             BuildTray();
             RegisterProfileHotkey();
-            if (Application.Current != null) Application.Current.SessionEnding += (s, e) => ExitApp();
+            if (Application.Current != null) Application.Current.SessionEnding += (s, e) => ExitApp(true);
             timer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(3) };
-            timer.Tick += (s, e) => { tick++; RefreshLogs(); if (IsVisible || tick % 5 == 0) RefreshState(); };
+            timer.Tick += (s, e) =>
+            {
+                tick++; RefreshLogs(); if (IsVisible || tick % 5 == 0) RefreshState();
+                // a young collection after each refresh: what the last one drew is given back at once
+                GC.Collect(1, GCCollectionMode.Forced, true, false);
+                if (!IsVisible && (DateTime.UtcNow - lastTrim).TotalMinutes >= 10) TrimMemory();
+            };
             timer.Start();
+            IsVisibleChanged += (s, e) => { if (IsVisible) { RefreshLogs(); RefreshState(); } else TrimSoon(); };
+            TrimSoon();   // started in the tray: trimmed once the first ticks are done
             // the first task state poll and the after-update task restart are posted too (same cause as the start checks
             // above: an await started here resumes off the UI thread and its label write throws unseen)
             Dispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.Background, new Action(RefreshState));
             PostCheck(AfterSwap);
+        }
+
+        // v1.2.5 memory: hidden in the tray the app gives back what the open window left behind: a compacting collection that
+        // returns free memory to Windows, then the working set trimmed, 5 s after it hides and every 10 minutes while hidden
+        // (paged back in on use)
+        [System.Runtime.InteropServices.DllImport("psapi.dll")] static extern bool EmptyWorkingSet(IntPtr process);
+        DateTime lastTrim = DateTime.MinValue;
+        DispatcherTimer trimTimer;   // one, however often the window is hidden and shown
+        void TrimSoon()
+        {
+            lastTrim = DateTime.UtcNow;
+            if (trimTimer == null)
+            {
+                trimTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(5) };
+                trimTimer.Tick += (s, e) => { trimTimer.Stop(); TrimMemory(); };
+            }
+            trimTimer.Stop(); trimTimer.Start();
+        }
+        internal void TrimMemory()
+        {
+            if (headless || IsVisible) return;
+            lastTrim = DateTime.UtcNow;
+            GC.Collect(2, GCCollectionMode.Aggressive, true, true);
+            GC.WaitForPendingFinalizers();
+            try { using (var me = System.Diagnostics.Process.GetCurrentProcess()) EmptyWorkingSet(me.Handle); } catch { }
         }
 
         // after Update now the swap script starts the app again, but the RazerFanCurve task keeps running the old fan-curve.ps1
@@ -611,7 +645,7 @@ namespace FanCurveApp
         internal static string SinceLine(HealthItem h) => h.SinceAt is DateTime t ? "Since " + t.ToString("d MMM HH:mm", CultureInfo.InvariantCulture) : (h.Since.Length > 0 ? "Since " + h.Since : "");
         // from the fan task's last report: fan-status.json when fresh, else fan-auto.json when fresh (the laptop); the clock
         // only from a fresh report, the warnings also from a status a stopped task left (they hold until the task clears them)
-        void UpdateHealthAndClock()
+        (List<HealthItem> Items, double? Mhz, double? Max) HealthAndClock()
         {
             List<HealthItem> items = new List<HealthItem>(); double? mhz = null, max = null;
             if (fanStatus != null && !fanStatus.Stale(DateTime.Now)) { items = fanStatus.Health; mhz = fanStatus.CpuMHz; max = fanStatus.CpuMaxMHz; }
@@ -622,6 +656,11 @@ namespace FanCurveApp
                 else if (fanStatus != null) items = fanStatus.Health;
                 else if (a.Present) items = a.Health;
             }
+            return (items, mhz, max);
+        }
+        void UpdateHealthAndClock()
+        {
+            var (items, mhz, max) = HealthAndClock();
             var line = ClockLine(mhz, max);
             // no clock yet = no line (no gap); once a clock has shown, a missing one keeps its space (Hidden), so a gap in the
             // reports never moves the stat cards
@@ -992,6 +1031,8 @@ namespace FanCurveApp
         // the panel when the work area has room), else it overlays the dashboard over a scrim; it slides in over motion.panel
         void ShowView(bool settings)
         {
+            // "mode" changed in the file since it was read: its group comes or goes when Settings opens (never over unsaved edits)
+            if (settings && !settingsShown && loaded.Count > 0 && loadError == null && targetShown != TargetModeOn(cfgPath) && Changed().Count == 0 && !HeadersDirty) LoadConfig();
             settingsShown = settings;
             if (dashView == null || settingsView == null || panelBorder == null) return;
             if (headless && RenderWidth <= 0)
@@ -1141,11 +1182,77 @@ namespace FanCurveApp
             installBtn.IsEnabled = false;
             try
             {
-                var err = await UpdateService.DownloadAndSwapAsync(pendingUpdate, new Progress<string>(m => UpdStatus(m)));
-                if (err != null) { UpdStatus("Update failed: " + err); installBtn.IsEnabled = true; return; }
-                Application.Current.Shutdown();
+                var err = await UpdateService.DownloadAndSwapAsync(pendingUpdate, new Progress<string>(m => UpdStatus(m)), ActionDone);
+                if (err != null) { UpdStatus("Update failed: " + err); updating = false; installBtn.IsEnabled = true; return; }
+                ExitApp();
             }
-            catch (Exception e) { UpdStatus("Update failed: " + UpdateService.Reason(e)); installBtn.IsEnabled = true; }
+            catch (Exception e) { UpdStatus("Update failed: " + UpdateService.Reason(e)); updating = false; installBtn.IsEnabled = true; }
+        }
+
+        // v1.2.5: the swap waits 60 s for the app to end, and the app does not end while the fan task is being turned on, off or
+        // restarted: so that finishes first, and from then on no new one starts. false = the app is closing
+        bool updating;
+        async Task<bool> ActionDone()
+        {
+            if (actionBusy) UpdStatus("Downloaded. The update goes on once the fan task is done turning on, off or restarting...");
+            while (actionBusy && !exiting) await Task.Delay(200);
+            updating = !exiting;
+            return updating;
+        }
+
+        // --process-test: the swap starts only after a running task action, and no action starts after it. A zip served on this
+        // PC, no real swap; the _update folder it makes beside the test's exe is removed when it was not there before
+        internal static void UpdateWaitTest(string cfg, string dir, Action<bool, string> check)
+        {
+            var disp = System.Windows.Threading.Dispatcher.CurrentDispatcher;
+            System.Threading.SynchronizationContext.SetSynchronizationContext(new System.Windows.Threading.DispatcherSynchronizationContext(disp));
+            void Pump(Func<bool> until, int ms)
+            {
+                for (var sw = System.Diagnostics.Stopwatch.StartNew(); sw.ElapsedMilliseconds < ms && !until(); System.Threading.Thread.Sleep(10))
+                {
+                    var f = new System.Windows.Threading.DispatcherFrame();
+                    disp.BeginInvoke(System.Windows.Threading.DispatcherPriority.Background, new Action(() => f.Continue = false));
+                    System.Windows.Threading.Dispatcher.PushFrame(f);
+                }
+            }
+            var pack = Path.Combine(dir, "pack"); Directory.CreateDirectory(pack); File.WriteAllText(Path.Combine(pack, "FanCurveApp.exe"), "x");
+            var zip = Path.Combine(dir, "a.zip"); System.IO.Compression.ZipFile.CreateFromDirectory(pack, zip);
+            var bytes = File.ReadAllBytes(zip);
+            var srv = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0); srv.Start();
+            var serve = Task.Run(async () =>
+            {
+                using (var c = await srv.AcceptTcpClientAsync())
+                using (var s = c.GetStream())
+                {
+                    await s.ReadAsync(new byte[8192]);
+                    await s.WriteAsync(System.Text.Encoding.ASCII.GetBytes("HTTP/1.1 200 OK\r\nContent-Length: " + bytes.Length + "\r\nConnection: close\r\n\r\n"));
+                    await s.WriteAsync(bytes);
+                }
+            });
+            var upd = Path.Combine(UpdateService.InstallDir(), "_update"); bool had = Directory.Exists(upd);
+            var real = UpdateService.StartSwap; int swaps = 0, acts = 0;
+            var w = new MainWindow(cfg, true, false) { updateTrail = new List<string>() };
+            try
+            {
+                UpdateService.StartSwap = psi => swaps++;
+                using (var gate = new System.Threading.ManualResetEventSlim())
+                {
+                    var act = w.RunAction(() => { gate.Wait(30000); return new TaskState { State = "Running" }; }, null);
+                    var rel = new UpdateService.Release { Tag = "v9.9.9", AssetName = "auto-fan-curve-9.9.9.zip", AssetUrl = "http://127.0.0.1:" + ((System.Net.IPEndPoint)srv.LocalEndpoint).Port + "/a.zip" };
+                    var up = UpdateService.DownloadAndSwapAsync(rel, null, w.ActionDone);
+                    Pump(() => up.IsCompleted || w.updateTrail.Count > 0, 20000); Pump(() => up.IsCompleted, 1000);
+                    check(!up.IsCompleted && swaps == 0 && w.updateTrail.Count == 1, "Update now while the fan task is being restarted: downloaded, the swap waits and the app says so (swaps " + swaps + ", \"" + string.Join("|", w.updateTrail) + "\")");
+                    gate.Set(); Pump(() => up.IsCompleted, 10000);
+                    check(act.IsCompleted && up.IsCompleted && up.Result == null && swaps == 1, "the task action is done: the swap starts, once (swaps " + swaps + ")");
+                }
+                var late = w.RunAction(() => { acts++; return new TaskState { State = "Running" }; }, null); Pump(() => late.IsCompleted, 3000);
+                check(acts == 0, "after the swap started no task action starts");
+            }
+            finally
+            {
+                UpdateService.StartSwap = real; srv.Stop(); w.Close();
+                if (!had) try { Directory.Delete(upd, true); } catch { }
+            }
         }
 
         // one column, read top to bottom: the live status hero, the curve card (chart, a compact point table, presets
@@ -1236,7 +1343,16 @@ namespace FanCurveApp
             var cpuM = StatCard("CPU", GlyphCpu, cpuText, true);
             var gpuM = StatCard("GPU", GlyphGpu, gpuText, true);
             // v1.2.2: the CPU clock under the CPU card's cue (fan-status.json / fan-auto.json cpuMHz, cpuMaxMHz), hidden with no reading
-            if (cpuM.Child is StackPanel cpuStack) cpuStack.Children.Add(clockText);
+            if (cpuM.Child is StackPanel cpuStack)
+            {
+                // v1.2.5: the number the Profile card's "Keep CPU under" holds, on the gauge it is about
+                cpuKeepText.FontSize = Tokens.TextCue; cpuKeepText.TextWrapping = TextWrapping.Wrap; cpuKeepText.TextAlignment = TextAlignment.Center;
+                cpuKeepText.HorizontalAlignment = HorizontalAlignment.Center; cpuKeepText.Margin = new Thickness(0, Tokens.S0, 0, 0); cpuKeepText.Visibility = Visibility.Collapsed;
+                System.Windows.Documents.Typography.SetNumeralAlignment(cpuKeepText, FontNumeralAlignment.Tabular);
+                cpuKeepText.SetResourceReference(TextBlock.ForegroundProperty, "TextFillColorSecondaryBrush");
+                AutomationProperties.SetName(cpuKeepText, "CPU target");
+                cpuStack.Children.Add(cpuKeepText); cpuStack.Children.Add(clockText);
+            }
             var powerM = StatCard("CPU power", GlyphPowerW, powerText, true);
             ToolTipService.SetToolTip(powerM, PowerTip(null, null));
             powerCard = powerM; powerM.Visibility = Visibility.Collapsed;
@@ -1536,7 +1652,10 @@ namespace FanCurveApp
                 UpdateFansOff();
                 sliders.Clear(); curvePanel.Children.Clear(); settingsPanel.Children.Clear();
                 // grouped as Curve / Target mode / Room and outdoor / Backend, each group under its own header
-                var setShown = ConfigStore.Settings.Where(x => loaded.ContainsKey(x.Path) && !LegacyPaths.Contains(x.Path)).ToList();
+                // v1.2.5: the Target mode group only while "mode" is "target" (its numbers drive nothing else); a file that has
+                // the keys keeps them, a Save never touches a key it shows no box for
+                targetShown = TargetModeOn(cfgPath);
+                var setShown = ConfigStore.Settings.Where(x => loaded.ContainsKey(x.Path) && !LegacyPaths.Contains(x.Path) && (targetShown || GroupOf(x.Path) != TargetGroup)).ToList();
                 // every group the Field table names shows, the known ones first in their fixed order
                 foreach (var setGroup in SettingGroups.Concat(setShown.Select(x => GroupOf(x.Path))).Concat(reGroupRows.Keys).Distinct().ToList())
                 {
@@ -1545,7 +1664,7 @@ namespace FanCurveApp
                     // a target key the file lacks (target mode): a box at the script default (Field.Default), so the group
                     // shows every target number; the window's Save adds that one key (ConfigEdit.InsertMissing) once its value
                     // differs from the default, every other byte of the file kept; a key that cannot be added keeps the hint
-                    var missing = setGroup == TargetGroup && TargetModeOn(cfgPath)
+                    var missing = setGroup == TargetGroup && targetShown
                         ? ConfigStore.Settings.Where(x => GroupOf(x.Path) == setGroup && !loaded.ContainsKey(x.Path)).ToList() : new List<Field>();
                     var added = missing.Where(x => x.Insertable).ToList();
                     foreach (var mf in added) loaded[mf.Path] = mf.Default;
@@ -1626,7 +1745,16 @@ namespace FanCurveApp
             ContentPresenter host;
             string error = "";
 
-            public NumberBox(Field f, bool compact)
+            // the text changed by hand and is not taken yet; Editing: such text (or a rejected one) is in the box
+            public event Action TextEdited;
+            public bool Editing => box.Text != ConfigStore.FormatNumber(Value) || typedError.Length > 0;
+            // show v as the stored value: any text being typed and its error go
+            public void Show(double v) { Value = v; box.Text = ConfigStore.FormatNumber(v); SetTyped(""); }
+            // take a typed number that is complete and in range; anything else stays as it is in the box
+            public void CommitTyped() { if (Editing && ParseNumber(box.Text, Field.Unit, Field.Thousands) is double v && v >= Minimum && v <= Maximum) Commit(); }
+
+            // flank: - and + stand at both sides of the box, the unit inside it (the dashboard's "Keep CPU under [-] 75 °C [+]")
+            public NumberBox(Field f, bool compact, bool flank = false)
             {
                 Field = f; this.compact = compact;
                 Focusable = false; IsTabStop = false;
@@ -1660,7 +1788,31 @@ namespace FanCurveApp
                 // the box keeps its full width (value plus both steppers) at every panel width (gate r23 B1: the minus covered
                 // the value at 330-390 px); no unit beside it, so every form row stays 40 px and nothing is cut
                 boxHost.MinWidth = box.MinWidth;
-                root.Children.Add(boxHost); root.Children.Add(hint);
+                if (flank)
+                {
+                    spinHost.Children.Clear(); boxHost.Children.Remove(spinHost); SpinHost = null;
+                    var unit = new TextBlock { Text = f.Unit, FontSize = Tokens.TextBody, IsHitTestVisible = false, HorizontalAlignment = HorizontalAlignment.Right, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, Tokens.S3, 0) };
+                    unit.SetResourceReference(TextBlock.ForegroundProperty, "TextFillColorSecondaryBrush");
+                    boxHost.Children.Add(unit);
+                    box.MinWidth = boxHost.MinWidth = Tokens.TargetBox; box.Padding = new Thickness(Tokens.S2, Tokens.S1, Tokens.S6 + Tokens.S2, Tokens.S1); box.FontWeight = FontWeights.SemiBold;
+                    var line = new StackPanel { Orientation = Orientation.Horizontal };
+                    foreach (var rb in new[] { down, up })
+                    {
+                        rb.Width = rb.Height = Tokens.TargetMin; rb.Margin = new Thickness(rb == up ? Tokens.S1 : 0, 0, rb == down ? Tokens.S1 : 0, 0); rb.BorderThickness = new Thickness(Tokens.Hairline);
+                        // the theme's own fill, so hover and press show
+                        rb.ClearValue(Control.BackgroundProperty); rb.SetResourceReference(Control.BorderBrushProperty, "ControlStrongStrokeColorDefaultBrush");
+                    }
+                    line.Children.Add(down); line.Children.Add(boxHost); line.Children.Add(up);
+                    // the theme's clear button (an x in a focused box) would cover the unit and widen the box
+                    void HideClear(DependencyObject d)
+                    {
+                        for (int i = 0; i < VisualTreeHelper.GetChildrenCount(d); i++) { var c = VisualTreeHelper.GetChild(d, i); if (c is Button x) x.Visibility = Visibility.Collapsed; else HideClear(c); }
+                    }
+                    box.GotKeyboardFocus += (o, e) => HideClear(box);
+                    root.Children.Add(line);   // its owner shows Error in a line of its own, so the row keeps its height
+                }
+                else { root.Children.Add(boxHost); root.Children.Add(hint); }
+                box.TextChanged += (o, e) => { if (box.Text != ConfigStore.FormatNumber(Value)) TextEdited?.Invoke(); };
                 ShowHint();
             }
 
@@ -2716,7 +2868,7 @@ namespace FanCurveApp
                 return;
             }
             UpdateCurveBounds();
-            var errs = ConfigStore.Validate(Current());
+            var errs = ConfigStore.Validate(Current(), targetShown);
             errs.AddRange(HeaderErrors());
             var rerr = new List<string>();
             ReadReactiveUi(rerr);
@@ -2775,13 +2927,14 @@ namespace FanCurveApp
 
         async Task RunAction(Func<TaskState> act, string doneMsg, string savedMsg = null)
         {
-            if (actionBusy) return;
+            if (actionBusy || updating) return;
             actionBusy = true; stateSeq++;          // a state poll started before this action is now stale
             toggleBtn.IsEnabled = false; toggleBtn.Opacity = 0.5; Validate(); UpdateTray();
             TaskState st;
             try { st = await Task.Run(act); }
             catch (Exception ex) { st = new TaskState { State = "Error", Detail = ex.Message }; }
             actionBusy = false; stateSeq++;
+            if (quitAfter) { ExitApp(); return; }
             ApplyState(st);
             // Save's message: the save itself stands, so keep it and add what the restart did when it did not come back
             if (doneMsg != null) saveText.Text = st.State == "Error" || (!st.Running && st.Detail.Length > 0) ? (savedMsg != null ? savedMsg + " Restart: " : "") + st.Detail : doneMsg;
@@ -2806,6 +2959,8 @@ namespace FanCurveApp
         void ApplyState(TaskState st)
         {
             task = st;
+            UpdateTray();
+            if (!headless && !IsVisible && LastView != null) return;   // hidden: only the tray; showing the window reads it again
             string detail = st.Detail.Length > 0 ? ": " + st.Detail : "";
             switch (st.State)
             {
@@ -2830,7 +2985,6 @@ namespace FanCurveApp
             if (TryFindResource("AccentFillColorDefaultBrush") is System.Windows.Media.SolidColorBrush acc) powerGlow.Color = acc.Color;
             powerGlow.BeginAnimation(System.Windows.Media.Effects.DropShadowEffect.OpacityProperty,
                 new DoubleAnimation(st.Running ? 0.6 : 0, TimeSpan.FromMilliseconds(Tokens.MotionStateMs)) { EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut } });
-            UpdateTray();
             stateDot.SetResourceReference(SH.Shape.FillProperty, st.Running ? "SystemFillColorSuccessBrush" : st.State == "Error" ? "SystemFillColorCriticalBrush" : "ControlStrongFillColorDefaultBrush");
             pillText.Text = PillWord(st.State);
             pill.SetResourceReference(Border.BackgroundProperty, st.Running ? "SystemFillColorSuccessBackgroundBrush" : st.State == "Error" ? "SystemFillColorCriticalBackgroundBrush" : "SubtleFillColorSecondaryBrush");
@@ -2860,8 +3014,23 @@ namespace FanCurveApp
             }
         }
 
+        // the refresh while the window is hidden: nothing is drawn (showing the window runs a whole refresh); only what the tray
+        // needs is read: the running profile for its tip and menu, and a new cooling warning for its toast
+        void RefreshHidden()
+        {
+            fanStatus = FanStatus.Read(cfgPath);
+            if (fanStatus != null && (fansOff || fanStatus.Old(DateTime.Now))) fanStatus = null;
+            ToastNewHealth(HealthAndClock().Items);
+            LoadProfileSet();
+            ctl = ControlState.Read(cfgPath);
+            autoSt = AutoState.Read(cfgPath);
+            UpdateTrayProfile();
+        }
+
         void RefreshLogs()
         {
+            // LastView: the constructor's first refresh always fills the window
+            if (!headless && !IsVisible && LastView != null) { RefreshHidden(); return; }
             LiveView v = null; string logErr = null;
             try { v = LogTail.Read(cfgPath); }
             catch (Exception ex) { logErr = ex.Message; }
@@ -3311,6 +3480,9 @@ namespace FanCurveApp
             public const int MotionFeedbackMs = 100, MotionStateMs = 150, MotionPanelMs = 200, MotionEntranceMs = 250, MotionStaggerMs = 40, EntranceRows = 8;
             // number box step buttons (first repeat, then every) and the tray hint balloon
             public const int RepeatDelayMs = 400, RepeatIntervalMs = 80, BalloonMs = 3000;
+            // v1.2.5 "Keep CPU under": the box's width; how long after the last click, or typed digit, the change is saved
+            public const double TargetBox = 88;
+            public const int TargetSaveMs = 700, TargetTypeMs = 1500;
             // v1.2.2 the cooling health banner (an InfoBar, Fluent caution tones, opaque so text contrast measures as drawn):
             // fill, edge and icon per theme; the toast (a tray balloon, one per new warning) stays up this long
             public static readonly System.Windows.Media.Color WarnFillDark = Rgb(0x43, 0x35, 0x19), WarnFillLight = Rgb(0xFF, 0xF4, 0xCE),
@@ -4508,7 +4680,7 @@ namespace FanCurveApp
             if (tray == null) return;
             // the tray tip says the same friendly word as the pill (PillWord), never the raw TaskState name
             string st = PillWord(task.Running ? "Running" : task.State);
-            string tip = "Fan curve: " + st + TrayProfileWord();
+            string tip = quitAfter ? "Fan curve: closing once the fan task is done" : "Fan curve: " + st + TrayProfileWord();
             tray.Text = tip.Length > 63 ? ("Fan curve: " + st).Length > 63 ? "Fan curve" : "Fan curve: " + st : tip;
             trayOn.Enabled = !actionBusy && task.CanToggle && !task.Running;
             trayOff.Enabled = !actionBusy && task.Running;
@@ -4547,11 +4719,15 @@ namespace FanCurveApp
             SyncStartup();
         }
 
-        void ExitApp()
+        // Exit while the fan task is being turned on, off or restarted waits for that to finish (each step has its limit): its
+        // helper ends with the app, and it is what puts the fan back to auto. now: Windows is shutting down, no waiting
+        bool quitAfter;
+        void ExitApp(bool now = false)
         {
             if (exiting) return;
+            if (actionBusy && !now) { quitAfter = true; Hide(); UpdateTray(); return; }
             exiting = true;
-            timer?.Stop();
+            timer?.Stop(); trimTimer?.Stop(); tgtTimer?.Stop();
             UnregisterProfileHotkey();
             if (tray != null) { tray.Visible = false; tray.Dispose(); }
             Close();
@@ -4560,6 +4736,7 @@ namespace FanCurveApp
 
         protected override void OnClosing(CancelEventArgs e)
         {
+            SaveTarget();   // a "Keep CPU under" change still waiting is saved before the window hides or the app ends
             if (!exiting && !headless)
             {
                 e.Cancel = true;

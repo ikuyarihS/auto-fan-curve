@@ -115,6 +115,8 @@ namespace FanCurveApp
                 case "--after-swap": return MainWindow.Cli(args, cfg);
                 case "--why-caption-test": return WhyCaptionTest.Run(args);
                 case "--toast-test": return HealthToastTest.Run(args);
+                case "--process-test": if (args.Length < 3) NewApp(); return ProcessTest.Run(args);
+                case "--target-test": NewApp(); return MainWindow.TargetTest();
                 case "--room-estimate": return CliRoom(args, cfg);
             }
             // the window path takes only --config <json>, --tray and the tests' --run-key: any other leading argument (an
@@ -200,6 +202,10 @@ Test:
                                    room=<C> source=fixed|outdoor|roomTempC, the same value fan-curve.ps1 logs
   --toast-test                     the cooling-check toast record (no window, no tray): a warning raised while the app
                                    was closed toasts once after the tray exists; exit 0 = all pass, 1 = a fail
+  --target-test                    the dashboard's ""Keep CPU under"" control on temp copies of a config (no window shown):
+                                   what it saves, when, and what it leaves alone; exit 0 = all pass, 1 = a fail
+  --process-test                   nothing is left behind: a helper that hangs, an app ended by force, repeated windows and
+                                   helper runs with handles and threads counted; exit 0 = all pass, 1 = a fail
   --smoke [--config <json>]        build the window without showing it
 Run:
   --task state|start|stop|restart  the fan-curve scheduled task (stop puts the fan back in auto)
@@ -284,20 +290,14 @@ Config keys: app/README.md, section ""Driving it from Claude Code / scripts"".";
             {
                 string copy = Path.Combine(dir, "fan-curve.json");
                 File.Copy(p, copy);
-                var psi = new System.Diagnostics.ProcessStartInfo("powershell.exe")
-                {
-                    UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true,
-                };
+                var psi = new System.Diagnostics.ProcessStartInfo("powershell.exe");
                 foreach (var x in new[] { "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", ps1, "-Config", copy, "-SimTemps", temps }) psi.ArgumentList.Add(x);
                 if (!string.IsNullOrEmpty(amb)) { psi.ArgumentList.Add("-SimAmbientC"); psi.ArgumentList.Add(amb); }
-                using (var pr = System.Diagnostics.Process.Start(psi))
-                {
-                    var err = pr.StandardError.ReadToEndAsync();
-                    Console.Write(pr.StandardOutput.ReadToEnd());
-                    pr.WaitForExit();
-                    var e = err.Result; if (e.Length > 0) Console.Error.Write(e);
-                    return pr.ExitCode;
-                }
+                var pr = Helper.Run(psi, 30 * 60000);
+                Console.Write(pr.Out);
+                if (pr.Err.Length > 0) Console.Error.Write(pr.Err);
+                if (pr.TimedOut) Console.Error.WriteLine("the simulation did not finish in 30 minutes and was ended");
+                return pr.TimedOut ? 1 : pr.Code;
             }
             finally { try { Directory.Delete(dir, true); } catch { } }
         }

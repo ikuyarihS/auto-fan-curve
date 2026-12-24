@@ -984,10 +984,12 @@ namespace FanCurveApp
             return e;
         }
 
-        public static List<string> Validate(IDictionary<string, double> v)
+        // target false: "mode" is not "target", so the Target mode numbers drive nothing, the window hides them and a value
+        // out of range there never blocks a save of something else
+        public static List<string> Validate(IDictionary<string, double> v, bool target = true)
         {
             var e = new List<string>();
-            foreach (var f in Settings.Where(f => v.ContainsKey(f.Path))) FieldErrors(f, v[f.Path], e);
+            foreach (var f in Settings.Where(f => v.ContainsKey(f.Path) && (target || f.Group != GroupTarget))) FieldErrors(f, v[f.Path], e);
             double min = Get(v, "$.minRpm", HwMinRpm), max = Get(v, "$.maxRpm", HwMaxRpm);
             if (min > max) e.Add($"Min fan {FormatNumber(min)} rpm is above max fan {FormatNumber(max)} rpm");
             e.AddRange(CurveErrors(CurveOf(v), min, max));
@@ -1048,7 +1050,9 @@ namespace FanCurveApp
                 else if (edit.Curve.Any(p => p == null || p.Length != 2)) res.Errors.Add("Curve: every point needs a temp and an rpm");
                 else SetCurve(values, edit.Curve);
             }
-            if (res.Errors.Count == 0) res.Errors.AddRange(Validate(values));
+            bool target = (toks.TryGetValue("$.mode", out var modeTok) && modeTok.Kind == TokKind.String && string.Equals(modeTok.Text.Trim(), "target", StringComparison.OrdinalIgnoreCase))
+                || edit.Numbers.Keys.Any(k => Settings.Any(f => f.Path == k && f.Group == GroupTarget));
+            if (res.Errors.Count == 0) res.Errors.AddRange(Validate(values, target));
             if (res.Errors.Count > 0) { res.Status = "invalid"; return res; }
 
             var reps = new List<(int Start, int Len, byte[] Bytes, string Key)>();

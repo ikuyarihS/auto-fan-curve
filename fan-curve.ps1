@@ -168,6 +168,53 @@ if (-not $Once -and -not $sim -and -not $AmbientOnce -and -not $ListProfiles) {
 
 # ---- razer-cli (razer backend) ----
 # razer-cli: config razerCli, else razer-cli.exe next to this script (or in razer-ctl\), else on PATH
+# v1.2.5: a program this script starts runs in its own Windows job object, which ends it with everything it started when
+# the script lets go of the job or ends itself, also by a forced end (Stop-ScheduledTask). The calls are built without
+# Add-Type, which would start a compiler. The job is made before the program starts and joined right after, so a program
+# that starts another at once has no time to do it outside. $null (no job: another PowerShell) = the program is ended by id
+$script:jobApi = $null
+function New-KillJob {
+    try {
+        if (-not $script:jobApi) {
+            $mb = [AppDomain]::CurrentDomain.DefineDynamicAssembly((New-Object System.Reflection.AssemblyName 'FanCurveJob'), [System.Reflection.Emit.AssemblyBuilderAccess]::Run).DefineDynamicModule('m')
+            $tb = $mb.DefineType('FanCurveJobApi', 'Public, Class'); $at = [System.Reflection.MethodAttributes]'Public, Static, PinvokeImpl'
+            foreach ($d in @(@('CreateJobObjectW', [IntPtr], @([IntPtr], [IntPtr])), @('SetInformationJobObject', [bool], @([IntPtr], [int], [byte[]], [int])), @('AssignProcessToJobObject', [bool], @([IntPtr], [IntPtr])), @('CloseHandle', [bool], @([IntPtr])))) {
+                $tb.DefinePInvokeMethod($d[0], 'kernel32.dll', $at, [System.Reflection.CallingConventions]::Standard, $d[1], [Type[]]$d[2], [System.Runtime.InteropServices.CallingConvention]::Winapi, [System.Runtime.InteropServices.CharSet]::Unicode).SetImplementationFlags('PreserveSig')
+            }
+            $script:jobApi = $tb.CreateType()
+            [void]$script:jobApi::AssignProcessToJobObject([IntPtr]::Zero, [IntPtr]::Zero)   # looked up now, not after a start
+        }
+        $j = $script:jobApi::CreateJobObjectW([IntPtr]::Zero, [IntPtr]::Zero)
+        if ($j -eq [IntPtr]::Zero) { return $null }
+        # JOBOBJECT_EXTENDED_LIMIT_INFORMATION with LimitFlags (offset 16) = kill on close
+        $b = New-Object byte[] $(if ([IntPtr]::Size -eq 8) { 144 } else { 112 }); $b[17] = 0x20
+        if ($script:jobApi::SetInformationJobObject($j, 9, $b, $b.Length)) { return $j }
+        [void]$script:jobApi::CloseHandle($j)
+    } catch {}
+    return $null
+}
+function Close-KillJob($job, $proc) {
+    if ($null -ne $job) { [void]$script:jobApi::CloseHandle($job) }
+    if ($proc) { try { if (-not $proc.WaitForExit($(if ($null -ne $job) { 2000 } else { 0 }))) { $proc.Kill() } } catch {} }
+}
+# runs a program and waits at most $ms: @{ code; out; err }, or $null when it did not answer and was ended
+function Invoke-Program([string]$file, [string]$line, [int]$ms) {
+    $psi = New-Object System.Diagnostics.ProcessStartInfo($file, $line)
+    if ($file -like '*.ps1') { $psi.FileName = 'powershell.exe'; $psi.Arguments = '-NoProfile -ExecutionPolicy Bypass -File "{0}" {1}' -f $file, $line }
+    $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true; $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true
+    $job = New-KillJob
+    try { $p = [System.Diagnostics.Process]::Start($psi) } catch { Close-KillJob $job $null; throw }
+    try {
+        if ($null -ne $job) { [void]$script:jobApi::AssignProcessToJobObject($job, $p.Handle) }
+        $so = $p.StandardOutput.ReadToEndAsync(); $se = $p.StandardError.ReadToEndAsync()
+        if (-not $p.WaitForExit($ms)) { return $null }
+        $code = $p.ExitCode
+        [void][System.Threading.Tasks.Task]::WaitAll([System.Threading.Tasks.Task[]]@($so, $se), 2000)
+        return @{ code = $code; out = $(if ($so.IsCompleted) { $so.Result } else { '' }); err = $(if ($se.IsCompleted) { $se.Result } else { '' }) }
+    } finally { Close-KillJob $job $p; $p.StandardOutput.Dispose(); $p.StandardError.Dispose(); $p.Dispose() }
+}
+# the pause (s) before a program that did not answer $n times in a row is started again: 5, 10, 20, 40, at most 60
+function Get-HungWait([int]$n) { return [math]::Min(60, 5 * [math]::Pow(2, [math]::Min(10, $n - 1))) }
 $script:razerCliPath = $null
 function Resolve-RazerCli {
     foreach ($p in @([string]$cfg.razerCli, (Join-Path $here 'razer-cli.exe'), (Join-Path $here 'razer-ctl\razer-cli.exe'))) {
@@ -177,13 +224,29 @@ function Resolve-RazerCli {
     if ($g) { return $g.Source }
     return $null
 }
-function Invoke-Razer([string[]]$cliArgs) {
-    $ErrorActionPreference = 'Continue'
+# v1.2.5: a razer-cli that does not answer in razerWaitMs is ended (it used to stop the fan loop for good); the next try
+# waits 5, 10, 20, 40, at most 60 s. $Now (the restore on exit) never waits for that. $Safety (a write that makes the fan
+# faster: the hard ceiling, the fallback, a rising curve) does not either: inside the pause it is tried at every poll, one
+# program at a time, ended after razerSafetyMs; it leaves the pause as it is, so a slow razer-cli still gets its full limit
+$script:razerWaitMs = 10000; $script:razerSafetyMs = 3000; $script:razerHung = 0; $script:razerNextAt = [datetime]::MinValue; $script:razerSafetyHung = $false
+function Invoke-Razer([string[]]$cliArgs, [switch]$Now, [switch]$Safety) {
+    $paused = (Get-Date) -lt $script:razerNextAt; $short = ($paused -and $Safety -and -not $Now)
+    if ($paused -and -not $Now -and -not $Safety) { throw ('razer-cli did not answer ({0} time(s) in a row): next try at {1:HH:mm:ss}' -f $script:razerHung, $script:razerNextAt) }
     # a configured USB pid picks that device (manual -p); without one razer-cli detects the device itself (auto)
-    $sel = if ($cfg.pid) { @('manual', '-p', [string]$cfg.pid) } else { @('auto') }
-    $out = & $script:razerCliPath @sel @cliArgs 2>&1 | Out-String
-    if ($LASTEXITCODE -ne 0) { throw "razer-cli $($cliArgs -join ' ') exit $LASTEXITCODE" }
-    return $out
+    # (@() again: a one-item array comes out of the if as a plain string, and 'auto' + the arguments was one word, 'autofan rpm')
+    $sel = @(if ($cfg.pid) { @('manual', '-p', [string]$cfg.pid) } else { @('auto') })
+    $line = (@($sel + $cliArgs) | ForEach-Object { if ($_ -match '\s') { '"' + $_ + '"' } else { $_ } }) -join ' '
+    $ms = $(if ($short) { [math]::Min([int]$script:razerWaitMs, [int]$script:razerSafetyMs) } else { $script:razerWaitMs })
+    $r = Invoke-Program $script:razerCliPath $line $ms
+    if ($null -eq $r) {
+        if ($Safety) { $script:razerSafetyHung = $true }
+        if ($short) { throw ('razer-cli {0} did not answer in {1:0.#} s and was ended; a faster fan does not wait: tried again at the next poll' -f ($cliArgs -join ' '), ($ms / 1000)) }
+        $script:razerHung++; $wait = Get-HungWait $script:razerHung; $script:razerNextAt = (Get-Date).AddSeconds($wait)
+        throw ('razer-cli {0} did not answer in {1:N0} s and was ended; next try in {2:N0} s' -f ($cliArgs -join ' '), ($script:razerWaitMs / 1000), $wait)
+    }
+    $script:razerHung = 0; $script:razerNextAt = [datetime]::MinValue
+    if ($r.code -ne 0) { throw "razer-cli $($cliArgs -join ' ') exit $($r.code)" }
+    return $r.out + $r.err
 }
 function Get-RespArgs([string]$out) {
     $m = [regex]::Match($out, 'Response Packet \{ status: (\d+).*?args: \[([0-9, ]+)\]')
@@ -301,21 +364,39 @@ function Select-FanBackend([switch]$SkipRazer) {
     if (Find-LhmBackend) { return }
     Set-FanBackend 'none' 'no writable fan found: monitor-only'
 }
-function Set-FanRpm([int]$rpm, [bool]$ensureManual) {
+# v1.2.5: fanLow = the lowest rpm the fan may be at now (0 = not known): the rpm of the last write that went through, or of a
+# later one that failed (a razer-cli that hung may have set it first). A write over it makes the fan faster: a safety write
+$script:fanLow = 0
+# $Now (the restore on exit): no wait for the pause of a razer-cli that hung before, whatever the speed
+function Set-FanRpm([int]$rpm, [bool]$ensureManual, [switch]$Now) {
     $rpm = Get-ValidRpm $rpm
-    if ($DryRun) { Write-Log "dry-run: would set $rpm rpm"; return }
+    $faster = ([bool]$script:ceil -or $rpm -gt $script:fanLow); $script:fanLow = [math]::Min([int]$script:fanLow, $rpm)
+    if ($DryRun) { Write-Log "dry-run: would set $rpm rpm"; $script:fanLow = $rpm; return }
     switch ($script:fan.name) {
         'razer' {
-            if ($ensureManual) { Invoke-Razer @('fan', 'manual') | Out-Null }
-            Invoke-Razer @('fan', 'rpm', "$rpm") | Out-Null
+            if ($ensureManual) { Invoke-Razer @('fan', 'manual') -Safety:$faster -Now:$Now | Out-Null }
+            Invoke-Razer @('fan', 'rpm', "$rpm") -Safety:$faster -Now:$Now | Out-Null
         }
         'lhm' {
             # v1.1.0: in per-header mode each header has its own curve (Invoke-Headers); -Calibrate still steps them together
-            if ($script:perHeader -and -not $Calibrate) { return }
-            $p = Get-LhmPct $rpm; foreach ($c in $script:lhmControls) { $c.Control.SetSoftware([single]$p) }
+            if ($script:perHeader -and -not $Calibrate) { $script:fanLow = $rpm; return }
+            # each control on its own: one that refuses never keeps the others from theirs
+            $p = Get-LhmPct $rpm; $bad = @(); foreach ($c in $script:lhmControls) { try { $c.Control.SetSoftware([single]$p) } catch { $bad += ('{0}: {1}' -f $c.Name, $_.Exception.Message) } }
+            if ($bad.Count -gt 0) { throw ('fan write failed: ' + ($bad -join '; ')) }
         }
         default { }   # monitor-only: the fan is never written
     }
+    $script:fanLow = $rpm
+}
+# v1.2.5: write the fan again? Yes when a verify poll reads another state, and when a write that failed may have left it under
+# $have. A state that cannot be read never stops a write that keeps or makes the fan faster ($want over $have, the ceiling).
+# Read in another state, or not read under the ceiling, the fan may be at any speed (fanLow 0): when that write fails too, it
+# is tried again at every poll, not at the next verify poll
+function Test-Reassert([bool]$verify, [int]$have, [int]$want) {
+    $under = ($have -gt 0 -and $script:fanLow -lt (Get-ValidRpm $have))
+    if (-not $verify -or $DryRun -or $script:fan.name -eq 'none') { return [bool]($under -and -not $DryRun) }
+    try { if (-not (Test-FanState $have)) { $script:fanLow = 0; return $true }; return [bool]$under }
+    catch { if ($script:ceil) { $script:fanLow = 0 }; if ($script:ceil -or $under -or $want -gt $have) { return $true }; throw }
 }
 function Test-FanState([int]$want) {
     # true when the fan is under our control at $want; false makes the loop re-assert
@@ -340,12 +421,15 @@ function Restore-FanOnExit {
     # v1.1.0 per-header mode: every written header back to the board default (onExit fallback too: one rpm means nothing per header)
     if ($script:perHeader -and -not $Calibrate -and $script:fan.name -eq 'lhm') { Restore-HeadersOnExit 'lhm, per header'; return }
     if ($mode -ne 'fallback' -and $script:fan.hasAuto) {
-        if ($script:fan.name -eq 'razer') { Invoke-Razer @('fan', 'auto') | Out-Null }
-        else { foreach ($c in $script:lhmControls) { $c.Control.SetDefault() } }
+        if ($script:fan.name -eq 'razer') { Invoke-Razer @('fan', 'auto') -Now | Out-Null }
+        else {
+            $bad = @(); foreach ($c in $script:lhmControls) { try { $c.Control.SetDefault() } catch { $bad += ('{0}: {1}' -f $c.Name, $_.Exception.Message) } }
+            if ($bad.Count -gt 0) { throw ('board default refused: ' + ($bad -join '; ')) }
+        }
         Write-Log "exit: fan back to auto ($($script:fan.name))"
         return
     }
-    Set-FanRpm $fallbackRpm $false; Write-Log "exit: set $fallbackRpm rpm"
+    Set-FanRpm $fallbackRpm $false -Now; Write-Log "exit: set $fallbackRpm rpm"
 }
 # LibreHardwareMonitorLib.dll: config lhmDll, else next to this script (or in lhm\)
 function Resolve-LhmDll {
@@ -601,26 +685,34 @@ function Get-TempMap($cpu, $gpu) {
         if ($row) { foreach ($p in $row.PSObject.Properties) { if ($p.Name -notin @('cpu', 'gpu') -and $null -ne $p.Value) { $m[$p.Name] = [double]$p.Value; $names[$p.Name] = $p.Name } } }
         return @{ map = $m; names = $names }
     }
-    $groups = @()
+    # v1.2.5: a key stays with the sensor it was first read from ($script:tempOf): when that one is not read any more, another
+    # sensor of the same name never answers for it, and the key counts as not read
+    if ($null -eq $script:tempOf) { $script:tempOf = @{} }
+    $groups = @(); $hn = 0
     if ($cpuHw) { $groups += , @('cpu', @($cpuHw)) }
     foreach ($g in @($script:gpuHw)) { $groups += , @('gpu', @($g)) }
     foreach ($b in @($script:hdrBoardHw)) { $groups += , @('board', @($b)) }
     foreach ($gr in $groups) {
         foreach ($x in $gr[1]) {
+            $hn++
             try {
                 if ($gr[0] -eq 'board') { $x.Update() }
                 foreach ($s in @($x.Sensors)) {
                     if ([string]$s.SensorType -ne 'Temperature' -or $null -eq $s.Value) { continue }
                     $v = [double]$s.Value; if ($v -le 0 -or $v -ge 125) { continue }
-                    $k = Get-TempKey $gr[0] ([string]$s.Name)
+                    $k = Get-TempKey $gr[0] ([string]$s.Name); $id = '{0}|{1}|{2}' -f $hn, $s.Identifier, $s.Index
+                    if (-not $script:tempOf.ContainsKey($k)) { $script:tempOf[$k] = $id } elseif ($script:tempOf[$k] -ne $id) { continue }
                     if (-not $m.Contains($k)) { $m[$k] = $v; $names[$k] = '{0} {1}' -f $(if ($gr[0] -eq 'board') { 'Board' } else { [string]$x.Name }), [string]$s.Name }
                 }
             } catch {}
         }
     }
     if (-not $m.Contains('board')) {
-        $bk = if ($m.Contains('board.system')) { 'board.system' } else { @($m.get_Keys() | Where-Object { $_ -like 'board.*' }) | Select-Object -First 1 }
-        if ($bk) { $m['board'] = $m[$bk]; $names['board'] = 'Board (' + $names[$bk] + ')' }
+        # the System sensor, else the first board temp of the first poll that has one, and that one from then on: when it is not
+        # read any more there is no board temp (its last reading goes on counting), never the next sensor's
+        if ($m.Contains('board.system')) { $script:hdrBoardKey = 'board.system' } elseif (-not $script:hdrBoardKey) { $script:hdrBoardKey = @($m.get_Keys() | Where-Object { $_ -like 'board.*' }) | Select-Object -First 1 }
+        $bk = $script:hdrBoardKey
+        if ($bk -and $m.Contains($bk)) { $m['board'] = $m[$bk]; $names['board'] = 'Board (' + $names[$bk] + ')' }
     }
     return @{ map = $m; names = $names }
 }
@@ -777,7 +869,7 @@ function Initialize-Headers {
     $script:hdrs = @(foreach ($h in $raw) {
         [pscustomobject]@{ id = $h.id; name = $h.name; hw = $h.hw; fan = $h.fan; ctl = $h.ctl; rpm = $null; minRpm = $null; seen = $false; below = $false
             pump = ($known -contains '*' -or $known -contains $h.name -or $known -contains $h.id); pumpWhy = $(if ($known -contains '*') { 'hardware.json unreadable: read-only' } elseif ($known -contains $h.name -or $known -contains $h.id) { 'config or earlier detection' } else { '' })
-            role = ''; roleWhy = ''; set = $null; written = $false; lastPct = $null; st = @{ ema = $null; pct = $null }; raw = $null; zeroRun = 0; mode = ''; note = ''; eff = $null; lr = $null }
+            role = ''; roleWhy = ''; set = $null; written = $false; lastPct = $null; st = @{ ema = $null; pct = $null }; raw = $null; zeroRun = 0; mode = ''; note = ''; eff = $null; lr = $null; fail = 0; failWhy = '' }
     })
     Update-HeaderRpm
     # first detection: roles, hardware.json, and a generated "headers" array in the config when it has none
@@ -1015,10 +1107,30 @@ function Invoke-Headers($cpu, $gpu, [bool]$verify) {
     }
     $tm = Get-TempMap $cpu $gpu
     $canWrite = ($script:fan.name -in @('lhm', 'sim'))
-    foreach ($h in $script:hdrs) {
+    # v1.2.5: each header on its own: one whose write (or anything else) fails never keeps the others from theirs. It is tried
+    # again at every poll; after 3 failures in a row it goes to its board default, never left at a stale low percent
+    foreach ($h in $script:hdrs) { $writing = $false; try {
         # v1.2.0: the settings under the active profile and the learned trim (Get-EffSettings); $h.set stays the config's
         $h.eff = Get-EffSettings $h; $s = $h.eff; $h.note = ''
         $h.raw = Get-SourceTemp $s.source $tm.map
+        # v1.2.5: a source temp that was read before and is not now goes on counting with its last reading ($cnt), for the
+        # curve and for the learner, so losing it never slows the fan; only a slower step of the learner waits (no source
+        # temp at all: max, below). $stale: the temp that decides is such a last reading
+        $cnt = @{}; $lostSrc = @(); $lostTxt = @()
+        if ($null -eq $script:hdrLastC) { $script:hdrLastC = @{} }
+        if ($null -eq $script:hdrLostAt) { $script:hdrLostAt = @{} }
+        foreach ($k in @($s.source)) {
+            $lk = '{0}|{1}' -f $h.name, $k; $v = $tm.map[[string]$k]
+            if ($null -ne $v) { $script:hdrLastC[$lk] = [double]$v; $script:hdrLostAt.Remove($lk); $cnt[[string]$k] = [double]$v }
+            elseif ($script:hdrLastC.ContainsKey($lk)) {
+                if (-not $script:hdrLostAt.ContainsKey($lk)) { $script:hdrLostAt[$lk] = Get-Now }
+                # "gpu" with several GPUs: the hottest one that is not read, not the last temp of whichever GPU was the hottest then
+                if ([string]$k -eq 'gpu' -and $null -ne $script:gpuLastC) { $script:hdrLastC[$lk] = [double]$script:gpuLastC }
+                $cnt[[string]$k] = $script:hdrLastC[$lk]; $lostSrc += (Get-TempWord $k); $lostTxt += (Get-LostText $k $script:hdrLostAt[$lk] $script:hdrLastC[$lk])
+            }
+        }
+        $cRaw = Get-SourceTemp $s.source $cnt; $stale = [bool]($lostSrc.Count -gt 0 -and ($null -eq $h.raw -or $cRaw -gt [double]$h.raw))
+        if ($null -ne $h.raw) { $h.raw = $cRaw }
         if ($h.pump) {
             # v1.1.1 pumpFixedPct (opt in): the owner's fixed pump speed, written every poll (no curve, no ramp, no
             # hysteresis) and put back to the board default on exit like every written header (Restore-Headers). Never
@@ -1033,12 +1145,12 @@ function Invoke-Headers($cpu, $gpu, [bool]$verify) {
                     $k = $h.ctl.Control
                     if ([string]$k.ControlMode -ne 'Software' -or [math]::Abs([double]$k.SoftwareValue - [double]$h.lastPct) -gt 1) { $re = $true }
                 }
-                if (-not $h.written -or $fx -ne $h.lastPct -or $re) {
-                    Set-HeaderPct $h $fx
+                if (-not $h.written -or $fx -ne $h.lastPct -or $re -or $h.fail) {
+                    $writing = $true; Set-HeaderPct $h $fx
                     if (-not $h.written -or $fx -ne $h.lastPct) { Write-Log ('headers: {0} -> {1}% (pump fixed, pumpFixedPct){2}{3}' -f $h.name, $fx, $(if ($re) { ' (re-assert)' } else { '' }), $(if (Test-DryWrite) { ' (dry-run, not written)' } else { '' })) }
                     $h.written = $true
                 }
-                $h.lastPct = $fx; $h.st.pct = $fx
+                $h.lastPct = $fx; $h.st.pct = $fx; $h.fail = 0; $h.failWhy = ''
                 # v1.1.1 (gate note 6): -DryRun wrote nothing, so the status says dry-run (the app: "80% (dry run)"), never fixed
                 if (Test-DryWrite) { $h.mode = 'dry-run'; $h.note = ('pump: dry-run, would hold fixed {0}% (pumpFixedPct); nothing written' -f $fx) }
                 else { $h.mode = 'fixed'; $h.note = ('pump: fixed {0}% (pumpFixedPct)' -f $fx) }
@@ -1053,11 +1165,21 @@ function Invoke-Headers($cpu, $gpu, [bool]$verify) {
         # v1.2.4: under the ceiling the curve goes on from the percent it would set without it (st.ceilPct, kept below),
         # never from the 100% the ceiling forced: released, the fan drops straight back to its curve, no easing from 100%
         if ($null -ne $h.st.ceilPct) { $h.st.pct = $h.st.ceilPct; $h.st.ceilPct = $null }
+        # v1.2.5: a trim step of the fast walk down (a raised target) lowers the percent held by the hysteresis band as well
+        # (only under the profile it was made in: a profile switch in between drops it)
+        if ($h.lr -and [double]$h.lr.ease -lt 0) { if ($null -ne $h.st.pct -and [string]$h.lr.fastProf -eq [string]$script:profName) { $h.st.pct = [int][math]::Max([double]$s.minPct, [math]::Ceiling([double]$h.st.pct + [double]$h.lr.ease)) }; $h.lr.ease = 0.0 }
         # no source temp while the ceiling holds (100% either way): the curve percent stays the last one it had, not its
-        # max, so a release after a sensor loss drops straight back to the curve too
-        if ($script:ceil -and $null -eq $h.raw -and $null -ne $h.st.pct) { $pct = [int]$h.st.pct }
+        # max, so a release after a sensor loss drops straight back to the curve too. v1.2.5: the smoothed temp and the curve
+        # go on with the last readings meanwhile, so the fan is not slower on that release than with every reading there
+        if ($null -eq $h.raw -and $null -ne $cRaw) {
+            $had = $h.st.pct; $pct = Step-HeaderPct $h.st $cRaw $s
+            if (-not $script:ceil) { $pct = [int]$s.maxPct } elseif ($null -ne $had) { $pct = [int][math]::Max([int]$had, $pct) }
+            $h.st.pct = $pct
+        }
+        elseif ($script:ceil -and $null -eq $h.raw -and $null -ne $h.st.pct) { $pct = [int]$h.st.pct }
         else { $pct = Step-HeaderPct $h.st $h.raw $s }
-        if ($null -eq $h.raw) { $h.note = 'no source temp: max' }
+        if ($null -eq $h.raw) { $h.note = 'no source temp: max' + $(if ($lostTxt.Count -gt 0) { ' (' + ($lostTxt -join '; ') + ')' }) }
+        elseif ($lostTxt.Count -gt 0) { $h.note = ($lostTxt -join '; ') + $script:lostCounts }
         # a written fan that stops (0 rpm two polls in a row) runs at its max: a stall is never left at a low percent
         if ($h.written -and $null -ne $h.rpm -and $h.rpm -le 0) { $h.zeroRun++ } else { $h.zeroRun = 0 }
         if ($h.zeroRun -ge 2) { $pct = [int]$s.maxPct; $h.st.pct = $pct; $h.st.why = 'stalled'; $h.note = 'stalled at 0 rpm: max' }
@@ -1070,17 +1192,20 @@ function Invoke-Headers($cpu, $gpu, [bool]$verify) {
             $pct = [int][math]::Min(100, [math]::Max([int]$pin, $pinLo)); $h.st.pct = $pct; $h.st.why = 'pinned'
             $h.note = $(if ($pct -gt [int]$pin) { 'pinned at {0}% in the app, held at the fan''s min {1}%' -f $pin, $pct } else { 'pinned at {0}% in the app' -f $pct })
         }
+        $pctC = $pct; $whyC = [string]$h.st.why   # as without the ceiling
         if ($script:ceil) { $h.st.ceilPct = $h.st.pct; $pct = 100; $h.st.pct = 100; $h.st.why = 'ceiling'; $h.note = ('hard ceiling ({0}): 100%' -f $script:ceilWhy) }
         elseif ($script:ceilReleased -and -not $h.note) { $h.note = ('ceiling released: straight back to {0}%' -f $pct) }
-        # the learner: not while pinned, at the ceiling, stalled or with no source temp; its load bin is the CPU package W
-        # for a fan with a CPU source, else the GPU load
-        if ($null -ne $h.raw -and [string]$h.st.why -notin @('pinned', 'ceiling', 'stalled') -and (Test-LearnOn)) {
+        # the learner: not while pinned, at the ceiling, stalled or with no source temp ever read; its load bin is the CPU
+        # package W for a fan with a CPU source, else the GPU load. v1.2.5: a lost temp counts with its last reading here too, and
+        # a ceiling that only a lost sensor caused ($script:ceilSoft) does not stop it: every step back is made as with it read
+        if ($h.lr) { $h.lr.lost = '' }
+        if ($null -ne $cRaw -and $whyC -notin @('pinned', 'stalled') -and (-not $script:ceil -or $script:ceilSoft) -and (Test-LearnOn)) {
             if (-not $h.lr) { $h.lr = New-LearnState }
-            $err = Get-SourceErr $s.source $tm.map
+            $err = Get-SourceErr $s.source $cnt
             if ($null -ne $err) {
                 $ld = $(if (@($s.source | Where-Object { [string]$_ -like 'cpu*' }).Count -gt 0) { $script:cpuWNow } else { $script:gpuLoadNow })
                 $cur = Get-PctOnCurve $s.curve $h.st.ema
-                Step-Learn $h.lr ([string]$h.name) $err $pct $h.raw $ld ($cur -ge $s.maxPct) ($cur -le $s.minPct) (Get-Now) (Get-SourceTemps $s.source $tm.map)
+                Step-Learn $h.lr ([string]$h.name) $err $pctC $cRaw $ld ($cur -ge $s.maxPct) ($cur -le $s.minPct) (Get-Now) (Get-SourceTemps $s.source $cnt) ($lostSrc -join ', ') $stale
             }
         }
         if (-not $canWrite) { $h.mode = 'monitor'; $h.note = 'monitor-only: would set {0}%' -f $pct; continue }
@@ -1090,14 +1215,26 @@ function Invoke-Headers($cpu, $gpu, [bool]$verify) {
             $k = $h.ctl.Control
             if ([string]$k.ControlMode -ne 'Software' -or [math]::Abs([double]$k.SoftwareValue - [double]$h.lastPct) -gt 1) { $re = $true }
         }
-        if (-not $h.written -or $pct -ne $h.lastPct -or $re) {
-            Set-HeaderPct $h $pct
+        if (-not $h.written -or $pct -ne $h.lastPct -or $re -or $h.fail) {
+            $writing = $true; Set-HeaderPct $h $pct
+            if ($h.fail) { Write-Log ('headers: {0}: written again after {1} failure(s)' -f $h.name, $h.fail) }
             if (-not $h.written -or $pct -ne $h.lastPct) { Write-Log ('headers: {0} -> {1}% ({2} {3}){4}{5}' -f $h.name, $pct, ($s.source -join '+'), $(if ($null -ne $h.raw) { $h.raw.ToString('0.0', $invC) + ' C' } else { '-' }), $(if ($re) { ' (re-assert)' } else { '' }), $(if (Test-DryWrite) { ' (dry-run, not written)' } else { '' })) }
             $h.written = $true
         }
-        $h.lastPct = $pct
+        $h.lastPct = $pct; $h.fail = 0; $h.failWhy = ''
         $h.mode = $(if (Test-DryWrite) { 'dry-run' } else { 'software' })
-    }
+    } catch {
+        $m = $_.Exception.Message; $h.fail = [int]$h.fail + 1
+        if ([string]$h.failWhy -ne $m) { $h.failWhy = $m; Write-Log ('headers: {0}: error: {1}: tried again at every poll, the other fans go on' -f $h.name, $m) }
+        # not the write itself failed: the ceiling still reaches this fan
+        if ($script:ceil -and -not $writing -and $h.written) { try { Set-HeaderPct $h 100; $h.lastPct = 100 } catch {} }
+        elseif ([int]$h.fail -eq 3 -and $h.written) {
+            $nf = @($script:hdrRestoreFail).Count; Restore-Header $h
+            if (@($script:hdrRestoreFail).Count -gt $nf) { $h.written = $true } else { Write-Log ('headers: {0}: 3 errors in a row, back to its board default' -f $h.name) }
+        }
+        if (-not $h.mode) { $h.mode = 'default' }
+        $h.note = ('error: {0}: tried again at every poll' -f $m)
+    } }
     # v1.2.2: the cooling health check of this poll (never touches a fan)
     Update-Health $cpu
     Write-HeaderStatus $tm
@@ -1170,7 +1307,7 @@ function Write-HeaderStatus($tm) {
                 mode = $_.mode; note = $_.note; source = @($s.source); sourceTemp = $(if ($null -ne $_.raw) { [math]::Round($_.raw, 1) } else { $null })
                 smoothTemp = $(if ($null -ne $_.st.ema) { [math]::Round($_.st.ema, 1) } else { $null }); curve = @($s.curve); minPct = $s.minPct; maxPct = $s.maxPct
                 curvePct = $hdw.curvePct; held = $hdw.held; heldWhy = $hdw.heldWhy; pumpFixedPct = $s.pumpFixedPct
-                trimPct = $(if ($null -ne $s.trim) { [math]::Round([double]$s.trim, 1) } else { $null }); learnWhy = $(if ($_.lr) { [string]$_.lr.why } else { '' }) }
+                trimPct = $(if ($null -ne $s.trim) { [math]::Round([double]$s.trim, 1) } else { $null }); learnWhy = (Get-LearnWhy $_.lr) }
         })
         # v1.1.1: the CPU package power in watts (Get-CpuPowerW; null when no sensor gives it), additive like the fields above
         cpuPowerW = $(try { $pw = Get-CpuPowerW; if ($null -ne $pw) { [math]::Round($pw, 1) } else { $null } } catch { $null })
@@ -1473,6 +1610,18 @@ $script:ceilReleased = $false; $script:ceilShadow = $null
 # during a real overheat never releases it); a sensor with no reading for 2 polls in a row (lost: the CPU then fires the
 # sensor-loss ceiling) or never read in the episode (a GPU never read) does not block the release
 $script:ceilCpuLast = $null; $script:ceilGpuLast = $null
+# v1.2.5: ... unless that sensor caused the ceiling: a temp that fired it, or read at or over its limit while it held, holds it
+# until a real reading is under the release line, however long it is not read (ceilCpuHot, ceilGpuHot). Every source of the
+# ceiling and what ends it: CPU at or over its limit (2 polls, or the average): a CPU reading under the line; GPU the same: a
+# GPU reading; no CPU temp for 2 polls: a CPU reading; no temp at all: a reading, and one of each sensor that was over its
+# limit; the check itself failing: a check that works, with the rules above. cpuLastC, gpuLastC: the last real readings;
+# ceilLoss: the ceiling is held by a temp that is not read (logged once each time, and in the status)
+$script:ceilCpuHot = $false; $script:ceilGpuHot = $false; $script:cpuLastC = $null; $script:gpuLastC = $null; $script:cpuLostAt = $null; $script:gpuLostAt = $null; $script:ceilLoss = $false
+# ceilSoft: only a lost sensor caused this ceiling, no temp at its limit: with every reading there it would not be on, so the
+# learner goes on under it. lapLost, lapLostTxt: the laptop's temps that are not read now and count with their last reading
+$script:ceilSoft = $false; $script:lapLost = ''; $script:lapLostTxt = ''; $script:lostCounts = ': the last temp goes on counting'
+function Get-TempWord([string]$k) { if ($k -in @('cpu', 'gpu')) { return $k.ToUpper() }; return $k }
+function Get-LostText([string]$k, $at, [double]$last) { return ('{0} not read since {1}, last {2} C' -f (Get-TempWord $k), $at.ToString('HH:mm:ss'), $last.ToString('0.0', $invC)) }
 # the average of the non-null readings of the last avgSamples polls (at least 2), $null when none; adds this poll's reading
 function Add-CeilReading($hist, $v) {
     $n = 4; try { $n = [int]$cfg.avgSamples } catch {}
@@ -1490,9 +1639,15 @@ function Get-CeilTrig([string]$what, $v, $avg, [int]$run, [double]$lim) {
     if ($null -ne $avg -and [double]$avg -ge $lim) { return ('{0} average {1} C at or over {2} C' -f $what, ([double]$avg).ToString('0.0', $invC), $ls) }
     return ''
 }
+# v1.2.5, several GPUs ($script:gpuNow, Get-GpuTemp): each GPU that caused the ceiling holds it on its own (ceilGpuKeys) until a
+# real reading of that GPU is under the line; one that is not read and never was at the limit does not. ceilGpuC: the last
+# real reading per GPU, ceilGpuKey: the GPU of the last temp
+$script:gpuNow = $null; $script:ceilGpuC = @{}; $script:ceilGpuKeys = @{}; $script:ceilGpuKey = ''
 function Update-Ceiling($cpu, $gpu) {
-    if ($null -ne $cpu) { $script:cpuSeen = $true; $script:cpuNullRun = 0 } else { $script:cpuNullRun++ }
-    if ($null -ne $gpu) { $script:gpuNullRun = 0 } else { $script:gpuNullRun++ }
+    $gn = $script:gpuNow; $script:gpuNow = $null
+    if ($null -eq $script:ceilGpuC) { $script:ceilGpuC = @{} }; if ($null -eq $script:ceilGpuKeys) { $script:ceilGpuKeys = @{} }
+    if ($null -ne $cpu) { $script:cpuSeen = $true; $script:cpuNullRun = 0; $script:cpuLastC = [double]$cpu; $script:cpuLostAt = $null } else { $script:cpuNullRun++; if ($null -eq $script:cpuLostAt) { $script:cpuLostAt = Get-Now } }
+    if ($null -ne $gpu) { $script:gpuNullRun = 0; $script:gpuLastC = [double]$gpu; $script:gpuLostAt = $null } else { $script:gpuNullRun++; if ($null -eq $script:gpuLostAt) { $script:gpuLostAt = Get-Now }; if ($gn -and $null -ne $gn.c) { $script:gpuLastC = [double]$gn.c } }
     # v1.2.4: a null reading neither counts as over the limit nor resets the run (90, null, 90 fires on the second 90)
     if ($null -ne $cpu) { if ([double]$cpu -ge $script:ceilC) { $script:ceilCpuOver++ } else { $script:ceilCpuOver = 0 } }
     if ($null -ne $gpu) { if ([double]$gpu -ge $script:gpuCeilC) { $script:ceilGpuOver++ } else { $script:ceilGpuOver = 0 } }
@@ -1500,17 +1655,35 @@ function Update-Ceiling($cpu, $gpu) {
     $gAvg = Add-CeilReading $script:ceilGpuHist $gpu
     $script:ceilReleased = $false
     $trig = Get-CeilTrig 'CPU' $cpu $cAvg $script:ceilCpuOver $script:ceilC
-    if (-not $trig) { $trig = Get-CeilTrig 'GPU' $gpu $gAvg $script:ceilGpuOver $script:gpuCeilC }
+    $gTrig = Get-CeilTrig 'GPU' $gpu $gAvg $script:ceilGpuOver $script:gpuCeilC
+    $cLine = $script:ceilC - $script:ceilRelC; $gLine = $script:gpuCeilC - $script:ceilRelC
+    $script:ceilCpuHot = ($null -ne $script:cpuLastC -and $script:cpuLastC -ge $cLine -and ($script:ceilCpuHot -or $trig -or ($script:ceil -and $script:cpuLastC -ge $script:ceilC)))
+    if ($null -ne $gpu -and [double]$gpu -lt $gLine) { $script:ceilGpuKeys.Clear(); $script:ceilGpuC.Clear() }
+    $gr = $(if ($gn) { $gn.t } elseif ($null -ne $gpu) { @{ gpu = [double]$gpu } } else { @{} })
+    foreach ($k in $gr.Keys) { $script:ceilGpuC[$k] = [double]$gr[$k]; if ($null -ne $gpu -and [double]$gr[$k] -eq [double]$gpu) { $script:ceilGpuKey = $k } }
+    foreach ($k in @($script:ceilGpuC.Keys)) {
+        $v = $script:ceilGpuC[$k]
+        if ($v -lt $gLine) { $script:ceilGpuKeys.Remove($k) }
+        elseif (($gTrig -and $k -eq $script:ceilGpuKey) -or (($gTrig -or $script:ceil) -and $v -ge $script:gpuCeilC)) { $script:ceilGpuKeys[$k] = $true }
+    }
+    $script:ceilGpuHot = ($script:ceilGpuKeys.Count -gt 0)
+    if (-not $trig) { $trig = $gTrig }
     # the sensor-loss triggers as before (no reading has no spike to ride out)
     if (-not $trig -and $script:cpuSeen -and $script:cpuNullRun -ge 2) { $trig = ('sensor loss: no CPU temp for {0} polls' -f $script:cpuNullRun) }
     elseif (-not $trig -and $null -eq $cpu -and $null -eq $gpu) { $trig = 'sensor loss: no temperature' }
-    $why = $trig
+    $why = $trig; $loss = ($trig -like 'sensor loss*')
     if (-not $why -and $script:ceil) {
         $cv = $(if ($null -ne $cpu) { $cpu } elseif ($script:cpuNullRun -lt 2) { $script:ceilCpuLast }); $gv = $(if ($null -ne $gpu) { $gpu } elseif ($script:gpuNullRun -lt 2) { $script:ceilGpuLast })
-        $cOk = ($null -eq $cv -or [double]$cv -lt $script:ceilC - $script:ceilRelC)
-        $gOk = ($null -eq $gv -or [double]$gv -lt $script:gpuCeilC - $script:ceilRelC)
+        $cOk = ($(if ($null -eq $cv) { -not $script:ceilCpuHot } else { [double]$cv -lt $cLine }))
+        $gOk = ($(if ($null -eq $gv) { -not $script:ceilGpuHot } else { [double]$gv -lt $gLine }))
         if (-not ($cOk -and $gOk)) { $why = $script:ceilWhy }
+        if ($null -eq $gpu -and $script:ceilGpuHot -and $script:gpuNullRun -ge 2) {
+            $loss = $true; $why = ('no GPU temp since {0}, last read {1} C (limit {2} C): held until it reads under {3} C' -f $script:gpuLostAt.ToString('HH:mm:ss'), $script:gpuLastC.ToString('0.0', $invC), $script:gpuCeilC.ToString('0.#', $invC), $gLine.ToString('0.#', $invC))
+        }
     }
+    $script:ceilSoft = [bool]($why -and -not $script:ceilCpuHot -and -not $script:ceilGpuHot -and ($trig -like 'sensor loss*' -or (-not $trig -and $script:ceilSoft)))
+    if ($script:ceil -and $loss -and -not $script:ceilLoss) { Write-Log ('ceiling: still on, {0}' -f $why) }
+    $script:ceilLoss = $loss
     if ($why -and -not $script:ceil) { Write-Log ('ceiling: {0}: every driven fan at full speed (profile, pins and learning set aside)' -f $why) }
     elseif (-not $why -and $script:ceil) { Write-Log ('ceiling: released (temps {0} C under the limits); back to profile {1}, the fans straight back to their curve' -f $script:ceilRelC.ToString('0.#', $invC), $script:profName); $script:ceilReleased = $true }
     $script:ceil = [bool]$why
@@ -1523,21 +1696,26 @@ function Update-Ceiling($cpu, $gpu) {
 # learned state (fan-learn.json): trims per profile and fan (percent added to the profile's curve), the sensitivity table
 # per fan ("<load bin>|<percent bin>" -> [steady temp, samples]) and the settle time per fan (s after a 5% step until the
 # temp holds still)
-$script:learn = @{ trims = @{}; sens = @{}; tau = @{}; floors = @{}; resetAt = '' }; $script:learnDirty = $false; $script:learnSavedAt = [datetime]::MinValue
+$script:learn = @{ trims = @{}; sens = @{}; tau = @{}; floors = @{}; targets = @{}; resetAt = '' }; $script:learnDirty = $false; $script:learnSavedAt = [datetime]::MinValue
 function Read-LearnFile {
     if (-not (Test-Path -LiteralPath $script:learnPath)) { Write-Log 'learn: no fan-learn.json yet: learning starts fresh'; return }
     try {
         $j = [System.IO.File]::ReadAllText($script:learnPath) | ConvertFrom-Json
         if ($null -eq $j -or $j -isnot [psobject]) { throw 'not a JSON object' }
-        $l = @{ trims = @{}; sens = @{}; tau = @{}; floors = @{}; resetAt = [string]$j.resetAt }
+        $l = @{ trims = @{}; sens = @{}; tau = @{}; floors = @{}; targets = @{}; resetAt = [string]$j.resetAt }
         if ($j.trims) { foreach ($p in $j.trims.PSObject.Properties) { $l.trims[$p.Name] = @{}; foreach ($f in $p.Value.PSObject.Properties) { if (Test-IsNum $f.Value) { $l.trims[$p.Name][$f.Name] = [double][math]::Max(-50, [math]::Min(50, [double]$f.Value)) } } } }
         if ($j.sens) { foreach ($f in $j.sens.PSObject.Properties) { $l.sens[$f.Name] = @{}; foreach ($b in $f.Value.PSObject.Properties) { $v = @($b.Value); if ($v.Count -eq 2 -and (Test-IsNum $v[0]) -and (Test-IsNum $v[1])) { $l.sens[$f.Name][$b.Name] = @([double]$v[0], [int]$v[1]) } } } }
         # v1.2.1: a settle time over 300 s kept by 1.2.0 (1751 s on a spiky CPU) is not a settle time: dropped, measured again
         if ($j.tau) { foreach ($f in $j.tau.PSObject.Properties) { if ((Test-IsNum $f.Value) -and [double]$f.Value -ge 0 -and [double]$f.Value -le 300) { $l.tau[$f.Name] = [double]$f.Value } } }
+        # v1.2.5: the targets each fan's trim and floor were learned against (profile -> fan -> cpu / gpu / board C)
+        if ($j.targets) { foreach ($p in $j.targets.PSObject.Properties) { $l.targets[$p.Name] = @{}; foreach ($f in $p.Value.PSObject.Properties) { $m = @{}; foreach ($s in @($f.Value.PSObject.Properties)) { if (Test-IsNum $s.Value) { $m[$s.Name] = [double]$s.Value } }; if ($m.get_Count() -gt 0) { $l.targets[$p.Name][$f.Name] = $m } } } }
         # v1.2.2: the floors (the quietest trim that held the target, per profile and fan; 0 or under, a 1.2.1 file has none)
-        if ($j.floors) { foreach ($p in $j.floors.PSObject.Properties) { $l.floors[$p.Name] = @{}; foreach ($f in $p.Value.PSObject.Properties) { if (Test-IsNum $f.Value) { $l.floors[$p.Name][$f.Name] = [double][math]::Max(-50, [math]::Min(0, [double]$f.Value)) } } } }
+        # v1.2.5: a floor with no target on record (written by 1.2.2 to 1.2.4) is dropped: it may belong to another target
+        $noTgt = 0
+        if ($j.floors) { foreach ($p in $j.floors.PSObject.Properties) { $l.floors[$p.Name] = @{}; foreach ($f in $p.Value.PSObject.Properties) { if (Test-IsNum $f.Value) { if (-not ($l.targets[$p.Name] -and $l.targets[$p.Name].ContainsKey($f.Name))) { $noTgt++; continue }; $l.floors[$p.Name][$f.Name] = [double][math]::Max(-50, [math]::Min(0, [double]$f.Value)) } } } }
         $script:learn = $l
         Write-Log ('learn: fan-learn.json read: {0} trim(s), {1} fan(s) with a sensitivity table, {2} floor(s)' -f [int](@($l.trims.get_Values() | ForEach-Object { $_.get_Count() }) | Measure-Object -Sum).Sum, $l.sens.get_Count(), [int](@($l.floors.get_Values() | ForEach-Object { $_.get_Count() }) | Measure-Object -Sum).Sum)
+        if ($noTgt -gt 0) { Write-Log ('learn: {0} floor(s) from an older version dropped (no target on record for them): learned again' -f $noTgt) }
     } catch {
         Write-Log ('learn: fan-learn.json unreadable ({0}): learning starts fresh; the file is kept as fan-learn.json.bad' -f $_.Exception.Message)
         try { Move-Item -LiteralPath $script:learnPath -Destination ($script:learnPath + '.bad') -Force } catch {}
@@ -1546,18 +1724,19 @@ function Read-LearnFile {
 function Save-LearnFile {
     if ($sim -and -not $Config) { return }
     $o = [ordered]@{ version = 1; at = (Get-Now).ToString('yyyy-MM-ddTHH:mm:ss'); resetAt = $script:learn.resetAt
-        note = 'written by fan-curve.ps1: what the learner found (trims per profile and fan in percent, steady temp per load and percent bin, settle seconds, floors per profile and fan in percent). Reset learning in the app clears it.'
-        trims = [ordered]@{}; sens = [ordered]@{}; tau = [ordered]@{}; floors = [ordered]@{} }
+        note = 'written by fan-curve.ps1: what the learner found (trims per profile and fan in percent, steady temp per load and percent bin, settle seconds, floors per profile and fan in percent, the targets in C they were learned against). Reset learning in the app clears it.'
+        trims = [ordered]@{}; sens = [ordered]@{}; tau = [ordered]@{}; floors = [ordered]@{}; targets = [ordered]@{} }
     foreach ($p in $script:learn.trims.get_Keys()) { $o.trims[$p] = [ordered]@{}; foreach ($f in $script:learn.trims[$p].get_Keys()) { $o.trims[$p][$f] = [math]::Round($script:learn.trims[$p][$f], 1) } }
     foreach ($f in $script:learn.sens.get_Keys()) { $o.sens[$f] = [ordered]@{}; foreach ($b in $script:learn.sens[$f].get_Keys()) { $v = $script:learn.sens[$f][$b]; $a = [Array]::CreateInstance([object], 2); $a[0] = [math]::Round($v[0], 2); $a[1] = [int]$v[1]; $o.sens[$f][$b] = $a } }
     foreach ($f in $script:learn.tau.get_Keys()) { $o.tau[$f] = [math]::Round($script:learn.tau[$f], 0) }
     if ($script:learn.floors) { foreach ($p in $script:learn.floors.get_Keys()) { if ($script:learn.floors[$p].get_Count() -eq 0) { continue }; $o.floors[$p] = [ordered]@{}; foreach ($f in $script:learn.floors[$p].get_Keys()) { $o.floors[$p][$f] = [math]::Round($script:learn.floors[$p][$f], 1) } } }
+    if ($script:learn.targets) { foreach ($p in $script:learn.targets.get_Keys()) { if ($script:learn.targets[$p].get_Count() -eq 0) { continue }; $o.targets[$p] = [ordered]@{}; foreach ($f in $script:learn.targets[$p].get_Keys()) { $o.targets[$p][$f] = [ordered]@{}; foreach ($k in @($script:learn.targets[$p][$f].get_Keys() | Sort-Object)) { $o.targets[$p][$f][$k] = $script:learn.targets[$p][$f][$k] } } } }
     try { Write-JsonAtomic $script:learnPath $o 6; $script:learnDirty = $false; $script:learnSavedAt = Get-Now } catch { Write-Log ('learn: fan-learn.json write failed: {0}' -f $_.Exception.Message) }
 }
 # Reset learning (the app writes a new fan-control.json resetLearnAt): every trim, table, settle time and floor cleared;
 # nothing else changes (the fans, the profile, the pins, the thermal log and the status files go on as before)
 function Reset-Learning([string]$at) {
-    $script:learn = @{ trims = @{}; sens = @{}; tau = @{}; floors = @{}; resetAt = $at }
+    $script:learn = @{ trims = @{}; sens = @{}; tau = @{}; floors = @{}; targets = @{}; resetAt = $at }
     foreach ($h in $script:hdrs) { $h.lr = $null }
     $script:lapLr = $null
     $script:learnDirty = $true
@@ -1653,6 +1832,17 @@ function Get-SensGain([string]$fan, $load, [double]$pct) {
 # under it (learnIdleC: an idle PC goes quiet again). A burst whose 30 s mean stays under the target changes nothing. The hard
 # ceiling stays the guard (every fan at full speed at hardCeilingC for 2 polls, v1.2.4); a profile switch reads the window again
 # against the new targets and starts a new overshoot count and quiet clock.
+# v1.2.5: a target edited (up or down, also while the task was off or another profile ran: fan-learn.json "targets" says
+# what each fan learned against) drops the fan's floor. After a raise the trim walks down fast for learnRetargetSec: while
+# the 30 s mean stays more than learnRetargetC under the new target, 2 to 5% (the C under) once per 30 s, a trim over 0 by
+# half at least, so the fans are slower within 2 min, not after an hour. The guards above run first at every poll; the
+# first step back they make ends the fast walk. Never past the profile's limits, and only while the raised profile runs
+# v1.2.5: $lost = the source temps not read now ('' = all read); their last readings are in $err, $temp and $srcT. Then every
+# guard, step back and step up runs as with them read, and every slower step waits until all are read again (the clocks that
+# relax the floor stand still). $stale = $temp itself is such a last reading: nothing goes into the sensitivity table from
+# it, and the table does not hold a step up (a temp that stands still says nothing about what more fan buys)
+$script:learnRetargetSec = 300.0
+$script:learnRetargetC = 1.0
 $script:learnSustainSec = 30.0
 $script:learnHardSec = 20.0
 $script:learnHardC = 3.0
@@ -1704,12 +1894,45 @@ function Set-Floor([string]$fan, $v) {
     if ($null -eq $v) { [void]$script:learn.floors[$script:profName].Remove($fan) } else { $script:learn.floors[$script:profName][$fan] = [double]$v }
     $script:learnDirty = $true
 }
-function Step-Learn($st, [string]$key, [double]$err, [double]$pct, [double]$temp, $load, [bool]$atMax, [bool]$atMin, $now, $srcT = $null) {
-    $st.gain = Get-SensGain $key $load $pct
+# v1.2.5: this fan's own targets now (cpu / gpu / board, from its source temps) against the ones it learned with; a change
+# drops the floor and, when a target went up, starts the fast walk down ($st.fastFrom)
+function Update-LearnTargets($st, [string]$key, $srcT, $now) {
+    if ($null -eq $srcT) { return }
+    if ($null -eq $script:learn.targets) { $script:learn.targets = @{} }
+    if (-not $script:learn.targets.ContainsKey($script:profName)) { $script:learn.targets[$script:profName] = @{} }
+    $tp = $script:learn.targets[$script:profName]
+    if (-not $tp.ContainsKey($key)) { $tp[$key] = @{} }
+    $had = $tp[$key]; $said = @(); $up = $false
+    foreach ($k in @($srcT.Keys)) {
+        $kind = $(if ($k -like 'cpu*') { 'cpu' } elseif ($k -like 'gpu*') { 'gpu' } else { 'board' })
+        $t = Get-SourceTarget ([string]$k)
+        if ($had.ContainsKey($kind) -and [double]$had[$kind] -eq $t) { continue }
+        if ($had.ContainsKey($kind)) { $said += ('{0} {1} -> {2} C' -f $kind, ([double]$had[$kind]).ToString('0.#', $invC), $t.ToString('0.#', $invC)); if ($t -gt [double]$had[$kind]) { $up = $true } }
+        $had[$kind] = $t; $script:learnDirty = $true
+    }
+    if ($said.Count -eq 0) { return }
+    $fl = Get-Floor $key
+    if ($null -ne $fl) { Set-Floor $key $null }
+    $st.fastFrom = $(if ($up) { $now } else { $null })
+    Write-Log ('learn: {0} ({1}): target {2}{3}{4}' -f $key, $script:profName, ($said -join ', '), $(if ($null -ne $fl) { (': the floor {0}% of the old target is dropped' -f $fl.ToString('+0.#;-0.#;0', $invC)) } else { '' }), $(if ($up) { '; slowing the fan while it stays under' } else { '' }))
+}
+function Step-Learn($st, [string]$key, [double]$err, [double]$pct, [double]$temp, $load, [bool]$atMax, [bool]$atMin, $now, $srcT = $null, [string]$lost = '', [bool]$stale = $false) {
+    $st.gain = Get-SensGain $key $load $pct; $st.lost = $lost
+    if ($lost -and $null -ne $st.fastSeen) { $gap = $now - $st.fastSeen; foreach ($c in 'quietFrom', 'idleFrom') { if ($null -ne $st[$c]) { $st[$c] = $st[$c] + $gap } } }
     # v1.2.1: the window's errors are read against the active profile's targets. After a profile switch (Quiet -> Game) or
     # a target edit, each kept sample is read again against the new targets from its own source temps, so the 30 s mean is
     # right at the first poll after it (a temp held over the new target steps a trim under 0 back at once, not up to 30 s
     # late); the mean of the decision under way starts over (v1.2.2: so do the overshoot count and the floor's quiet clock)
+    # v1.2.5: the fast walk down belongs to the profile whose target was raised: a switch sets it aside with the time it has
+    # run, and it goes on when that profile runs again; it never slows the fan under another profile
+    if ([string]$st.fastProf -ne [string]$script:profName) {
+        if ($null -eq $st.fastKept) { $st.fastKept = @{} }
+        if ($st.fastProf -and $null -ne $st.fastFrom) { $st.fastKept[[string]$st.fastProf] = ($st.fastSeen - $st.fastFrom).TotalSeconds }
+        $ran = $st.fastKept[[string]$script:profName]; [void]$st.fastKept.Remove([string]$script:profName)
+        $st.fastFrom = $(if ($null -ne $ran) { $now.AddSeconds(-$ran) } else { $null }); $st.fastProf = [string]$script:profName
+    }
+    $st.fastSeen = $now
+    Update-LearnTargets $st $key $srcT $now
     $tsig = '{0}|{1}|{2}|{3}' -f $script:profName, $script:prof.cpuTargetC, $script:prof.gpuTargetC, $script:prof.boardTargetC
     if ($null -ne $st.tsig -and $st.tsig -ne $tsig) {
         foreach ($w in $st.win) { $w[3] = $(if ($null -ne $w[4] -and $w[4].Count -gt 0) { Get-SourceErr @($w[4].Keys) $w[4] } else { $null }) }
@@ -1717,16 +1940,16 @@ function Step-Learn($st, [string]$key, [double]$err, [double]$pct, [double]$temp
         Write-Log ('learn: {0} ({1}): targets changed: the last {2:N0} s read again against them' -f $key, $script:profName, $script:learnSustainSec)
     }
     $st.tsig = $tsig
-    $st.win.Add(@($now, $temp, $pct, $err, $srcT))
+    $st.win.Add(@($now, $temp, $pct, $err, $srcT, $stale))
     while ($st.win.Count -gt 1 -and ($now - $st.win[0][0]).TotalSeconds -gt 75) { $st.win.RemoveAt(0) }
     if ($null -ne $st.lastPct -and [math]::Abs($pct - $st.lastPct) -ge 5) { $st.changeAt = $now }
     $st.lastPct = $pct
     $first = $st.win[0]
     if (($now - $first[0]).TotalSeconds -ge 60) {
-        $tMin = 999.0; $tMax = -999.0; $pMin = 999.0; $pMax = -999.0; $sum = 0.0
-        foreach ($w in $st.win) { $tv = [double]$w[1]; $pv = [double]$w[2]; $sum += $tv; if ($tv -lt $tMin) { $tMin = $tv }; if ($tv -gt $tMax) { $tMax = $tv }; if ($pv -lt $pMin) { $pMin = $pv }; if ($pv -gt $pMax) { $pMax = $pv } }
+        $tMin = 999.0; $tMax = -999.0; $pMin = 999.0; $pMax = -999.0; $sum = 0.0; $anyStale = $false
+        foreach ($w in $st.win) { if ($w[5]) { $anyStale = $true }; $tv = [double]$w[1]; $pv = [double]$w[2]; $sum += $tv; if ($tv -lt $tMin) { $tMin = $tv }; if ($tv -gt $tMax) { $tMax = $tv }; if ($pv -lt $pMin) { $pMin = $pv }; if ($pv -gt $pMax) { $pMax = $pv } }
         if (($tMax - $tMin) -le 1.0 -and ($pMax - $pMin) -le 2) {
-            Add-Sens $key $load $pct ($sum / $st.win.Count)
+            if (-not $anyStale) { Add-Sens $key $load $pct ($sum / $st.win.Count) }
             if ($null -ne $st.changeAt) {
                 $settle = [math]::Max(0.0, ($first[0] - $st.changeAt).TotalSeconds)
                 # v1.2.1: a fan that only settles minutes after its step (a spiky CPU is rarely steady for 60 s) gave a
@@ -1762,13 +1985,19 @@ function Step-Learn($st, [string]$key, [double]$err, [double]$pct, [double]$temp
             if ($fw) { Write-Log ('learn: {0} ({1}): {2}' -f $key, $script:profName, $fw) }
         }
     }
+    # over the target while a slower step waits or waited for a lost temp, with nothing to step back: no trim under 0 holds the
+    # target here, the same floor as after a step back to 0
+    if (($lost -or $st.waited) -and $trim -ge 0 -and $null -ne $sus -and $sus.mean -gt 0) {
+        $fl = Get-Floor $key; $st.waited = $false; $st.fastFrom = $null
+        if ($null -eq $fl -or $fl -lt 0) { Set-Floor $key 0.0; Write-Log ('learn: {0} ({1}): over target with no trim under 0: floor 0%' -f $key, $script:profName) }
+    }
     if ($trim -lt 0) {
         # a large sustained overshoot -> back to 0 now: the mean error of the last 20 s is 3 C or more over the target
         $hard = Get-SustainedErr $st $now $script:learnHardSec $script:learnHardMinN
         if ($null -ne $hard -and $hard.mean -ge $script:learnHardC) {
             $st.why = $(if ($hard.lo -ge $script:learnHardC) { 'over target for {0:N0} s (at least {1} C over): trim back to 0' -f $script:learnHardSec, $hard.lo.ToString('0.0', $invC) }
                 else { 'over target for {0:N0} s (mean {1} C over): trim back to 0' -f $script:learnHardSec, $hard.mean.ToString('0.0', $invC) })
-            Set-Trim $key 0; Set-Floor $key 0.0; $st.backN++; $st.backAt = $now; $st.errSum = 0.0; $st.errN = 0; $st.stepAt = $now; $st.err = $hard.mean
+            Set-Trim $key 0; Set-Floor $key 0.0; $st.fastFrom = $null; $st.backN++; $st.backAt = $now; $st.errSum = 0.0; $st.errN = 0; $st.stepAt = $now; $st.err = $hard.mean
             Write-Log ('learn: {0} ({1}): {2}' -f $key, $script:profName, $st.why)
             return
         }
@@ -1778,10 +2007,26 @@ function Step-Learn($st, [string]$key, [double]$err, [double]$pct, [double]$temp
             $step = Get-BackStep $trim $sus.mean $st.backN; $new = $trim + $step
             $st.why = ('over target for {0:N0} s (mean {1} C over): step back +{2}%{3}' -f $script:learnSustainSec, $sus.mean.ToString('0.0#', $invC), $step.ToString('0.#', $invC),
                 $(if ($st.backN -gt 0) { ' (step {0} of this overshoot)' -f ($st.backN + 1) } else { '' }))
-            Set-Trim $key $new; Set-Floor $key $new; $st.backN++; $st.backAt = $now; $st.errSum = 0.0; $st.errN = 0; $st.stepAt = $now; $st.err = $sus.mean
+            Set-Trim $key $new; Set-Floor $key $new; $st.fastFrom = $null; $st.backN++; $st.backAt = $now; $st.errSum = 0.0; $st.errN = 0; $st.stepAt = $now; $st.err = $sus.mean
             Write-Log ('learn: {0} ({1}): {2}; trim now {3}%' -f $key, $script:profName, $st.why, ([double]$new).ToString('+0.#;-0.#;0', $invC))
             return
         }
+    }
+    # v1.2.5: the fast walk down after a raised target (the guards above already ran at this poll)
+    if ($null -ne $st.fastFrom -and ($now - $st.fastFrom).TotalSeconds -gt $script:learnRetargetSec) { $st.fastFrom = $null }
+    if ($null -ne $st.fastFrom -and $null -ne $sus -and $sus.mean -lt -$script:learnRetargetC -and $err -lt 0 -and -not $atMin -and $trim -gt -[double]$script:prof.learnDownPct) {
+        if ($null -ne $st.fastAt -and ($now - $st.fastAt).TotalSeconds -lt $script:learnSustainSec) { return }
+        $step = [math]::Max(2.0, [math]::Min(5.0, [math]::Floor(-$sus.mean)))
+        if ($trim -gt 0) { $step = [math]::Max($step, [math]::Ceiling($trim / 2)) }
+        $new = [double][math]::Max(-[double]$script:prof.learnDownPct, $trim - $step)
+        if ($lost) { $st.why = ('{0} C under the raised target: hold' -f (-$sus.mean).ToString('0.0', $invC)); $st.waited = $true; $st.fastAt = $now; $st.errSum = 0.0; $st.errN = 0; $st.stepAt = $now; $st.err = $sus.mean; return }
+        $st.why = ('{0} C under the raised target: -{1}% (quieter)' -f (-$sus.mean).ToString('0.0', $invC), ($trim - $new).ToString('0.#', $invC))
+        # the per-header percent follows the trim itself (Invoke-Headers): the hysteresis band is about the temp, and would
+        # hide the first steps. Never under the curve at the smoothed temp (Step-HeaderPct)
+        $st.ease = [double]$st.ease + ($new - $trim)
+        Set-Trim $key $new; $st.fastAt = $now; $st.errSum = 0.0; $st.errN = 0; $st.stepAt = $now; $st.err = $sus.mean
+        Write-Log ('learn: {0} ({1}): {2}; trim now {3}%' -f $key, $script:profName, $st.why, $new.ToString('+0.#;-0.#;0', $invC))
+        return
     }
     $st.errSum += $err; $st.errN++
     $tau = $script:learn.tau[$key]
@@ -1790,13 +2035,13 @@ function Step-Learn($st, [string]$key, [double]$err, [double]$pct, [double]$temp
     if (($now - $st.stepAt).TotalSeconds -lt $every) { return }
     $avg = $st.errSum / [math]::Max(1, $st.errN); $st.errSum = 0.0; $st.errN = 0; $st.stepAt = $now
     $p = $script:prof; $new = $trim; $a = [math]::Abs($avg).ToString('0.0', $invC)
-    $gain = Get-SensGain $key $load $pct
+    $gain = $(if ($stale) { $null } else { Get-SensGain $key $load $pct })
     if ($avg -gt 1.0) {
         # a trim under 0: once the 30 s window is full the any-poll guard above owns it (a decision over a short settle
         # time can be one X3D burst: 85, 85 C at 15 s polls with a cool sample before them is not a sustained overshoot);
         # before that (the first 30 s, after a restart or a dropout) the decision steps it back the same way
         if ($trim -lt 0 -and $null -eq $sus) {
-            $step = Get-BackStep $trim $avg $st.backN; $new = $trim + $step; Set-Floor $key $new; $st.backN++; $st.backAt = $now
+            $step = Get-BackStep $trim $avg $st.backN; $new = $trim + $step; Set-Floor $key $new; $st.fastFrom = $null; $st.backN++; $st.backAt = $now
             $why = $(if ($new -ge 0) { '{0} C over target with the trim under 0: back to 0' -f $a } else { '{0} C over target with the trim under 0: step back +{1}%' -f $a, $step.ToString('0.#', $invC) })
         }
         elseif ($trim -lt 0) { $why = ('{0} C over target since the last decision, the 30 s mean {1} C {2}: the 30 s guard decides, hold' -f $a, [math]::Abs($sus.mean).ToString('0.0', $invC), $(if ($sus.mean -gt 0) { 'over' } else { 'under' })) }
@@ -1814,10 +2059,16 @@ function Step-Learn($st, [string]$key, [double]$err, [double]$pct, [double]$temp
     }
     elseif ($avg -lt -1.0 -and $trim -gt 0) { $new = $trim - 1; $why = ('back under target ({0} C): -1%' -f $a) }
     else { $why = ('inside the target band ({0} C {1}): hold' -f $a, $(if ($avg -ge 0) { 'over' } else { 'under' })) }
+    if ($lost -and $new -lt $trim) { $new = $trim; $st.waited = $true; $why = ('{0} C under target: hold' -f $a) }
     if ($new -ne $trim) { Set-Trim $key $new; Write-Log ('learn: {0} ({1}): {2}; trim now {3}%' -f $key, $script:profName, $why, ([double]$new).ToString('+0.#;-0.#;0', $invC)) }
     $st.why = $why; $st.err = $avg
 }
-function New-LearnState { return @{ gain = $null; win = (New-Object System.Collections.Generic.List[object]); lastPct = $null; changeAt = $null; errSum = 0.0; errN = 0; stepAt = $null; why = 'collecting the first samples'; err = $null; tsig = $null; backN = 0; backAt = $null; quietFrom = $null; idleFrom = $null } }
+function New-LearnState { return @{ gain = $null; win = (New-Object System.Collections.Generic.List[object]); lastPct = $null; changeAt = $null; errSum = 0.0; errN = 0; stepAt = $null; why = 'collecting the first samples'; err = $null; tsig = $null; backN = 0; backAt = $null; quietFrom = $null; idleFrom = $null; fastFrom = $null; fastAt = $null; fastProf = $null; fastSeen = $null; fastKept = @{}; ease = 0.0; lost = ''; waited = $false } }
+# the learner's reason for the status files and the card, with what waits for a temp that is not read
+function Get-LearnWhy($lr) {
+    if (-not $lr) { return '' }
+    return ([string]$lr.why + $(if ($lr.lost) { '; no slower step while {0} is not read' -f $lr.lost } else { '' }))
+}
 # the error of a fan: the hottest of its source temps against its own target (cpu* -> cpuTargetC, gpu* -> gpuTargetC,
 # anything else -> boardTargetC); $null when none reads
 function Get-SourceTarget([string]$k) {
@@ -2551,8 +2802,25 @@ function Invoke-ThrottleStopPrune {
 
 # ---- HWiNFO shared memory (CPU temp + load); only when hwinfoEnabled; started by this elevated script, no UAC ----
 $hwStarted = $null; $hwProc = $null
+# v1.2.5: a copy this script started ends with it (its job). One that ends early, or gives no reading for 5 min (hung), is
+# started again after 2, 4, 8 ... at most 60 min; a copy the owner started is never ended for that
+$script:hwJob = $null; $script:hwFails = 0; $script:hwNextAt = [datetime]::MinValue; $script:hwGoodAt = [datetime]::MinValue; $script:hwBadAt = $null
+function Stop-OwnHwInfo { if ($null -ne $script:hwJob) { Close-KillJob $script:hwJob $null; $script:hwJob = $null; try { [void]$script:hwProc.WaitForExit(5000) } catch {} } }
 function Start-HwInfo {
     if (-not $cfg.hwinfoExe -or -not (Test-Path $cfg.hwinfoExe)) { return }
+    if ($null -ne $script:hwJob) {
+        $dead = $true; try { $dead = $script:hwProc.HasExited } catch {}
+        # asked here too: with another CPU source (ThrottleStop) the fan loop does not read it, and that is no hang
+        $answers = $null -ne (Read-HwInfo); $now = Get-Date
+        if ($answers -or ($null -ne $script:hwBadAt -and $script:hwGoodAt -gt $script:hwBadAt)) { $script:hwBadAt = $null }
+        if (-not $answers -and $null -eq $script:hwBadAt) { $script:hwBadAt = $now }
+        if ($dead -or ($null -ne $script:hwBadAt -and ($now - $script:hwBadAt).TotalMinutes -ge 5)) {
+            if ($script:hwGoodAt -gt $script:hwStarted.AddMinutes(10)) { $script:hwFails = 0 }
+            $script:hwFails++; $wait = [math]::Min(60, [math]::Pow(2, [math]::Min(10, $script:hwFails))); $script:hwNextAt = $now.AddMinutes($wait)
+            Write-Log ('HWiNFO {0}; started again in {1:N0} min' -f $(if ($dead) { 'ended' } else { 'gave no reading for 5 min and was ended' }), $wait)
+            Stop-OwnHwInfo; $script:hwProc = $null; $script:hwStarted = $null; $script:hwBadAt = $null
+        }
+    }
     $running = Get-Process -Name 'HWiNFO64' -ErrorAction SilentlyContinue
     # forget a tracked copy that has exited, so a reopened copy can be adopted
     if ($script:hwProc) { try { if ($script:hwProc.HasExited -ne $false) { $script:hwProc = $null; $script:hwStarted = $null } } catch { $script:hwProc = $null; $script:hwStarted = $null } }
@@ -2566,13 +2834,16 @@ function Start-HwInfo {
     if ($running -and $hwProc -and -not $hwProc.HasExited -and $hwStarted -and
         ((Get-Date) - $hwStarted).TotalHours -ge [double]$cfg.hwinfoRestartHours) {
         Write-Log 'HWiNFO restart (shared memory 12 h limit)'
-        try { $hwProc.Kill(); $hwProc.WaitForExit(5000) | Out-Null } catch { Write-Log "HWiNFO kill failed: $($_.Exception.Message)" }
+        if ($null -ne $script:hwJob) { Stop-OwnHwInfo }
+        else { try { $hwProc.Kill(); $hwProc.WaitForExit(5000) | Out-Null } catch { Write-Log "HWiNFO kill failed: $($_.Exception.Message)" } }
         $running = Get-Process -Name 'HWiNFO64' -ErrorAction SilentlyContinue
         if ($running) { Write-Log 'HWiNFO still running after kill; no second copy started'; return }
     }
-    if (-not $running) {
-        $hwProc = Start-Process -FilePath $cfg.hwinfoExe -WindowStyle Minimized -PassThru
-        $script:hwProc = $hwProc; $script:hwStarted = Get-Date
+    if (-not $running -and (Get-Date) -ge $script:hwNextAt) {
+        $job = New-KillJob
+        try { $hwProc = Start-Process -FilePath $cfg.hwinfoExe -WindowStyle Minimized -PassThru; if ($null -ne $job) { [void]$script:jobApi::AssignProcessToJobObject($job, $hwProc.Handle) } }
+        catch { Close-KillJob $job $null; $script:hwFails++; $script:hwNextAt = (Get-Date).AddMinutes([math]::Min(60, [math]::Pow(2, [math]::Min(10, $script:hwFails)))); throw }
+        $script:hwProc = $hwProc; $script:hwStarted = Get-Date; $script:hwJob = $job; $script:hwBadAt = $null
         Write-Log "HWiNFO started pid=$($hwProc.Id)"
     }
 }
@@ -2599,6 +2870,7 @@ function Read-HwInfo {
             if ($null -ne $temp -and $null -ne $load) { break }
         }
         if ($null -ne $temp -and ($temp -le 0 -or $temp -ge 120)) { $temp = $null }
+        $script:hwGoodAt = Get-Date
         return @{ cpuTemp = $temp; cpuLoad = $load }
     } catch { return $null }
     finally { if ($view) { $view.Dispose() }; if ($mmf) { $mmf.Dispose() } }
@@ -2659,24 +2931,57 @@ function Get-CpuTemp {
     Set-CpuSource 'gpu-only'
     return $null
 }
+# v1.2.5: an nvidia-smi that does not answer in nvWaitMs is ended, and not asked again for a growing pause (Get-HungWait);
+# meanwhile there is no GPU temp, as when none reads. With several GPUs, one that was read before and is not now counts as
+# not read when it was the hottest: a cooler GPU never answers for it, not in LibreHardwareMonitor and not in nvidia-smi
+$script:nvWaitMs = 5000; $script:nvHung = 0; $script:nvNextAt = [datetime]::MinValue; $script:nvBad = ''; $script:gpuSeenC = @{}
 function Get-GpuTemp {
-    # order: LibreHardwareMonitor (NVIDIA, AMD, Intel; the hottest GPU core) -> nvidia-smi (NVIDIA only)
-    $best = $null
+    # order: LibreHardwareMonitor (NVIDIA, AMD, Intel; the hottest GPU core) -> nvidia-smi (NVIDIA only), asked when no GPU reads
+    # there or an NVIDIA one does not read any more. It answers for the NVIDIA GPUs only when it names a temp for each of them,
+    # and never for another make. $script:gpuNow (Update-Ceiling reads it): t = the real readings of this poll per GPU, c = the
+    # hottest last reading of a GPU that is not read now
+    if ($null -eq $script:gpuSeenC) { $script:gpuSeenC = @{} }; if ($null -eq $script:gpuCore) { $script:gpuCore = @{} }
+    $t = @{}; $nvAll = 0; $nvOut = @(); $i = -1
     foreach ($g in @($script:gpuHw)) {
+        $i++; $k = "lhm$i"; $isNv = ([string]$g.HardwareType -eq 'GpuNvidia'); if ($isNv) { $nvAll++ }
         try {
             $g.Update()
             $s = $g.Sensors | Where-Object { [string]$_.SensorType -eq 'Temperature' -and $_.Name -eq 'GPU Core' } | Select-Object -First 1
-            if (-not $s) { $s = $g.Sensors | Where-Object { [string]$_.SensorType -eq 'Temperature' } | Select-Object -First 1 }
-            if ($s -and $null -ne $s.Value) { $v = [double]$s.Value; if ($v -gt 0 -and $v -lt 120 -and ($null -eq $best -or $v -gt $best)) { $best = $v } }
+            # a GPU that had a core sensor stays with it: another sensor of the card never answers for it
+            if ($s) { $script:gpuCore[$k] = $true } elseif (-not $script:gpuCore[$k]) { $s = $g.Sensors | Where-Object { [string]$_.SensorType -eq 'Temperature' } | Select-Object -First 1 }
+            if ($s -and $null -ne $s.Value) { $v = [double]$s.Value; if ($v -gt 0 -and $v -lt 120) { $t[$k] = $v; $script:gpuSeenC[$k] = $v } }
         } catch {}
+        if ($isNv -and -not $t.ContainsKey($k)) { $nvOut += $k }
     }
-    if ($null -ne $best) { return $best }
-    $ErrorActionPreference = 'Continue'
-    try {
-        $raw = @(& nvidia-smi --query-gpu=temperature.gpu --format=csv,noheader,nounits 2>$null)
-        $t = if ($raw.Count -gt 0) { [string]$raw[0] } else { '' }
-        if ($LASTEXITCODE -eq 0 -and $t -match '^\s*(\d+)\s*$') { $v = [double]$Matches[1]; if ($v -gt 0 -and $v -lt 120) { return $v } }
-    } catch {}
+    # every NVIDIA GPU reads in LibreHardwareMonitor: what nvidia-smi said before is not needed any more
+    if ($nvAll -gt 0 -and $nvOut.Count -eq 0) { foreach ($k in @($script:gpuSeenC.Keys)) { if ($k -like 'nv*') { $script:gpuSeenC.Remove($k) } } }
+    $best = ($t.Values | Measure-Object -Maximum).Maximum
+    if (($null -eq $best -or @($nvOut | Where-Object { $script:gpuSeenC.ContainsKey($_) }).Count -gt 0) -and (Get-Date) -ge $script:nvNextAt) {
+        $nv = Get-Command 'nvidia-smi' -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+        $r = $null; $ran = $false
+        if ($nv) { try { $r = Invoke-Program $nv.Source '--query-gpu=temperature.gpu --format=csv,noheader,nounits' $script:nvWaitMs; $ran = $true } catch {} }
+        if ($ran -and $null -eq $r) {
+            $script:nvHung++; $wait = Get-HungWait $script:nvHung; $script:nvNextAt = (Get-Date).AddSeconds($wait)
+            # no output here: this returns a value (Write-Log also writes to the output stream)
+            $null = Write-Log ('nvidia-smi did not answer in {0:N0} s and was ended; next try in {1:N0} s, no GPU temp until then' -f ($script:nvWaitMs / 1000), $wait)
+        } elseif ($ran) {
+            $script:nvHung = 0; $script:nvNextAt = [datetime]::MinValue
+            # one line per NVIDIA GPU, in its own order: which line is which GPU is not known here, so the hottest one counts
+            $nt = @{}; $n = -1
+            if ($r.code -eq 0) { foreach ($ln in @($r.out.Trim() -split '\r?\n')) { $n++; if ($ln -match '^\s*(\d+)\s*$') { $v = [double]$Matches[1]; if ($v -gt 0 -and $v -lt 120) { $nt["nv$n"] = $v } } } }
+            if ($nvAll -gt 0 -and $nt.Count -ge $nvAll) {
+                $v = ($nt.Values | Measure-Object -Maximum).Maximum; foreach ($k in $nvOut) { $t[$k] = $v; $script:gpuSeenC[$k] = $v }
+                foreach ($k in @($script:gpuSeenC.Keys)) { if ($k -like 'nv*') { $script:gpuSeenC.Remove($k) } }
+            } else { foreach ($k in $nt.Keys) { $t[$k] = $nt[$k]; $script:gpuSeenC[$k] = $nt[$k] } }
+            $bad = $(if ($r.code -ne 0) { 'failed with exit code {0}' -f $r.code } elseif ($nt.Count -eq 0) { 'gave no temperature' } elseif ($nt.Count -lt $nvAll) { 'gave {0} temperature(s) for {1} NVIDIA GPUs' -f $nt.Count, $nvAll } else { '' })
+            if ($bad -and $script:nvBad -ne $bad) { $null = Write-Log ('nvidia-smi {0}: no GPU temp until it answers' -f $bad) }
+            $script:nvBad = $bad
+        }
+    }
+    $best = ($t.Values | Measure-Object -Maximum).Maximum; $lost = $null
+    foreach ($k in @($script:gpuSeenC.Keys)) { if (-not $t.ContainsKey($k) -and ($null -eq $lost -or $script:gpuSeenC[$k] -gt $lost)) { $lost = $script:gpuSeenC[$k] } }
+    $script:gpuNow = @{ t = $t; c = $lost }
+    if ($null -ne $best -and ($null -eq $lost -or $lost -le $best)) { return [double]$best }
     return $null
 }
 
@@ -2727,17 +3032,17 @@ function Get-PollFanRows([int]$current, $fanRead, $tmax) {
                     $(if ($null -ne $_.raw) { ([double]$_.raw).ToString('0.0', $invC) } else { '-' }), $(if ($_.eff -and $null -ne $_.eff.trim) { ([double]$_.eff.trim).ToString('+0;-0;0', $invC) } else { '0' }) }) -join '; ')
         $fanRows = @($script:hdrs | Where-Object { $_.role -in @('radiator', 'case') -or $_.pump } | ForEach-Object {
                 [ordered]@{ name = $_.name; role = $_.role; mode = $_.mode; pct = $(if ($_.mode -in $drvModes) { $_.st.pct } else { $null })
-                    trimPct = $(if ($_.eff -and $null -ne $_.eff.trim) { [math]::Round([double]$_.eff.trim, 1) } else { $null }); learnWhy = $(if ($_.lr) { [string]$_.lr.why } else { '' })
+                    trimPct = $(if ($_.eff -and $null -ne $_.eff.trim) { [math]::Round([double]$_.eff.trim, 1) } else { $null }); learnWhy = (Get-LearnWhy $_.lr)
                     gainC10 = $(if ($_.lr -and $null -ne $_.lr.gain) { [math]::Round([double]$_.lr.gain, 1) } else { $null }); settleSec = $(if ($null -ne $script:learn.tau[$_.name]) { [math]::Round([double]$script:learn.tau[$_.name]) } else { $null })
                     floorPct = $(if ($null -ne ($fl = Get-Floor ([string]$_.name))) { [math]::Round($fl, 1) } else { $null })
                     pinnedPct = $script:ctl.pins[[string]$_.name]; note = $_.note } })
     } else {
         $frv = $(if ($null -ne $fanRead) { [int]$fanRead } else { '-' })
         $fanTxt = 'fan={0}rpm/{1}rpm/{2}C/{3}' -f $current, $frv, $(if ($null -ne $tmax) { ([double]$tmax).ToString('0.0', $invC) } else { '-' }), $script:lapTrimRpm.ToString('+0;-0;0', $invC)
-        $fanRows = @([ordered]@{ name = 'fan'; role = 'laptop'; mode = $script:fan.name; rpm = $current; trimRpm = $script:lapTrimRpm; learnWhy = $(if ($script:lapLr) { [string]$script:lapLr.why } else { '' })
+        $fanRows = @([ordered]@{ name = 'fan'; role = 'laptop'; mode = $script:fan.name; rpm = $current; trimRpm = $script:lapTrimRpm; learnWhy = (Get-LearnWhy $script:lapLr)
                 gainC10 = $(if ($script:lapLr -and $null -ne $script:lapLr.gain) { [math]::Round([double]$script:lapLr.gain, 1) } else { $null }); settleSec = $(if ($null -ne $script:learn.tau['fan']) { [math]::Round([double]$script:learn.tau['fan']) } else { $null })
                 floorPct = $(if ($null -ne ($fl = Get-Floor 'fan')) { [math]::Round($fl, 1) } else { $null })
-                pinnedRpm = $script:ctl.pinRpm; note = $(if ($script:ceil) { 'hard ceiling: ' + $script:ceilWhy } elseif ($null -ne $script:ctl.pinRpm) { 'pinned in the app' } else { '' }) })
+                pinnedRpm = $script:ctl.pinRpm; note = (@($(if ($script:ceil) { 'hard ceiling: ' + $script:ceilWhy } elseif ($null -ne $script:ctl.pinRpm) { 'pinned in the app' }), $(if ($script:lapLostTxt -and -not ($script:ceil -and $script:ceilWhy -like 'no GPU temp*')) { $script:lapLostTxt })) -ne $null -join '; ') })
     }
     return @{ txt = $fanTxt; rows = $fanRows }
 }
@@ -2889,7 +3194,8 @@ function Complete-AmbientFetch {
     $ps = $script:ambPs; $h = $script:ambHandle
     if (-not $h.IsCompleted) {
         if (((Get-Date) - $script:ambStarted).TotalSeconds -lt ($ambTimeoutSec + 5)) { return }
-        $script:ambPs = $null
+        # let go of once it has really stopped (Update-Ambient): never a second fetch beside one that hangs
+        $script:ambPs = $null; $script:ambStuck = $ps
         try { [void]$ps.BeginStop($null, $null) } catch {}
         Set-AmbientFail 'timed out'; return
     }
@@ -2908,6 +3214,10 @@ function Update-Ambient {
     }
     if (-not $locSet) { return }   # no location: nothing is fetched; the floor uses roomTempC alone
     if ($script:ambPs) { Complete-AmbientFetch; return }
+    if ($script:ambStuck) {
+        if ([string]$script:ambStuck.InvocationStateInfo.State -in @('Running', 'Stopping')) { return }
+        try { $script:ambStuck.Dispose() } catch {}; $script:ambStuck = $null
+    }
     $now = Get-Date
     if ($now -lt $script:ambNextAt) { return }
     $script:ambNextAt = $now.AddSeconds($ambEvery)
@@ -3138,6 +3448,7 @@ try {
         } else {
             try { Invoke-ThrottleStopPrune } catch { Write-Log "throttlestop prune failed: $($_.Exception.Message)" }   # start, then once per day
         }
+        $wantNow = 0; $script:razerSafetyHung = $false; $script:gpuNow = $null
         try {
             if ($sim) { $cpu = $simList[$simIdx].c; $gpu = $simList[$simIdx].g; $simIdx++ }
             else {
@@ -3172,15 +3483,24 @@ try {
                 try { Invoke-Headers $cpu $gpu ($loop % [int]$cfg.verifyEveryLoops -eq 0); $script:hdrFail = 0 }
                 catch {
                     $script:hdrFail++; Write-Log "headers: error: $($_.Exception.Message)"
-                    # 3 in a row: every written header back to the board default (never left at a stale low percent)
-                    if ($script:hdrFail -ge 3) { try { Restore-Headers; Write-Log 'headers: 3 errors in a row, written headers back to the board default' } catch {} }
+                    # under the hard ceiling every written header still gets its 100%, each on its own; else 3 in a row: every
+                    # written header back to the board default (never left at a stale low percent)
+                    if ($script:ceil) { foreach ($h in $script:hdrs) { if ($h.written) { try { Set-HeaderPct $h 100; $h.lastPct = 100 } catch {} } } }
+                    elseif ($script:hdrFail -ge 3) { try { Restore-Headers; Write-Log 'headers: 3 errors in a row, written headers back to the board default' } catch {} }
                 }
             }
-            $temps = @($cpu, $gpu) | Where-Object { $null -ne $_ }
-            if ($temps.Count -eq 0) {
-                if (-not $script:ceil) { throw 'no temperature readable' }
-                # no CPU and no GPU temp while the hard ceiling holds (Update-Ceiling names the sensor loss): no curve can run
-                # without a temp, yet the ceiling holds here as on the per-header path (Invoke-Headers above): the single-curve
+            # v1.2.5: a temp that was read before and is not now goes on counting with its last reading, so losing the hotter
+            # sensor never slows the fan, also not when the ceiling it caused lets go; only a slower step of the learner waits
+            $cpuC = $cpu; $gpuC = $gpu; $lostN = @(); $lostT = @()
+            if ($null -eq $cpu -and $null -ne $script:cpuLastC) { $cpuC = $script:cpuLastC; $lostN += 'CPU'; $lostT += (Get-LostText 'cpu' $script:cpuLostAt $cpuC) }
+            if ($null -eq $gpu -and $null -ne $script:gpuLastC) { $gpuC = $script:gpuLastC; $lostN += 'GPU'; $lostT += (Get-LostText 'gpu' $script:gpuLostAt $gpuC) }
+            $lostC = ($lostN.Count -gt 0); $script:lapLost = $lostN -join ', '; $script:lapLostTxt = $(if ($lostC) { ($lostT -join '; ') + $script:lostCounts } else { '' })
+            if ($script:lapLr) { $script:lapLr.lost = '' }
+            $noTemp = ($null -eq $cpu -and $null -eq $gpu)
+            if ($noTemp -and -not $script:ceil) { throw 'no temperature readable' }
+            if ($noTemp -and -not $lostC) {
+                # no CPU and no GPU temp, none ever read, while the hard ceiling holds (Update-Ceiling names the sensor loss): no
+                # curve can run without a temp, yet the ceiling holds here as on the per-header path (Invoke-Headers above): the single-curve
                 # fan's target is maxRpm every poll, written on a change and re-asserted on the verify poll; the log line, the
                 # thermal log and fan-auto.json go on. The curve state (samples, rise, hysteresis) waits for a temp
                 $now = Get-Now; $target = $maxRpm
@@ -3188,7 +3508,7 @@ try {
                 # ceiling that already holds keeps one: released, the fan drops straight back to its curve from there
                 if ($null -eq $script:ceilShadow) { $script:ceilShadow = @{ rpm = $current; at = $lastChangeAt } }
                 $verify = ($loop % [int]$cfg.verifyEveryLoops -eq 0)
-                $reassert = ($verify -and -not $DryRun -and $script:fan.name -ne 'none' -and -not (Test-FanState $target))
+                $reassert = (Test-Reassert $verify $current $target)
                 $why = 'final={0} ramp=ceiling (no temperature readable: the curve cannot run) profile={1} ceiling="{2}"' -f $target, $script:profName, $script:ceilWhy
                 $sig = 'notemp|{0}' -f $target
                 $fanTok = ''; $fr = $null
@@ -3213,7 +3533,9 @@ try {
                 if (-not $sim) { Start-Sleep -Seconds ([int]$cfg.intervalSec) }
                 continue
             }
-            $tmax = ($temps | Measure-Object -Maximum).Maximum
+            # the curve state goes on with the last readings, also with no temp read at all ($noTemp: the fan runs at maxRpm), so a
+            # release is never slower than with every reading there
+            $tmax = (@($cpuC, $gpuC) | Where-Object { $null -ne $_ } | Measure-Object -Maximum).Maximum
             $samples.Add($tmax); while ($samples.Count -gt [int]$cfg.avgSamples) { $samples.RemoveAt(0) }
             $tavg = ($samples | Measure-Object -Average).Average
             $now = Get-Now
@@ -3249,8 +3571,8 @@ try {
             $base = $curveT; $tgtNote = ''
             if ($tmode) {
                 $errs = @()
-                if ($null -ne $cpu) { $errs += ([double]$cpu - $cpuTargetC) }
-                if ($null -ne $gpu) { $errs += ([double]$gpu - $gpuTargetC) }
+                if ($null -ne $cpuC) { $errs += ([double]$cpuC - $cpuTargetC) }
+                if ($null -ne $gpuC) { $errs += ([double]$gpuC - $gpuTargetC) }
                 if ($errs.Count -gt 0) {
                     $err = [double](($errs | Measure-Object -Maximum).Maximum)
                     if ($loopRpm -eq 0) { $loopRpm = $curveT }
@@ -3292,17 +3614,21 @@ try {
             if ($fromCeil -and $target -ne $current) { $ramp = 'ceiling released: {0} -> {1}{2}' -f $current, $target, $(if ($ramp -ne 'none') { ' (' + $ramp + ')' } else { '' }) }
             if ($script:ceil) { $script:ceilShadow = @{ rpm = $target; at = $(if ($target -ne $rCur) { $now } else { $rAt }) }; $target = $maxRpm; $ramp = 'ceiling' }
             # v1.2.0: the single-curve learner (a per-header desktop learns per fan in Invoke-Headers); percent = of minRpm..maxRpm
-            if (-not $script:perHeader -and -not $script:ceil -and $null -eq $script:ctl.pinRpm -and (Test-LearnOn)) {
+            # (as there: a lost temp counts with its last reading, and a ceiling only a lost sensor caused does not stop it)
+            if (-not $script:perHeader -and (-not $script:ceil -or $script:ceilSoft) -and $null -eq $script:ctl.pinRpm -and (Test-LearnOn)) {
                 $errs2 = @()
-                if ($null -ne $cpu) { $errs2 += ([double]$cpu - $script:prof.cpuTargetC) }
-                if ($null -ne $gpu) { $errs2 += ([double]$gpu - $script:prof.gpuTargetC) }
+                if ($null -ne $cpuC) { $errs2 += ([double]$cpuC - $script:prof.cpuTargetC) }
+                if ($null -ne $gpuC) { $errs2 += ([double]$gpuC - $script:prof.gpuTargetC) }
                 if ($errs2.Count -gt 0) {
                     if (-not $script:lapLr) { $script:lapLr = New-LearnState }
                     $spanL = [math]::Max(100, $maxRpm - $minRpm)
-                    $lapT = @{}; if ($null -ne $cpu) { $lapT['cpu'] = [double]$cpu }; if ($null -ne $gpu) { $lapT['gpu'] = [double]$gpu }
-                    Step-Learn $script:lapLr 'fan' ([double](($errs2 | Measure-Object -Maximum).Maximum)) (([double]$target - $minRpm) * 100.0 / $spanL) ([double]$tmax) $script:cpuWNow ($up -ge $script:lapMax) ($up -le $script:lapMin) $now $lapT
+                    $lapT = @{}; if ($null -ne $cpuC) { $lapT['cpu'] = [double]$cpuC }; if ($null -ne $gpuC) { $lapT['gpu'] = [double]$gpuC }
+                    $staleL = ($lostC -and ($noTemp -or $tmax -gt (@($cpu, $gpu) | Where-Object { $null -ne $_ } | Measure-Object -Maximum).Maximum))
+                    $rpmL = $(if ($script:ceil) { [double]$script:ceilShadow.rpm } else { [double]$target })
+                    Step-Learn $script:lapLr 'fan' ([double](($errs2 | Measure-Object -Maximum).Maximum)) (($rpmL - $minRpm) * 100.0 / $spanL) ([double]$tmax) $script:cpuWNow ($up -ge $script:lapMax) ($up -le $script:lapMin) $now $lapT $script:lapLost $staleL
                 }
             }
+            $wantNow = $target
             $why = 'curve={0} boost=+{1} (rise {2:N1}C{3}) ambient={4} floor={5} ramp={6} final={7}' -f $curveT, $boost, $rise,
                 $(if ($boost -gt 0) { ' until ' + $boostUntil.ToString('HH:mm:ss') } else { '' }), $af.note, $af.floor, $ramp, $target
             $sig = '{0}|{1}|{2}|{3}|{4}' -f $curveT, $boost, $af.floor, $want, $target
@@ -3331,9 +3657,11 @@ try {
                     $(if ($rampOn) { 'on' } else { 'off' }), $boost, ([string]$cfg.hysteresisC).Trim())
             }
             # v1.2.0: the active profile (and the ceiling when on) at the end of the line
+            if ($lostC) { $why += (' not-read="{0}"' -f (@($(if ($null -eq $cpu -and $null -ne $cpuC) { 'CPU, last {0} C counts' -f $cpuC.ToString('0.0', $invC) }), $(if ($null -eq $gpu -and $null -ne $gpuC) { 'GPU, last {0} C counts' -f $gpuC.ToString('0.0', $invC) })) -ne $null -join '; ')); $sig += '|not-read' }
             $why += (' profile={0}{1}' -f $script:profName, $(if ($script:ceil) { ' ceiling="' + $script:ceilWhy + '"' } else { '' }))
+            $head = 'cpu={0} gpu={1} avg={2:N1}' -f $cpu, $gpu, $tavg
+            if ($noTemp) { $head = 'cpu=- gpu=-'; $sig = 'notemp|{0}' -f $target; $why = 'final={0} ramp=ceiling (no temperature readable: the curve cannot run) profile={1} ceiling="{2}"' -f $target, $script:profName, $script:ceilWhy }
             $verify = ($loop % [int]$cfg.verifyEveryLoops -eq 0)
-            $reassert = $false
             if ($script:fan.name -eq 'none') {
                 $why += ' monitor-only'
                 # auto: look again for a writable fan now and then (a driver or razer-cli may come up after logon)
@@ -3342,26 +3670,24 @@ try {
                     if ($script:fan.name -ne 'none') { Write-Log ("fan backend: {0} ({1})" -f $script:fan.name, $script:fan.why) }
                 }
             }
-            if ($verify -and -not $DryRun) {
-                if (-not (Test-FanState $current)) { $reassert = $true }
-            }
+            $reassert = (Test-Reassert $verify $current $target)
             # the fan rpm read back (lhm and monitor-only: LibreHardwareMonitor fan sensors), "-" when none reads
             $fanTok = ''
             if ($script:fan.name -in @('none', 'lhm')) { $fr = Read-FanRpm; $fanTok = ' fan=' + $(if ($null -ne $fr) { "$fr" } else { '-' }) }
             if ($script:fan.name -eq 'none') {
                 # monitor-only: nothing is written, so the line names the curve target, never "-> N rpm"
-                if ($target -ne $current -or $Once -or $sig -ne $lastSig) {
-                    Write-Log ("cpu={0} gpu={1} avg={2:N1} target={3} monitor-only{4} | {5}" -f $cpu, $gpu, $tavg, $target, $fanTok, $why)
+                if ($target -ne $current -or $Once -or $sig -ne $lastSig -or ($sim -and $noTemp)) {
+                    Write-Log ("{0} target={1} monitor-only{2} | {3}" -f $head, $target, $fanTok, $why)
                 }
                 if ($target -ne $current) { $lastChangeAt = $now }
                 $current = $target
             } elseif ($target -ne $current -or $reassert) {
-                Set-FanRpm $target $reassert
-                Write-Log ("cpu={0} gpu={1} avg={2:N1} -> {3} rpm{4}{5} | {6}" -f $cpu, $gpu, $tavg, $target, $fanTok, $(if ($reassert -and $target -eq $current) { ' (re-assert)' } else { '' }), $why)
+                Set-FanRpm $target ([bool]($reassert -or $noTemp))
+                Write-Log ("{0} -> {1} rpm{2}{3} | {4}" -f $head, $target, $fanTok, $(if ($reassert -and $target -eq $current) { ' (re-assert)' } else { '' }), $why)
                 if ($target -ne $current) { $lastChangeAt = $now }
                 $current = $target
             } elseif ($Once -or $sim -or $sig -ne $lastSig) {
-                Write-Log ("cpu={0} gpu={1} avg={2:N1} target={3} unchanged{4} | {5}" -f $cpu, $gpu, $tavg, $target, $fanTok, $why)
+                Write-Log ("{0} target={1} unchanged{2} | {3}" -f $head, $target, $fanTok, $why)
             }
             # v1.2.4: released from the ceiling, the ramp-down clock is the one the fan had without it (as the rpm is)
             if ($fromCeil) { $lastChangeAt = $(if ($target -ne $rCur) { $now } else { $rAt }) }
@@ -3369,7 +3695,7 @@ try {
             # v1.2.0: the thermal log row, fan-auto.json and, every 5 minutes when something was learned, fan-learn.json
             # v1.2.2: the cooling health check of the single-curve fan (per header it runs in Invoke-Headers)
             if (-not $script:perHeader) { Update-Health $cpu @{ cmd = $current; read = $(if ($fanTok -and $null -ne $fr) { [double]$fr } else { $null }); min = $minRpm; max = $maxRpm } }
-            $pr = Get-PollFanRows $current $(if ($fanTok -and $null -ne $fr) { [int]$fr } else { $null }) $tmax
+            $pr = Get-PollFanRows $current $(if ($fanTok -and $null -ne $fr) { [int]$fr } else { $null }) $(if ($noTemp) { $null } else { $tmax })
             Write-ThermalRow $now $cpu $gpu $pr.txt
             Write-AutoStatus $now $pr.rows
             if ($script:learnDirty -and ($now - $script:learnSavedAt).TotalSeconds -ge 300) { Save-LearnFile }
@@ -3377,8 +3703,11 @@ try {
         } catch {
             $failStreak++
             Write-Log "error: $($_.Exception.Message)"
-            if ($failStreak -ge 3 -and -not $DryRun -and $script:fan.name -ne 'none') {
-                try { Set-FanRpm $fallbackRpm $true; $current = $fallbackRpm; $lastChangeAt = Get-Now; Write-Log "fallback $fallbackRpm rpm" } catch {}
+            # v1.2.5: the fallback never slows the fan: at least the rpm it has and the one this poll wanted, maxRpm under the hard
+            # ceiling (then at once, not after 3). Not when a safety write hung in this poll: that was this poll's try
+            if (($failStreak -ge 3 -or $script:ceil) -and -not $DryRun -and $script:fan.name -ne 'none' -and -not $script:razerSafetyHung) {
+                $safeRpm = [int](@($fallbackRpm, $current, $wantNow, $(if ($script:ceil) { $maxRpm } else { 0 })) | Measure-Object -Maximum).Maximum
+                try { Set-FanRpm $safeRpm $true; $current = $safeRpm; $lastChangeAt = Get-Now; Write-Log "fallback $safeRpm rpm" } catch {}
             }
         }
         $loop++

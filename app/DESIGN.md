@@ -57,6 +57,8 @@ The code reads every token below from one place: `MainWindow.Tokens` in `app/Mai
 | health.banner | radius.md, border.hairline, padding 16 / 12px, 16px under it, title text.body semibold, each warning text.body with its since line at text.dense (secondary), 8px between warnings | E-1, G-1, Y-1 |
 | clock.line | text.cue, secondary, tabular figures, centred under the CPU card's band word: "4850 MHz avg, 5050 max"; collapsed (no gap) while no clock has shown, its space kept once one has | Y-8, C-8 |
 | motion.banner | 250ms (motion.entrance) fade with an 8px drop when the banner appears, ease-out; static with motion.reduced | K-1, K-4, K-22 |
+| target.box | 88px (the number between - and + in "Keep CPU under", its unit inside the box; both steppers target.min, 32px, with a ControlStrongStrokeColorDefaultBrush edge, 3:1) | I-1, C-9 |
+| target.save | 700ms after the last click, 1500ms after the last typed digit (a number still out of range waits for Enter or leaving the box) | L-8 |
 | toast | 10000ms tray balloon with the Warning icon, once per new warning id (`Tokens.ToastMs`) | Z-25, N-1 |
 
 ## Layout: dashboard and Settings panel
@@ -189,7 +191,9 @@ fan-control.json (the owner's live choices), never guessed by the app.
   no accent (C-2, Save keeps it). Over 6 choices a ComboBox replaces the track, so nothing wraps or truncates. Left and
   Right move focus between segments; a click pins at once (fan-control.json), no Save. Under it: "Running: <profile>
   (<why from the script>)" (polite live region), the hard ceiling line in the error colour with its reason and what it
-  does (assertive live region; text, never colour alone, C-20), the "Adjust on the fly" checkbox and one secondary line
+  does (assertive live region; text, never colour alone, C-20), since v1.2.5 the lost temp line (glyph.warn and plain text
+  colour: a caution, the fan is only faster than it may need; polite live region: which temp, since when, its last value,
+  that it goes on counting and that turning fan control off and on ends it), the "Adjust on the fly" checkbox and one secondary line
   per fan with its trim and the learner's reason ("CPU Optional Fan +2%: 1.4 C over target: +2%"), and, when the fan
   task has not reported for 90 s, one secondary line saying a switch applies once it runs. No motion added: a switch
   is a state change shown by the pill and the line (motion only where purposeful).
@@ -210,6 +214,26 @@ fan-control.json (the owner's live choices), never guessed by the app.
 - Check: `--render` of the dashboard and `--render --expand --section profiles` at 480 and 900 px (1100 px at 150%),
   light and dark, desktop (per-header) and laptop state: clip.json `[]`; contrast fails only on texts under the
   overlay scrim (dimmed by design).
+
+### Keep CPU under (v1.2.5)
+Owner 2026-12-23: "have that number somewhere very easy to change". One row on the Profile card, right under the profile
+buttons, seen at the default window size without scrolling, hovering or Settings.
+
+- Row: "Keep CPU under" (semibold), -, the number with its unit inside the box, +, "in the <name> profile". It wraps on a
+  narrow page, the name last. It always shows the profile that runs (pinned, picked by Auto, or the default). NumberBox
+  with `flank`, its range from Profiles.TopRanges (X-1); typing, arrow keys, wheel and a held button work as in every
+  number box; no clear button in the focused box.
+- Under it one secondary line: "A lower number is cooler and louder." It adds a sentence when learning is off (the fans
+  do not follow the number then) and when target mode is on (its own CPU target is in Settings, Tuning).
+- No Save button and no accent (C-2). A good save says nothing: the number stands. A failed one shows the warning glyph
+  and the reason in the error colour between the row and that line ("Not saved: another program is using fan-curve.json.
+  Balanced stays at 75 °C."), assertive live region, and the box goes back to the number in the file; typed text that is
+  not a number says so in the same place (C-20, F-4).
+- The same number at once: the CPU stat card's line "Keep under 75 °C" (clock.line style, over the clock), that card's
+  tooltip, the profile buttons' tooltips and the profile editor's CPU target. The editor's other unsaved edits stay.
+- Settings, Tuning: the Target mode group shows only while "mode" is "target" (read again when Settings opens), so there
+  is one CPU target to find.
+- Check: `--target-test`; `--render` at 480, 620 and 900 px, light and dark: clip.json `[]`, no failing contrast.
 
 ## Cooling health banner and CPU clock (v1.2.2)
 The fan task's `"health"` array (fan-status.json, fan-auto.json on the laptop; HOW-TO-TUNE.md, Health warnings) shows as

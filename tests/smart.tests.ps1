@@ -13,10 +13,11 @@ $fails = New-Object System.Collections.Generic.List[string]; $passed = 0
 $env:FANCURVE_TEST_BATTERY = '0'
 $utf8 = New-Object System.Text.UTF8Encoding($false)
 function Test-That([bool]$ok, [string]$what) { if ($ok) { $script:passed++ } else { $script:fails.Add($what) } }
+. (Join-Path $root 'tests\shared.ps1')
 function Invoke-Script([string[]]$argv) {
     $so = Join-Path $work ([guid]::NewGuid().ToString('N') + '.out')
     $q = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', ('"{0}"' -f $script)) + @($argv | ForEach-Object { '"{0}"' -f $_ })
-    $p = Start-Process -FilePath 'powershell.exe' -ArgumentList $q -RedirectStandardOutput $so -WindowStyle Hidden -PassThru
+    $p = Start-Process -FilePath 'powershell.exe' -ArgumentList $q -RedirectStandardOutput $so -WindowStyle Hidden -PassThru; $null = $p.Handle
     if (-not $p.WaitForExit(90000)) { try { $p.Kill(); $p.WaitForExit(10000) | Out-Null } catch {}; $script:fails.Add('run timed out: ' + ($argv -join ' ')) }
     try { return [System.IO.File]::ReadAllText($so) } catch { return '' }
 }
@@ -396,8 +397,8 @@ try {
 
     # 12 the app's side (FanCurveApp.exe, the newest build under app\bin): its profile list matches the script's
     # (twin), its commands write fan-control.json and the script obeys it, a bad profile is refused before saving
-    $exe = Get-ChildItem -LiteralPath (Join-Path $root 'app\bin') -Recurse -Filter 'FanCurveApp.exe' -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 1
-    if (-not $exe) { $fails.Add('app: FanCurveApp.exe not built (dotnet build app -c Release)') } else {
+    $exe = Get-AppExe $root
+    if (-not $exe) { $fails.Add('app: FanCurveApp.exe is not there and could not be built') } else {
         function Invoke-App([string[]]$argv) {
             $so = Join-Path $work ([guid]::NewGuid().ToString('N') + '.out')
             $p = Start-Process -FilePath $exe.FullName -ArgumentList @($argv | ForEach-Object { '"{0}"' -f ($_ -replace '"', '\"') }) -RedirectStandardOutput $so -RedirectStandardError ($so + '.err') -WindowStyle Hidden -PassThru

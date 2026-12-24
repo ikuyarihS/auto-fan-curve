@@ -438,8 +438,12 @@ namespace FanCurveApp
                 catch (Win32Exception e) when (e.NativeErrorCode == 1223) { return "cancelled at the Windows admin prompt, nothing was installed"; }
                 file.Release();
                 if (p == null) return "the installer did not start";
-                await Task.Run(() => p.WaitForExit()).ConfigureAwait(false);
-                return p.ExitCode == 0 ? null : "the installer ended with code " + p.ExitCode;
+                using (p)
+                {
+                    // elevated, so the app cannot end it: after 10 minutes it is no longer waited for
+                    if (!await Task.Run(() => p.WaitForExit(600000)).ConfigureAwait(false)) return "the installer did not finish in 10 minutes";
+                    return p.ExitCode == 0 ? null : "the installer ended with code " + p.ExitCode;
+                }
             }
             finally { file?.Dispose(); }
         }

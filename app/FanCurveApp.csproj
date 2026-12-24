@@ -9,10 +9,12 @@
     <ImplicitUsings>disable</ImplicitUsings>
     <AssemblyName>FanCurveApp</AssemblyName>
     <!-- the app version the updater compares with the GitHub release tag; the release workflow sets it from the tag -->
-    <Version>1.2.4</Version>
+    <Version>1.2.5</Version>
     <ApplicationIcon>app.ico</ApplicationIcon>
     <RootNamespace>FanCurveApp</RootNamespace>
     <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
     <GenerateDocumentationFile>false</GenerateDocumentationFile>
+    <!-- memory (MainWindow.cs TrimMemory): no background GC thread and its extra heap for a mostly idle tray app -->
+    <ConcurrentGarbageCollection>false</ConcurrentGarbageCollection>
   </PropertyGroup>
 </Project>

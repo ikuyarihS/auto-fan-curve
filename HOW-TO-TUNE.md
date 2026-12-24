@@ -147,8 +147,10 @@ Pump guard: a header is first written only after its rpm was seen below `pumpRpm
 now (the lowest rpm seen against it), and pump protection only ever tightens within a run: a reload may lower
 `pumpRpmMin` or raise `fanRpmMax` at once, but a looser value (a higher `pumpRpmMin`, a lower `fanRpmMax`) is logged
 and waits for the next start, so a reload never opens a write to a header the guard was holding. A driven header that reads 0 rpm two polls in a row
-(a stall) runs at its `maxPct`. When the script ends its loop (exit, Ctrl+C) and after 3 header errors in a row it
-puts every header it wrote back to the board default (SetDefault). A task killed from outside (Task Scheduler End)
+(a stall) runs at its `maxPct`. When the script ends its loop (exit, Ctrl+C) it
+puts every header it wrote back to the board default (SetDefault). Each header is written on its own (v1.2.5): one whose
+write fails is tried again at every poll and goes to its board default after 3 failures in a row, its `note` in
+`fan-status.json` says why, and the other fans go on. A task killed from outside (Task Scheduler End)
 ends without that step: the board keeps the last percent until the next start or a reboot.
 
 The `"headers"` array (fan-curve.json). Edit it by hand, from the app (Settings, Fans) or from outside (an LLM): the
@@ -170,7 +172,7 @@ entry keeps its own curve, and the log names every problem. A `null` element in 
 | `headers[].match` | string | (required) | the header name as LibreHardwareMonitor shows it (e.g. `CPU Optional Fan`), or `<chip>/<name>` |
 | `headers[].role` | string | detected | `radiator`, `case`, `pump` (read only), `empty` (never written), `ignore` (the board keeps it) |
 | `headers[].enabled` | bool | true | false = the board keeps this header (SetDefault if it was written) |
-| `headers[].source` | string or [strings] | radiator `["cpu"]`, case `["gpu", "board"]` | the temp the curve reads; several keys = the hottest of them. Keys: `cpu`, `gpu`, `board` (the board System sensor), and every key in `fan-status.json` `temps` (e.g. `board.vrmmos`, `gpu.gpumemoryjunction`, `cpu.ccd1tdie`) |
+| `headers[].source` | string or [strings] | radiator `["cpu"]`, case `["gpu", "board"]` | the temp the curve reads; several keys = the hottest of them. Keys: `cpu`, `gpu`, `board` (the board System sensor, else the first board temp), and every key in `fan-status.json` `temps` (e.g. `board.vrmmos`, `gpu.gpumemoryjunction`, `cpu.ccd1tdie`). A key stays with its sensor: when that one is not read any more its last reading goes on counting, never another sensor's (v1.2.5) |
 | `headers[].curve` | [[temp C, percent], ...] | by role, below | 2 points or more (the app adds up to 8), each point exactly two numbers, temps strictly rising (a temp listed twice is refused), temps 0..120, percent never dropping, 0..100 |
 | `headers[].minPct`, `headers[].maxPct` | number, 0..100 | 35, 100 | the percent is held inside these |
 | `headers[].hysteresisC` | number, 0..20 | 3 | on the way down the curve is read this many C higher (no hunting) |
@@ -211,7 +213,7 @@ Example entry:
 
 Measured example (this PC, radiator only; the source of the radiator default above). A fixed 8-thread CPU load, about
 80 W package power, each radiator speed held 3 minutes and the last 60 s averaged, the pump and case fans unchanged
-(`E:/Projects/auto-fan-curve-tune/radtest-summary.txt`). At 50% and 35% the CPU temp was still rising about 0.5 C over
+(from the test's own log). At 50% and 35% the CPU temp was still rising about 0.5 C over
 those last 60 s (84.6 to 85.1 C, 86.3 to 86.8 C), so those two rows read a little low:
 
 | Radiator | rpm | CPU (Tctl) |
@@ -258,6 +260,7 @@ Tune the curves first (sections 2a and 4) with Balanced pinned and learning off 
 
 | Want | Do |
 |---|---|
+| the whole PC quieter, or the CPU cooler | "Keep CPU under" on the dashboard's Profile card (v1.2.5): raise it for less noise, lower it for a cooler CPU. It is the `cpuTargetC` of the profile that runs, saved at once; after a raise the fans slow within about 2 minutes |
 | quieter at light load | Quiet, or raise its `shiftC` (the curve starts later) and lower `case.maxPct` |
 | cooler while gaming | Game (auto while a listed game runs or the GPU is at 85% or more), or lower its `cpuTargetC` so learning adds speed sooner |
 | a game is not detected | add its process name (Task Manager > Details, without `.exe`) to Settings > Profiles > Games. Built in (v1.2.1): `PathOfExile*`, `cs2`, `dota2`, `VALORANT-Win64-Shipping`, `FortniteClient-Win64-Shipping`, `r5apex*`, `eldenring`, `Cyberpunk2077`, `bg3*`, `GTA5`, `RDR2`, `witcher3`, `Overwatch`, `Diablo IV`, `helldivers2`, `HeroesOfTheStorm_x64`, `HeroesOfTheStorm` |
@@ -288,7 +291,13 @@ target under the loads seen. The floor relaxes 1% after 30 min in which every 30
 target, and is cleared after 10 min in which every one stayed 6 °C or more under it (an idle PC goes quiet again). A
 short burst (an X3D CPU's 5 to 10 °C jumps for a few seconds) keeps both means under their bounds and changes nothing
 (v1.2.1; 1.2.0 reset on any 3 °C rise in 20 s, so no trim was kept). After a profile switch the last 30 s are read
-again against the new targets. The hard ceiling still beats every trim. A held fan (`--pin`) never runs under 20% or under the header's own `minPct`. With no temp readable at
+again against the new targets. A changed target (v1.2.5: up or down, from the dashboard, the editor or the file, also
+while the task was off) drops the floor learned against the old one: `targets` in `fan-learn.json` says which targets each
+fan learned against. After a raise the trim walks down fast for up to 5 min: once per 30 s by the °C under the new target
+(2 to 5%; a trim over 0 by at least half) while the 30 s mean is more than 1 °C under it, never past `learnDownPct`.
+The guards above run first at every poll, also while a temp is not read, and the first step back ends the fast walk. It runs only in the profile whose
+target was raised: another profile is never slowed by it, and it goes on when the raised one is back. `learnDownPct` 5 (Game, Cool) thus
+means at most 5% under the curve: raise it in the profile for a quieter result. The hard ceiling still beats every trim. A held fan (`--pin`) never runs under 20% or under the header's own `minPct`. With no temp readable at
 all the hard ceiling runs every driven fan at 100% and the laptop fan at `maxRpm`, every poll.
 
 When the hard ceiling fires and lets go (v1.2.4): a temp at or over its limit (CPU `hardCeilingC`, GPU `gpuCeilingC`)
@@ -297,7 +306,7 @@ fires it only when it holds for 2 polls in a row (6 s at the default 3 s `interv
 spike, 67 -> 91 -> 68 C) no longer runs every fan at full speed; a real overheat still fires within 2 polls. The CPU
 temp lost for 2 polls, or no temp at all, fires it as before. A poll with no reading for a temp (null) neither counts as
 over its limit nor resets its run: CPU 90, no reading, 90 fires on the second 90. The release line is as before (both
-temps `ceilingReleaseC`, 5 C, under their limits; while the ceiling holds, one poll with no reading for a temp counts as that temp's last reading since the ceiling fired, so one lost poll during a real overheat keeps it on; a temp with no reading for 2 polls in a row, or not read at all since it fired, such as a GPU lost for good or never read, does not hold it, and the CPU lost for 2 polls fires the sensor-loss ceiling instead), but the average trigger keeps the ceiling on while a temp's average
+temps `ceilingReleaseC`, 5 C, under their limits; while the ceiling holds, one poll with no reading for a temp counts as that temp's last reading since the ceiling fired, so one lost poll during a real overheat keeps it on; a temp with no reading for 2 polls in a row, or not read at all since it fired, such as a GPU never read, does not hold it, unless it was at or over its limit (v1.2.5): that one holds the ceiling until a real reading of it is under the release line, however long it is not read, and the status and the log say so (`no GPU temp since ...`); and the CPU lost for 2 polls fires the sensor-loss ceiling instead), but the average trigger keeps the ceiling on while a temp's average
 over the last `avgSamples` polls is still at or over its limit: it can release a poll or two after the raw temps drop
 under the release line (at most `avgSamples` - 1 polls, 3 with the default 4; 1.2.3 released on the first poll under
 it). On every release, also after a sensor-loss ceiling (no temp at all, or the CPU temp lost), each fan drops straight
@@ -413,7 +422,7 @@ clamps to on its own; "suggested" = my advice only, nothing enforces it.
 | `mode` | `curve`: rpm from the curve; `target`: closed loop on the targets, the curve as the floor | `curve` | `curve` or `target` (set only in the json, the app has no switch) | you care about a temp, not a curve shape |
 | `minRpm` | lowest rpm the curve, boost, room floor and ramp-down set; `fallbackRpm` is not bound by it and can be lower | 2600 | app: 2000..5000; script: razer 2000..5000, lhm 500..10000 | idle too loud (lower it), idle too warm (raise it) |
 | `maxRpm` | highest rpm the curve, boost, room floor and ramp-down set (`fallbackRpm` can be above it); on lhm it is also 100 % duty (rpm is sent as rpm / maxRpm percent) | 5000 | app: 2000..5000, at or above minRpm | fan never reaches full speed: put the top curve point at maxRpm (razer: maxRpm 5000 is its top speed; lhm: maxRpm is the 100 % duty scale, so raising it lowers the duty for the same curve rpm) |
-| `fallbackRpm` | rpm set after 3 failed polls in a row (a poll fails on sensor loss, no CPU and no GPU temp, or on a fan or read error), not at the first loss; never in monitor only (`backend` none) or -DryRun; also the rpm `onExit` `fallback` leaves | 4000 | app: 2000..5000 | too loud or too weak when sensors drop |
+| `fallbackRpm` | rpm set after 3 failed polls in a row (a poll fails on a fan or read error; no temp at all is the hard ceiling instead), never slower than the fan runs or should run (v1.2.5; `maxRpm` under the hard ceiling); never in monitor only (`backend` none) or -DryRun; also the rpm `onExit` `fallback` leaves | 4000 | app: 2000..5000 | too loud or too weak when sensors drop |
 
 ### Smoothing and timing
 
@@ -493,6 +502,9 @@ The app's Room (est.) card shows the same value (`FanCurveApp.exe --room-estimat
 checks the script, the app and these numbers.
 
 ### Target mode (only with `"mode": "target"`)
+
+These are not the profiles' CPU target: that one is "Keep CPU under" on the dashboard (section 2b). The app shows the
+boxes below in Settings > Tuning only while `"mode"` is `"target"` (v1.2.5); in any other file the keys stay but show no box.
 
 Each poll error = max(cpu - cpuTargetC, gpu - gpuTargetC). Above target and rising the loop rpm steps up; inside the
 margin band (target - targetMarginC up to the target) it holds; below the band it steps down. The curve is the floor,
@@ -574,6 +586,7 @@ Cool-first recipe:
 |---|---|---|
 | Fan hunting / oscillating around one temp | `hysteresisC`, `avgSamples`, `rampDownEverySec` | raise |
 | Fan hunting in target mode | `targetMarginC`, `targetDownEverySec` | raise |
+| Too loud, or CPU too warm, most of the time | "Keep CPU under" on the dashboard's Profile card (v1.2.5) | raise = quieter, lower = cooler |
 | Too loud at idle | first curve point and `minRpm` | lower |
 | Too loud at idle on a warm day | `ambientRpmPerC` lower or `ambientBaseC` higher (or `ambientEnabled` false) | see left |
 | Short bursts of noise on clicks and app starts | `riseC` raise, `boostRpm` or `boostHoldSec` lower | see left |
@@ -590,10 +603,23 @@ Cool-first recipe:
 - Never below the backend's minimum rpm and never above its maximum: curve, boost, floor and ramp are clamped to them
   (razer 2000..5000, lhm 500..10000); curve, boost, floor and ramp also stay inside your minRpm..maxRpm, while
   `fallbackRpm` is held to the backend range only and can be below minRpm.
-- Sensor loss (no CPU and no GPU temp) or another poll error: after 3 failed polls in a row the fan goes to
-  `fallbackRpm` (not at the first loss; never in monitor only or -DryRun).
+- No CPU and no GPU temp: the hard ceiling, full speed, until a temp reads again. Another poll error: after 3 failed
+  polls in a row the fan goes to `fallbackRpm`, or stays faster when it is or should be (v1.2.5; under the hard ceiling
+  `maxRpm`, at once; never in monitor only or -DryRun).
+- A temp that was read before and is not now goes on counting with its last reading, for the curve and for learning: the fan may
+  run faster than needed, never slower than with that temp read as it last was. Every step that makes a fan faster goes
+  on; only a learned step to a slower fan waits until the temp is read again (v1.2.5). The Profile card and the `note` of
+  the fan in `fan-auto.json` name the temp, since when and its last value. A sensor that stays away: turn fan control off
+  and on, which forgets its last reading.
 - The lhm backend never writes a pump or cooler header (pump, AIO, liquid, coolant, cooler, water) and never a GPU fan.
+- A `razer-cli` that does not answer within 10 s is ended and tried again after a growing pause (5 to 60 s, v1.2.5); the
+  log says `razer-cli ... did not answer`. The fan keeps its last speed meanwhile, as razer-cli is the only way to set it;
+  a write that makes it faster (the hard ceiling, the fallback, a rising curve) does not wait: it is tried at every poll,
+  3 s at most.
+  `nvidia-smi` (the GPU temp when LibreHardwareMonitor reads none): the same after 5 s, with no GPU temp until it answers.
+  It answers for the NVIDIA GPUs only when it names a temp for each of them, then the hottest one counts.
 - On exit (Ctrl+C, end of the script) the fan goes back to auto mode where the backend has one (`onExit` `auto`).
+  With `onExit` `fallback` the fallback rpm is set at once too, also right after a `razer-cli` that did not answer (v1.2.5).
   Turning the power button off in the app stops the task and runs `fan-curve.ps1 -RestoreAuto`; headless:
   `FanCurveApp.exe --task restore-auto`.
 - Headless commands (no window, exit 0 on success; `FanCurveApp.exe --help` lists them all): `--show`, `--validate`,

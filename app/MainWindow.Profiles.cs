@@ -1,5 +1,5 @@
 ﻿// Profiles (v1.2.0): the dashboard's Profile card (switch Auto / Quiet / Balanced / Cool / Game / your own in one click,
-// what runs and why, the hard ceiling, learning on or off) and the Settings panel's Profiles section (switching rules,
+// the CPU target of the running one, what runs and why, the hard ceiling, learning on or off) and the Settings panel's Profiles section (switching rules,
 // the profile editor, fan pins, learning), the tray's Profile menu and the Ctrl+Alt+F hotkey. Live choices go to
 // fan-control.json, definitions to fan-curve.json; fan-curve.ps1 reads both within one poll. app/DESIGN.md, "Profiles".
 using System;
@@ -26,6 +26,9 @@ namespace FanCurveApp
         readonly TextBlock profNowText = new TextBlock { TextWrapping = TextWrapping.Wrap, FontSize = Tokens.TextBody, Margin = new Thickness(0, Tokens.S3, 0, 0) };
         readonly TextBlock profCeilText = new TextBlock { TextWrapping = TextWrapping.Wrap, FontSize = Tokens.TextBody };
         readonly Grid profCeilRow = new Grid { Margin = new Thickness(0, Tokens.S2, 0, 0), Visibility = Visibility.Collapsed };
+        // v1.2.5: a temp that is not read any more and goes on counting with its last reading (the fans' notes in fan-auto.json)
+        readonly TextBlock profLostText = new TextBlock { TextWrapping = TextWrapping.Wrap, FontSize = Tokens.TextBody };
+        readonly Grid profLostRow = new Grid { Margin = new Thickness(0, Tokens.S2, 0, 0), Visibility = Visibility.Collapsed };
         readonly CheckBox learnDash = new CheckBox { Margin = new Thickness(0, Tokens.S3, 0, 0) };
         readonly TextBlock learnDashText = Small(), profStaleText = Small();
         string profSegSig = "";
@@ -34,6 +37,131 @@ namespace FanCurveApp
         ControlState ctl = new ControlState();
         AutoState autoSt = new AutoState();
         public string ActiveProfile => autoSt.Active(profSet, ctl);
+
+        // ---- dashboard: "Keep CPU under [-] 75 °C [+]", cpuTargetC of the profile that runs (v1.2.5) ----
+        // A change waits TargetSaveMs after the last one, then goes to fan-curve.json on its own (Profiles.SaveCpuTarget: that
+        // one key). tgtProfile = the profile the box shows; tgtPend = the change that waits, with the profile it was made
+        // for, so a switch in between never moves it to another profile
+        NumberBox tgtBox;
+        string tgtProfile; (string Name, double V)? tgtPend;
+        readonly TextBlock tgtProfText = new TextBlock { FontSize = Tokens.TextBody, VerticalAlignment = VerticalAlignment.Center, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, Tokens.S1, 0, Tokens.S1) };
+        readonly TextBlock tgtHint = Small(), tgtSay = Small(), cpuKeepText = new TextBlock();
+        readonly TextBlock tgtSayIcon = new TextBlock { Text = GlyphWarn, FontFamily = IconFont, FontSize = Tokens.TextIcon, Margin = new Thickness(0, 0, Tokens.S2, 0), VerticalAlignment = VerticalAlignment.Top };
+        readonly DockPanel tgtSayRow = new DockPanel { Margin = new Thickness(0, Tokens.S1, 0, 0), Visibility = Visibility.Collapsed };
+        System.Windows.Threading.DispatcherTimer tgtTimer;
+
+        UIElement BuildTargetRow()
+        {
+            var r = Profiles.TopRanges.First(x => x.Key == "cpuTargetC");
+            tgtBox = new NumberBox(new Field("$.profiles.cpuTargetC", "Keep CPU under", r.Lo, r.Hi, 1, "\u00B0C"), false, true)
+            { Minimum = r.Lo, Maximum = r.Hi, TickFrequency = 1, SmallChange = 1, LargeChange = 5, Value = 75, Margin = new Thickness(0, 0, Tokens.S3, 0), VerticalAlignment = VerticalAlignment.Center };
+            AutomationProperties.SetName(tgtBox, "Keep CPU under (\u00B0C)");
+            tgtTimer = new System.Windows.Threading.DispatcherTimer { Interval = TimeSpan.FromMilliseconds(Tokens.TargetSaveMs) };
+            tgtTimer.Tick += (s, e) => { SaveTarget(); RefreshProfiles(); };
+            tgtBox.ValueChanged += (s, e) => { if (profBuilding) return; if (e.NewValue != e.OldValue) TargetChanged(); else SayTarget(tgtBox.Error); };
+            // a number still being typed is taken once it stands for a moment and is in range ("7" on the way to "72" is not)
+            tgtBox.TextEdited += () => { tgtTimer.Interval = TimeSpan.FromMilliseconds(Tokens.TargetTypeMs); tgtTimer.Stop(); tgtTimer.Start(); };
+            var label = new TextBlock { Text = "Keep CPU under", FontSize = Tokens.TextBody, FontWeight = FontWeights.SemiBold, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, Tokens.S3, 0) };
+            var row = new WrapPanel();
+            row.Children.Add(label); row.Children.Add(tgtBox); row.Children.Add(tgtProfText);
+            tgtHint.TextWrapping = tgtSay.TextWrapping = TextWrapping.Wrap; tgtHint.Margin = new Thickness(0, Tokens.S1, 0, 0); tgtSay.Margin = new Thickness(0);
+            AutomationProperties.SetLiveSetting(tgtSay, AutomationLiveSetting.Assertive); AutomationProperties.SetLiveSetting(tgtProfText, AutomationLiveSetting.Polite);
+            tgtSayIcon.SetResourceReference(TextBlock.ForegroundProperty, "SystemFillColorCriticalBrush");
+            tgtSay.SetResourceReference(TextBlock.ForegroundProperty, "SystemFillColorCriticalBrush");
+            DockPanel.SetDock(tgtSayIcon, Dock.Left); tgtSayRow.Children.Add(tgtSayIcon); tgtSayRow.Children.Add(tgtSay);
+            var sp = new StackPanel { Margin = new Thickness(0, Tokens.S3, 0, 0) };
+            sp.Children.Add(row); sp.Children.Add(tgtSayRow); sp.Children.Add(tgtHint);
+            return sp;
+        }
+
+        // the CPU target a profile has, the change that still waits counted in
+        double CpuTargetOf(string name) =>
+            tgtPend is (string Name, double V) p && string.Equals(p.Name, name, StringComparison.OrdinalIgnoreCase) ? p.V : Profiles.CpuTarget(profSet.Get(name));
+
+        void TargetChanged()
+        {
+            if (tgtProfile == null) return;
+            tgtPend = (tgtProfile, tgtBox.Value);
+            SayTarget(null);
+            SyncEditorTarget(tgtProfile, tgtBox.Value, null);
+            PaintTargetNumber();
+            tgtTimer.Interval = TimeSpan.FromMilliseconds(Tokens.TargetSaveMs); tgtTimer.Stop(); tgtTimer.Start();
+        }
+
+        void SayTarget(string text)
+        {
+            tgtSay.Text = text ?? "";
+            tgtSayRow.Visibility = tgtSay.Text.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
+        }
+
+        // the waiting change (and a number typed but not entered yet) to the profile it was made for, now
+        void SaveTarget()
+        {
+            if (tgtBox == null) return;
+            tgtBox.CommitTyped();
+            tgtTimer.Stop();
+            if (!(tgtPend is (string Name, double V) p)) return;
+            var before = profSet;
+            var err = Profiles.SaveCpuTarget(cfgPath, p.Name, p.V);
+            tgtPend = null;
+            LoadProfileSet();
+            if (err != null)
+            {
+                double real = Profiles.CpuTarget(profSet.Get(p.Name));
+                SyncEditorTarget(p.Name, real, p.V);
+                SayTarget("Not saved: " + err + "." + (profSet.Get(p.Name) != null ? " " + p.Name + " stays at " + Shown.Short(real) + " \u00B0C." : ""));
+                return;
+            }
+            // a built-in that just got its entry changes the editor's list mark only: its unsaved edits stay, no reload
+            if (edPickSig.Length > 0 && edPickSig == EditorSig(before) && before.List.Select(e => e.Name).SequenceEqual(profSet.List.Select(e => e.Name))) { edPickSig = EditorSig(profSet); PaintEditorButtons(); }
+        }
+
+        // the profile editor shows the same number; its other unsaved edits stay. onlyIf: only a box that still holds that value
+        void SyncEditorTarget(string name, double v, double? onlyIf)
+        {
+            if (edTargetBox == null || !string.Equals(edCur, name, StringComparison.OrdinalIgnoreCase) || (onlyIf != null && edTargetBox.Value != onlyIf.Value)) return;
+            bool was = profBuilding; profBuilding = true;
+            edWork["cpuTargetC"] = v; edTargetBox.Show(v);
+            profBuilding = was;
+        }
+
+        // the number everywhere else it shows: the CPU gauge and the profile buttons' tooltips
+        void PaintTargetNumber()
+        {
+            if (tgtProfile == null) return;
+            string v = Shown.Short(CpuTargetOf(tgtProfile)) + " \u00B0C";
+            cpuKeepText.Text = "Keep under " + v; cpuKeepText.Visibility = Visibility.Visible;
+            var card = statCards.FirstOrDefault(s => s.Value == cpuText).Card;
+            if (card != null) ToolTipService.SetToolTip(card, "The fans keep the CPU under " + v + " in the " + tgtProfile + " profile. Change it in the Profile card below.");
+            for (int k = 1; k < profSegs.Count && k <= profSet.List.Count; k++) profSegs[k].ToolTip = ProfileTip(profSet.List[k - 1].Name);
+        }
+
+        void PaintTarget(string active)
+        {
+            if (tgtBox == null) return;
+            bool other = !string.Equals(active, tgtProfile, StringComparison.OrdinalIgnoreCase);
+            tgtProfile = active;
+            double v = CpuTargetOf(active);
+            bool was = profBuilding; profBuilding = true;
+            if (other || (!tgtBox.Editing && tgtBox.Value != v)) tgtBox.Show(v);
+            profBuilding = was;
+            tgtProfText.Text = "in the " + active + " profile";
+            var dp = DriveParams(cfgPath);
+            bool on = profSet.Learning && ctl.Learning && Profiles.Normalize(active, profSet.Get(active)?.Body)["learn"].GetValue<bool>();
+            tgtHint.Text = "A lower number is cooler and louder." + (on ? "" : " Learning is off for this profile, so the fans do not follow it now.")
+                + (dp.Target ? " Target mode is on too: it has its own CPU target (" + Shown.Short(dp.CpuTarget) + " \u00B0C) in Settings, Tuning." : "");
+            if (profSet.Unreadable && tgtSay.Text.Length == 0) SayTarget("fan-curve.json cannot be read now: this is the last number read.");
+            else if (!profSet.Unreadable && tgtSay.Text.StartsWith("fan-curve.json cannot", StringComparison.Ordinal)) SayTarget(null);
+            PaintTargetNumber();
+        }
+
+        // the profiles as the file has them; while it cannot be read the last good ones stay (as the fan task does)
+        void LoadProfileSet()
+        {
+            Profiles.Set s;
+            try { s = Profiles.Load(cfgPath); } catch { s = new Profiles.Set { Unreadable = true }; foreach (var n in Profiles.BuiltInNames) s.List.Add(new Profiles.Entry { Name = n, Body = Profiles.BuiltIn(n), BuiltIn = true }); }
+            if (s.Unreadable && profSet.List.Count > 0) profSet.Unreadable = true; else profSet = s;
+        }
         public int ProfileCount => profSet.List.Count;
 
         // ---- dashboard: the Profile card ----
@@ -59,13 +187,18 @@ namespace FanCurveApp
             ceilIcon.SetResourceReference(TextBlock.ForegroundProperty, "SystemFillColorCriticalBrush");
             profCeilRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto }); profCeilRow.ColumnDefinitions.Add(new ColumnDefinition());
             Grid.SetColumn(profCeilText, 1); profCeilRow.Children.Add(ceilIcon); profCeilRow.Children.Add(profCeilText);
+            // a lost temp: the warning icon plus plain text (a caution, no error: the fan is safe, only faster than it may need)
+            var lostIcon = new TextBlock { Text = GlyphWarn, FontFamily = IconFont, FontSize = Tokens.TextIcon, Margin = new Thickness(0, Tokens.S0, Tokens.S2, 0), VerticalAlignment = VerticalAlignment.Top };
+            AutomationProperties.SetLiveSetting(profLostText, AutomationLiveSetting.Polite);
+            profLostRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto }); profLostRow.ColumnDefinitions.Add(new ColumnDefinition());
+            Grid.SetColumn(profLostText, 1); profLostRow.Children.Add(lostIcon); profLostRow.Children.Add(profLostText);
             learnDash.Content = new TextBlock { Text = "Adjust on the fly (learn from the thermal log)", TextWrapping = TextWrapping.Wrap };
             AutomationProperties.SetName(learnDash, "Adjust on the fly: learn from the thermal log");
             ToolTipService.SetToolTip(learnDash, "On: each fan's speed is trimmed a few percent up or down, inside the profile's limits, from what the thermal log shows a change buys (the least noise that holds the target). Off: the curves run as drawn; what was learned is kept.");
             learnDash.Checked += (s, e) => SetLearning(true); learnDash.Unchecked += (s, e) => SetLearning(false);
             learnDashText.TextWrapping = TextWrapping.Wrap;
             profStaleText.TextWrapping = TextWrapping.Wrap; profStaleText.Visibility = Visibility.Collapsed;
-            sp.Children.Add(profSegTrack); sp.Children.Add(profPickDash); sp.Children.Add(profNowText); sp.Children.Add(profCeilRow);
+            sp.Children.Add(profSegTrack); sp.Children.Add(profPickDash); sp.Children.Add(BuildTargetRow()); sp.Children.Add(profNowText); sp.Children.Add(profCeilRow); sp.Children.Add(profLostRow);
             sp.Children.Add(learnDash); sp.Children.Add(learnDashText); sp.Children.Add(profStaleText);
             profileCard = Card("Profile", sp);
             AutomationProperties.SetName(profileCard, "Profile");
@@ -113,7 +246,7 @@ namespace FanCurveApp
         {
             var p = Profiles.Normalize(n, profSet.Get(n)?.Body);
             double D(JsonNode x) => AutoState.D(x) ?? 0;
-            return $"{n}: targets CPU {Shown.Short(D(p["cpuTargetC"]))} \u00B0C, GPU {Shown.Short(D(p["gpuTargetC"]))} \u00B0C. Click to pin it (auto switching waits until you pick Auto).";
+            return $"{n}: targets CPU {Shown.Short(CpuTargetOf(n))} \u00B0C, GPU {Shown.Short(D(p["gpuTargetC"]))} \u00B0C. Click to pin it (auto switching waits until you pick Auto).";
         }
 
         // the pinned segment (or Auto) carries the pill: a neutral fill with a hairline edge
@@ -171,19 +304,28 @@ namespace FanCurveApp
         // (fan-auto.json) into the card, the Settings lines and the tray
         void RefreshProfiles()
         {
-            try { profSet = Profiles.Load(cfgPath); } catch { profSet = new Profiles.Set(); foreach (var n in Profiles.BuiltInNames) profSet.List.Add(new Profiles.Entry { Name = n, Body = Profiles.BuiltIn(n), BuiltIn = true }); }
+            LoadProfileSet();
             ctl = ControlState.Read(cfgPath);
             autoSt = AutoState.Read(cfgPath);
             if (profileCard == null) return;
+            // the profile switched: a target change that still waits goes to the profile it was made for, before the box
+            // shows the other one
+            if (tgtProfile != null && !string.Equals(ActiveProfile, tgtProfile, StringComparison.OrdinalIgnoreCase)) { SayTarget(null); SaveTarget(); }
             BuildProfileSegments();
             PaintProfileSegments();
             string active = ActiveProfile;
+            PaintTarget(active);
             string why = autoSt.Fresh ? WhyText(autoSt.ProfileWhy) : ctl.Pin != null && profSet.Find(ctl.Pin) != null ? "pinned" : profSet.AutoOn ? "auto: no rule matches, the default runs" : "the default (auto switching is off)";
             profNowText.Text = "Running: " + active + (why.Length > 0 ? " (" + why + ")" : "");
             var a = autoSt;
             bool ceil = a.Fresh && a.CeilingOn;
             profCeilRow.Visibility = ceil ? Visibility.Visible : Visibility.Collapsed;
-            profCeilText.Text = ceil ? "Hard ceiling: " + a.CeilingWhy + ". Every fan runs at full speed until it cools down." : "";
+            // held by a GPU that is not read any more: it does not cool down by itself, so the line says what ends it
+            bool gpuGone = ceil && a.CeilingWhy.StartsWith("no GPU temp", StringComparison.Ordinal);
+            profCeilText.Text = ceil ? "Hard ceiling: " + a.CeilingWhy + ". Every fan runs at full speed until " + (gpuGone ? "then. If the GPU temp does not come back, turn fan control off and on to end this." : "it cools down.") : "";
+            string lost = a.Fresh ? a.LostTemps : "";
+            profLostRow.Visibility = lost.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
+            profLostText.Text = lost.Length > 0 ? lost + ". Its last temp goes on counting, so the fans may run faster than they need to. If it does not come back, turn fan control off and on to end this." : "";
             profStaleText.Visibility = a.Fresh ? Visibility.Collapsed : Visibility.Visible;
             profStaleText.Text = a.Present ? "The fan task has not reported since " + a.WrittenAt.ToString("HH:mm:ss", CultureInfo.InvariantCulture) + ": a switch applies once it runs." : "The fan task has not reported a profile yet (it writes fan-auto.json once it runs 1.2.0).";
             profBuilding = true;
@@ -209,6 +351,8 @@ namespace FanCurveApp
         readonly StackPanel edForm = new StackPanel(), pinRows = new StackPanel();
         readonly CheckBox learnSet = new CheckBox();
         JsonObject edWork = new JsonObject();
+        NumberBox edTargetBox;
+        static string EditorSig(Profiles.Set s) => string.Join("|", s.List.Select(e => e.Name + (e.Overridden ? "*" : "")));
         string edPickSig = "", pinSig = "", edCur = "Balanced";
         bool swLoaded;
         StackPanel profilesSection;
@@ -303,7 +447,7 @@ namespace FanCurveApp
         void RefreshProfileSettings()
         {
             if (profilesSection == null) return;
-            string sig = string.Join("|", profSet.List.Select(e => e.Name + (e.Overridden ? "*" : "")));
+            string sig = EditorSig(profSet);
             if (sig != edPickSig)
             {
                 edPickSig = sig;
@@ -365,7 +509,7 @@ namespace FanCurveApp
 
         void LoadEditor()
         {
-            edForm.Children.Clear();
+            edForm.Children.Clear(); edTargetBox = null;
             var e = profSet.Get(edCur);
             edWork = e?.Body != null ? (JsonObject)e.Body.DeepClone() : new JsonObject();
             profBuilding = true;
@@ -374,6 +518,7 @@ namespace FanCurveApp
                 void Row(string role, string key, string label, double min, double max, double step, string unit, double def, double unset, string reason = null)
                 {
                     var nb = PBox((role == null ? "" : role + ".") + key, label, min, max, step, unit, EdGet(role, key, def), v => EdSet(role, key, v, unset));
+                    if (key == "cpuTargetC") edTargetBox = nb;
                     edForm.Children.Add(FormRow(NumberBox.WithUnit(label, unit), nb, reason));
                 }
                 Row(null, "cpuTargetC", "CPU target", 40, 95, 1, "\u00B0C", 75, double.NaN, "Learning holds the CPU under this; the curve still sets the base speed.");
@@ -408,13 +553,24 @@ namespace FanCurveApp
                 }
             }
             finally { profBuilding = false; }
+            // a change on the dashboard that is not in the file yet
+            if (tgtPend != null) SyncEditorTarget(tgtPend.Value.Name, tgtPend.Value.V, null);
+            PaintEditorButtons();
+            edStatus.Text = "";
+        }
+
+        void PaintEditorButtons()
+        {
+            var e = profSet.Get(edCur);
             bool bi = e != null && e.BuiltIn;
             SetIconContent(edDelete, Tokens.GlyphTrash, bi ? "Reset to built-in" : "Delete");
             edDelete.IsEnabled = e != null && (!bi || e.Overridden);
             edDelWhy.Text = bi && !e.Overridden ? "Built in, no edits to reset." : "";
             edDelWhy.Visibility = edDelWhy.Text.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
-            edStatus.Text = "";
         }
+
+        // the editor just wrote (or reset) this whole profile, the dashboard's number in it: nothing waits for it any more
+        void DropTarget(string name) { if (tgtPend != null && string.Equals(tgtPend.Value.Name, name, StringComparison.OrdinalIgnoreCase)) { tgtPend = null; tgtTimer.Stop(); } }
 
         void SaveEditor()
         {
@@ -422,7 +578,7 @@ namespace FanCurveApp
             if (errs.Count > 0) { edStatus.Text = string.Join("\n", errs); return; }
             var err = Profiles.SaveProfile(cfgPath, edCur, edWork);
             edStatus.Text = err == null ? "Saved " + edCur + ": the fan task uses it within one poll, no restart." : "Not saved: " + err;
-            if (err == null) { edPickSig = ""; RefreshProfiles(); edStatus.Text = "Saved " + edCur + ": the fan task uses it within one poll, no restart."; }
+            if (err == null) { DropTarget(edCur); edPickSig = ""; RefreshProfiles(); edStatus.Text = "Saved " + edCur + ": the fan task uses it within one poll, no restart."; }
         }
 
         void DeleteEditor()
@@ -431,6 +587,7 @@ namespace FanCurveApp
             if (e == null) return;
             var err = Profiles.RemoveProfile(cfgPath, e.Name);
             if (err != null) { edStatus.Text = "Not removed: " + err; return; }
+            DropTarget(e.Name);
             if (!e.BuiltIn && string.Equals(ctl.Pin, e.Name, StringComparison.OrdinalIgnoreCase)) { var c = ControlState.Read(cfgPath); c.Pin = null; c.Write(cfgPath); }
             string msg = e.BuiltIn ? e.Name + " is back to its built-in values." : "Deleted " + e.Name + ".";
             if (!e.BuiltIn) edCur = "Balanced";
@@ -503,8 +660,16 @@ namespace FanCurveApp
         void FillTrayProfile()
         {
             if (trayProfile == null) return;
-            trayProfile.DropDownItems.Clear();
             string pinned = profSet.Find(ctl.Pin);
+            trayProfile.Text = "Profile: " + ActiveProfile + (pinned == null ? " (auto)" : "");
+            trayLearn.Checked = ctl.Learning && profSet.Learning; trayLearn.Enabled = profSet.Learning;
+            // the items are made again only when they differ (this runs every 3 s), and the old ones are let go
+            string sig = string.Join("|", profSet.List.Select(p => p.Name)) + "#" + pinned;
+            if (sig == traySig) return;
+            traySig = sig;
+            var old = trayProfile.DropDownItems.Cast<WF.ToolStripItem>().ToList();
+            trayProfile.DropDownItems.Clear();
+            if (old.Count > 0) Dispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.Background, new Action(() => { foreach (var i in old) i.Dispose(); }));
             var auto = new WF.ToolStripMenuItem("Auto", null, (s, e) => PickProfile(null)) { Checked = pinned == null };
             trayProfile.DropDownItems.Add(auto);
             trayProfile.DropDownItems.Add(new WF.ToolStripSeparator());
@@ -513,9 +678,8 @@ namespace FanCurveApp
                 string n = p.Name;
                 trayProfile.DropDownItems.Add(new WF.ToolStripMenuItem(n, null, (s, e) => PickProfile(n)) { Checked = string.Equals(n, pinned, StringComparison.OrdinalIgnoreCase) });
             }
-            trayProfile.Text = "Profile: " + ActiveProfile + (pinned == null ? " (auto)" : "");
-            trayLearn.Checked = ctl.Learning && profSet.Learning; trayLearn.Enabled = profSet.Learning;
         }
+        string traySig;
         void UpdateTrayProfile()
         {
             if (tray == null) return;

@@ -5,9 +5,10 @@
 # lhm path). fan-curve.ps1 on a temp folder copy: no hardware, no admin, never the live install. Run from the repo root:
 #   powershell -NoProfile -ExecutionPolicy Bypass -File tests/ceiling.tests.ps1
 # Exit 0 = every check passed (prints the count); exit 1 = a check failed (each failure printed).
+param([string]$Script = '')
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)
-$script = Join-Path $root 'fan-curve.ps1'
+if (-not $Script) { $Script = Join-Path $root 'fan-curve.ps1' }
 $work = Join-Path ([System.IO.Path]::GetTempPath()) ('afc-ceil-' + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $work | Out-Null
 $fails = New-Object System.Collections.Generic.List[string]; $passed = 0
@@ -16,8 +17,8 @@ $utf8 = New-Object System.Text.UTF8Encoding($false)
 function Test-That([bool]$ok, [string]$what) { if ($ok) { $script:passed++ } else { $script:fails.Add($what) } }
 function Invoke-Script([string[]]$argv) {
     $so = Join-Path $work ([guid]::NewGuid().ToString('N') + '.out')
-    $q = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', ('"{0}"' -f $script)) + @($argv | ForEach-Object { '"{0}"' -f $_ })
-    $p = Start-Process -FilePath 'powershell.exe' -ArgumentList $q -RedirectStandardOutput $so -WindowStyle Hidden -PassThru
+    $q = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', ('"{0}"' -f $Script)) + @($argv | ForEach-Object { '"{0}"' -f $_ })
+    $p = Start-Process -FilePath 'powershell.exe' -ArgumentList $q -RedirectStandardOutput $so -WindowStyle Hidden -PassThru; $null = $p.Handle
     if (-not $p.WaitForExit(90000)) { try { $p.Kill(); $p.WaitForExit(10000) | Out-Null } catch {}; $script:fails.Add('run timed out: ' + ($argv -join ' ')) }
     try { return [System.IO.File]::ReadAllText($so) } catch { return '' }
 }
@@ -47,7 +48,8 @@ function Invoke-Lap([string]$name, [string]$temps, [hashtable]$cfgOver = @{}) {
             $polls.Add([pscustomobject]@{ cpu = $m.Groups[1].Value; rpm = $rp; ramp = $rm.Groups[1].Value })
         }
     }
-    return @{ log = $out; polls = $polls; fire = $fire; rel = $rel; fireWhy = $fireWhy }
+    $auto = $null; try { $auto = Get-Content -LiteralPath (Join-Path $d 'fan-auto.json') -Raw | ConvertFrom-Json } catch {}
+    return @{ log = $out; polls = $polls; fire = $fire; rel = $rel; fireWhy = $fireWhy; auto = $auto }
 }
 # the desktop: one -SimHeaders run (the owner's radiator, case fan and pump; learning off); per poll the percent of each
 # written header (the mock logs a set on a change only: carried forward, polls 3 s apart on the simulated clock)
@@ -174,8 +176,9 @@ try {
     $low = @($r.polls | Select-Object -Skip 5 | Where-Object { $_.rpm -ne 5000 })
     Test-That ($r.polls.Count -eq 9 -and $r.fire -eq 5 -and $r.rel -lt 0 -and $low.Count -eq 0) "lap-null-hold-gpu: GPU 90 C held with a null poll keeps 5000 rpm, no release (fire $($r.fire), release $($r.rel), rpm $(($r.polls | ForEach-Object { '{0}({1})' -f $_.rpm, $_.ramp }) -join ','))"
     # the null does not stick: a real reading under the release line after it still releases (86, 86, null, 60)
-    $r = Invoke-Lap 'lap-null-then-low' '60:50,60:50,60:50,60:50,86:50,86:50,-:50,60:50,60:50'
-    Test-That ($r.fire -eq 5 -and $r.rel -eq 7 -and $r.polls[6].rpm -eq 5000 -and $r.polls[7].rpm -lt 4500) "lap-null-then-low: CPU 86, 86, null, 60 holds through the null and releases on the 60 (fire $($r.fire), release $($r.rel), rpm $(($r.polls | ForEach-Object { $_.rpm }) -join ','))"
+    # v1.2.5: the release is the one of the run that read the CPU on that poll too, never slower
+    $r = Invoke-Lap 'lap-null-then-low' '60:50,60:50,60:50,60:50,86:50,86:50,-:50,60:50,60:50'; $rr = Invoke-Lap 'lap-null-then-low-read' '60:50,60:50,60:50,60:50,86:50,86:50,86:50,60:50,60:50'
+    Test-That ($r.fire -eq 5 -and $r.rel -eq 7 -and $r.polls[6].rpm -eq 5000 -and $r.polls[7].ramp -ne 'ceiling' -and $r.polls.Count -eq $rr.polls.Count -and $rr.rel -eq 7 -and @(for ($i = 0; $i -lt $r.polls.Count; $i++) { if ($r.polls[$i].rpm -lt $rr.polls[$i].rpm) { $i } }).Count -eq 0) "lap-null-then-low: CPU 86, 86, null, 60 holds through the null and releases on the 60, no slower than with the CPU read there (fire $($r.fire), release $($r.rel), rpm $(($r.polls | ForEach-Object { $_.rpm }) -join ','), read $(($rr.polls | ForEach-Object { $_.rpm }) -join ','))"
     # a GPU never read (always null) does not block the release: CPU 90 C twice, then 60 C releases
     $r = Invoke-Lap 'lap-gpu-never' '60:-,60:-,60:-,60:-,90:-,90:-,60:-,60:-,60:-'
     Test-That ($r.fire -eq 5 -and $r.rel -eq 6 -and $r.polls[6].rpm -lt 5000 -and $r.polls[6].ramp -match '^ceiling released: 5000 -> \d+') "lap-gpu-never: no GPU temp ever, the ceiling fired by the CPU still releases (fire $($r.fire), release $($r.rel), rpm $(($r.polls | ForEach-Object { $_.rpm }) -join ','))"
@@ -187,15 +190,35 @@ try {
     $cs = @(60, 60, 60, 60, 60, 60, 60, 60, 60)
     $r = Invoke-Pc 'pc-null-hold-gpu' $cs @(50, 50, 50, 50, 90, 90, $null, 90, 90)
     $low = @(); foreach ($fn in 'CPU Optional Fan', 'System Fan #1') { for ($i = 5; $i -lt $cs.Count; $i++) { if ($r.pct[$fn][$i] -ne 100) { $low += ('{0}@{1}={2}' -f $fn, $i, $r.pct[$fn][$i]) } } }
-    Test-That ($r.fire -eq 5 -and $r.rel -lt 0 -and $low.Count -eq 0 -and $r.log -notmatch 'ceiling: released') "pc-null-hold-gpu: GPU 90 C held with a null poll keeps every header at 100%, no release (fire $($r.fire), release $($r.rel), under 100: $($low -join ','))"    # 16 a temp lost for good while the ceiling holds (gate on round 3): only one poll with no reading counts as the last
-    # reading; with no GPU reading for 2 polls in a row the GPU no longer holds the ceiling and it releases (it never did)
+    Test-That ($r.fire -eq 5 -and $r.rel -lt 0 -and $low.Count -eq 0 -and $r.log -notmatch 'ceiling: released') "pc-null-hold-gpu: GPU 90 C held with a null poll keeps every header at 100%, no release (fire $($r.fire), release $($r.rel), under 100: $($low -join ','))"
+    # 16 a temp lost for good while the ceiling holds (gate on round 3): only one poll with no reading counts as the last
+    # reading; with no GPU reading for 2 polls in a row a GPU that never was at its limit does not hold the ceiling
     $r = Invoke-Lap 'lap-gpu-lost' ('60:50,60:50,60:50,60:50,86:84,86:84' + (',50:-' * 6))
-    Test-That ($r.fire -eq 5 -and $r.rel -eq 7 -and $r.polls[6].rpm -eq 5000 -and $r.polls[7].rpm -lt 5000) "lap-gpu-lost: CPU fires, GPU last 84 C then lost, CPU 50 C: held through the first lost poll, released on the second (fire $($r.fire), release $($r.rel), rpm $(($r.polls | ForEach-Object { $_.rpm }) -join ','))"
+    Test-That ($r.fire -eq 5 -and $r.rel -eq 7 -and $r.polls[6].rpm -eq 5000 -and $r.polls[7].ramp -ne 'ceiling' -and $r.polls[-1].rpm -eq 4900) "lap-gpu-lost: CPU fires, GPU last 84 C then lost, CPU 50 C: held through the first lost poll, released on the second, then the curve at the GPU's last 84 C, 4900 rpm (v1.2.5; 1.2.4 slowed down for the CPU alone) (fire $($r.fire), release $($r.rel), rpm $(($r.polls | ForEach-Object { $_.rpm }) -join ','))"
     $r = Invoke-Lap 'lap-gpu-lost-fired' ('60:50,60:50,60:50,60:50,60:90,60:90' + (',50:-' * 6))
-    Test-That ($r.fire -eq 5 -and $r.rel -ge 7 -and $r.rel -le 9 -and $r.polls[$r.rel].rpm -lt 5000) "lap-gpu-lost-fired: GPU 90 C fires it, then the GPU is lost: it releases once the GPU average has no reading left (fire $($r.fire), release $($r.rel), rpm $(($r.polls | ForEach-Object { $_.rpm }) -join ','))"
+    Test-That ($r.fire -eq 5 -and $r.rel -lt 0 -and @($r.polls | Select-Object -Skip 5 | Where-Object { $_.rpm -ne 5000 }).Count -eq 0) "lap-gpu-lost-fired: GPU 90 C fires it, then the GPU is lost: it holds (v1.2.5; 1.2.4 released it) (fire $($r.fire), release $($r.rel), rpm $(($r.polls | ForEach-Object { $_.rpm }) -join ','))"
+    Test-That ($r.auto.ceiling.active -eq $true -and $r.auto.ceiling.why -match '^no GPU temp since \d\d:\d\d:\d\d, last read 90\.0 C \(limit 87 C\): held until it reads under 82 C$' -and [regex]::Matches($r.log, 'ceiling: still on, no GPU temp since').Count -eq 1) "lap-gpu-lost-fired: fan-auto.json and the log (once) say why the fan is at full speed ('$($r.auto.ceiling.why)')"
     $cs = @(60, 60, 60, 60, 86, 86) + @(50) * 6; $gs = @(50, 50, 50, 50, 84, 84) + @($null) * 6
     $r = Invoke-Pc 'pc-gpu-lost' $cs $gs
-    Test-That ($r.fire -eq 5 -and $r.rel -eq 7 -and $r.pct['System Fan #1'][6] -eq 100 -and $r.pct['System Fan #1'][7] -lt 100) "pc-gpu-lost: CPU fires, GPU last 84 C then lost: released on the second lost poll (fire $($r.fire), release $($r.rel), System Fan #1 $($r.pct['System Fan #1'] -join ','))"
+    Test-That ($r.fire -eq 5 -and $r.rel -eq 7 -and $r.pct['System Fan #1'][6] -eq 100 -and $r.log -match 'ceiling: released') "pc-gpu-lost: CPU fires, GPU last 84 C then lost: released on the second lost poll (its fans go on at the GPU's last 84 C) (fire $($r.fire), release $($r.rel), System Fan #1 $($r.pct['System Fan #1'] -join ','))"
+    # 17 v1.2.5: a temp that was over its limit holds the ceiling until a real reading of it is under the release line
+    # GPU: the line is 82 C: 84 C read again still holds, 81 C releases; CPU readings under theirs all along change nothing
+    $r = Invoke-Lap 'lap-gpu-back' '60:50,60:50,60:50,60:50,60:92,60:92,60:-,60:-,60:-,60:-,60:-,60:84,60:-,60:-,60:-,60:81,60:81'
+    Test-That ($r.fire -eq 5 -and $r.rel -eq 15 -and @($r.polls[5..14] | Where-Object { $_.rpm -ne 5000 }).Count -eq 0) "lap-gpu-back: GPU 92 C, lost, 84 C, lost, 81 C: released on the 81 only (release $($r.rel), rpm $(($r.polls | ForEach-Object { $_.rpm }) -join ','))"
+    # the CPU fired it, the GPU went over its limit while it held (one reading), then the GPU is lost and the CPU cools down
+    $r = Invoke-Lap 'lap-gpu-second' '60:50,60:50,60:50,60:50,90:50,90:92,60:-,60:-,60:-,60:-,60:-,60:-'
+    Test-That ($r.rel -lt 0 -and $r.polls[-1].rpm -eq 5000) "lap-gpu-second: a GPU read at 92 C while the CPU held the ceiling holds it once lost (release $($r.rel))"
+    # one reading of 92 C, then lost before the second: the average fires it, and it holds
+    $r = Invoke-Lap 'lap-gpu-one' ('60:50,60:50,60:92' + (',60:-' * 9))
+    Test-That ($r.fire -ge 3 -and $r.fire -le 5 -and $r.rel -lt 0 -and $r.polls[-1].rpm -eq 5000) "lap-gpu-one: GPU 92 C once, then lost: fired by the average, held (fire $($r.fire), release $($r.rel))"
+    # the CPU: 90 C, lost for good: held, and said in the log although the ceiling was on already; a real 60 C releases
+    $r = Invoke-Lap 'lap-cpu-lost' '60:50,60:50,60:50,60:50,90:50,90:50,-:50,-:50,-:50,-:50,-:50,60:50,60:50'
+    Test-That ($r.fire -eq 5 -and $r.rel -eq 11 -and @($r.polls[5..10] | Where-Object { $_.rpm -ne 5000 }).Count -eq 0 -and $r.log -match 'ceiling: still on, sensor loss: no CPU temp') "lap-cpu-lost: CPU 90 C, lost, 60 C: held until the 60, logged (release $($r.rel), rpm $(($r.polls | ForEach-Object { $_.rpm }) -join ','))"
+    # both lost with the GPU over its limit; the CPU comes back cool: the GPU still holds it
+    $r = Invoke-Lap 'lap-both-lost' '60:50,60:50,60:50,60:50,60:92,60:92,-:-,-:-,-:-,60:-,60:-,60:-,60:-,60:-,60:-'
+    Test-That ($r.rel -lt 0 -and $r.polls[-1].rpm -eq 5000) "lap-both-lost: no temp at all, then only the CPU at 60 C again: the GPU last read at 92 C holds it (release $($r.rel))"
+    $r = Invoke-Pc 'pc-gpu-lost-fired' (@(60) * 14) (@(50, 50, 50, 50, 92, 92) + @($null) * 6 + @(60, 60))
+    Test-That ($r.fire -eq 5 -and $r.rel -eq 12 -and @(($r.pct['System Fan #1'][5..11] + $r.pct['CPU Optional Fan'][5..11]) | Where-Object { $_ -ne 100 }).Count -eq 0) "pc-gpu-lost-fired: per header the same: 100% until the GPU reads 60 C (release $($r.rel), System Fan #1 $($r.pct['System Fan #1'] -join ','))"
 } finally {
     try { Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction Stop } catch {}
 }

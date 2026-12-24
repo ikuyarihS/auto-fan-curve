@@ -43,8 +43,13 @@ CPU temp can be read the app says "the fan follows the GPU temp only", never sil
 ## Safety
 
 - Never below the backend's minimum rpm and never above its maximum: curve, boost, floor and ramp are clamped to them.
-- Sensor loss (no CPU and no GPU temp) or another poll error: after 3 failed polls in a row the fan goes to
-  `fallbackRpm` (not at the first loss; never in monitor only or -DryRun).
+- No CPU and no GPU temp: the hard ceiling, full speed, until a temp reads again. Another poll error: after 3 failed
+  polls in a row the fan goes to `fallbackRpm`, or stays faster when it is or should be (v1.2.5: the fallback never slows a
+  fan, and under the hard ceiling it is `maxRpm`, at once; never in monitor only or -DryRun).
+- A temp that was read before and is not now goes on counting with its last reading, for the curve, target mode and
+  learning, so a lost sensor may make a fan faster, never slower than with that temp still at its last reading (v1.2.5).
+  The learner's guards and every step to a faster fan go on; only a step to a slower one waits until the temp is read
+  again. What the lost part really does meanwhile nobody can know: the CPU not read for 2 polls is full speed.
 - On exit (Ctrl+C, end of the script) the fan goes back to auto mode where the backend has one.
 - Turning the power button off in the app stops the task, then runs `fan-curve.ps1 -RestoreAuto` hidden: the fan goes back to auto mode
   where the backend has one (the app shows an error when that restore fails).
@@ -78,8 +83,9 @@ when the app runs from `app\publish`). It never opens a browser: a release with 
 status-line message. The swap copies every file of the zip (robocopy /IS /IT /IM, also same-size same-time files). In the
 split layout it first backs up the root fan-curve.ps1, install-task.ps1, fan-curve.example.json and `lhm\` it overwrites
 to `_update\<stage>\_root-backup`, where `<stage>` is the folder the release zip is unpacked to, named
-`<release tag>-<yyyyMMddHHmmss>` (the download time, e.g. `_update\v1.0.2-20261210081500`). When the app still runs
-60 s after Update now, nothing is copied; a robocopy exit of
+`<release tag>-<yyyyMMddHHmmss>` (the download time, e.g. `_update\v1.0.2-20261210081500`). When the fan task is just being
+turned on, off or restarted, the update waits for that to finish before the swap starts (v1.2.5). When the app still runs
+60 s after the swap started, nothing is copied; a robocopy exit of
 8 or more stops the swap, and `_update\swap.log` ends with `swap FAILED ...` (not `swap done`) and the app is not
 restarted. One case is not a failure: a file the running fan task holds open (`lhm\` loaded by its powershell) that is
 already byte-equal (SHA-256) to the release copy counts as copied; a held file that differs still fails the swap. `--update` prints `install=release|split|app` (script next
@@ -132,6 +138,26 @@ string-valued keys; and every ambientEnabled on/off value (missing, null, true, 
 Toast test (v1.2.2): `FanCurveApp.exe --toast-test` runs the cooling-check toast record (`app/HealthToastTest.cs`)
 without a window or tray: a warning raised while the app was closed is not marked shown before the tray exists, toasts
 once after, not again on the next refresh or a restart, again when raised anew; exit 0 = all pass, 1 = a fail.
+CPU target test (v1.2.5): `powershell -NoProfile -ExecutionPolicy Bypass -File tests/target.tests.ps1` drives a changed
+target through the fan task's own poll against a thermal model (80 -> 70 -> 75 under a steady load, a load too hot for
+the new target, the guards right after a raise) and runs `FanCurveApp.exe --target-test`, the dashboard's "Keep CPU
+under" control on temp configs, no window shown.
+
+Process test (v1.2.5): `powershell -NoProfile -ExecutionPolicy Bypass -File tests/process.tests.ps1` ends the app, the
+script and their helpers by force at a bad moment and counts programs, handles and threads before and after; it includes
+`FanCurveApp.exe --process-test`.
+
+The test files build the app themselves when it is not there or older than its sources, with no build server left running,
+and count and end only programs they started, by id and exact start time (`tests/shared.ps1`, tested by
+`tests/shared.tests.ps1`).
+
+Fault test (v1.2.5): `powershell -NoProfile -ExecutionPolicy Bypass -File tests/faults.tests.ps1 [-Part
+sweep|status|razer|nvidia|lhm|restart]` loses every temp in turn (one poll, for good, on and off, read once in 20 polls, gone
+and back), also from a learned slowdown, and compares each fan at every poll with the run that lost nothing, checks what
+`fan-auto.json` and the Profile card say about a lost temp, runs the real loop against stub `razer-cli` and `nvidia-smi`
+programs that hang or fail and against a made-up LibreHardwareMonitor (two GPUs, a lost board sensor, a fan header that
+refuses its write), and ends the app by force in the middle of a task restart (stub cmdlets, never the real task).
+
 Clock probe (read-only, the real CPU): `powershell -NoProfile -ExecutionPolicy Bypass -File tests/probe-lhm-clocks.ps1`
 loads LibreHardwareMonitor like the fan task (CPU only, nothing written, the fan task and the app untouched) and prints
 every CPU clock sensor and what Get-CpuClock reads from them; run it as admin for the values (`-Fixture <json>`
@@ -273,7 +299,8 @@ The app's design rules (tokens, type, spacing, colours, motion, the health banne
   curve.
 - Settings: the same number boxes, grouped by the explicit group column of the field table (`ConfigStore.Settings`,
   never by words in the key): Curve (min, max and fallback fan), Smoothing and timing (hysteresis, average of samples,
-  poll every), Target mode (`cpuTargetC` 40 to 100 °C, `gpuTargetC` 40 to 100 °C, `targetMarginC` 0 to 20 °C in 0.5
+  poll every), Target mode (only while the file says `"mode": "target"`, v1.2.5; other files keep these keys but show no
+  box for them, the everyday CPU target is on the dashboard's Profile card: `cpuTargetC` 40 to 100 °C, `gpuTargetC` 40 to 100 °C, `targetMarginC` 0 to 20 °C in 0.5
   steps, `targetGainRpmPerC` 0 to 2000 rpm/°C, `targetMaxStepRpm` and `targetDownStepRpm` 100 to 3000 rpm,
   `targetDownEverySec` 3 to 120 s: the script's clamps with an upper bound the app sets), Backend (verify fan every),
   CPU watch (the `cpuWatch` keys; its CPU load comes from ThrottleStop, HWiNFO or the LHM `CPU Total` load sensor), plus the Room and outdoor switch boxes. Under each box a hint gives its allowed range;
@@ -335,6 +362,20 @@ Settings > Profiles, or in `fan-curve.json`:
 
 A config entry with a built-in's name (any case) replaces that built-in; Settings > Profiles > Reset to built-in removes it.
 
+**Keep CPU under (v1.2.5).** The dashboard's Profile card has the CPU target on it: "Keep CPU under [-] 75 °C [+]", with
+the name of the profile it belongs to (the one that runs now, also when Auto picked it).
+
+- Lower = cooler and louder. - and + step by 1 °C, 40 to 95; or type the number.
+- It saves on its own a moment after the last change (one write for a burst of clicks), no Save button, no restart. Only
+  that profile's `cpuTargetC` changes in `fan-curve.json`. A built-in with no entry there gets its whole built-in body
+  with it, since an entry replaces the built-in.
+- The profile switches while a change waits: the number goes to the profile it was typed for.
+- A save that fails says why beside the number and shows the number that is really in the file.
+- The CPU gauge ("Keep under 75 °C"), the profile buttons' tooltips and Settings > Profiles show the same number at once;
+  unsaved edits in Settings stay as they are and are not saved with it.
+- A raised number makes the fans slower within about 2 minutes while the CPU is under it (see Learning), as far as the
+  profile's `learnDownPct` allows. With learning off the fans do not follow the number; the card says so.
+
 **Switching.** Which profile runs, highest first: the hard ceiling (below) > a fan you hold > a pinned profile >
 an auto rule > the default. Auto: the first rule whose game runs (process name, no `.exe`, `*` matches any ending) or
 whose GPU load stays at or over `gpuLoadPct` for 20 s; it stays `holdSec` after the game or load ends, then the default
@@ -348,7 +389,22 @@ at all: every driven fan (and a held pump) runs at full speed (the laptop fan at
 temp readable at all), whatever the profile, a pin or learning says, until both temps are 5 °C under
 (`ceilingReleaseC`) and neither average is still at or over its limit. While it holds, one poll with no reading for a
 temp counts as that temp's last reading since the ceiling fired; a temp with no reading for 2 polls in a row, or not
-read since the ceiling fired (a GPU never read), does not hold it. One raw reading over the limit (a 3 s spike)
+read since the ceiling fired (a GPU never read), does not hold it, unless it was at or over its limit: that one holds the
+ceiling until a real reading of it is 5 °C under, however long it is not read (v1.2.5). What fires it and what ends it:
+
+| Fired by | Ends when |
+|---|---|
+| CPU at or over `hardCeilingC` (2 polls, or the average) | the CPU reads 5 °C under it; a CPU not read holds it |
+| GPU at or over `gpuCeilingC` (2 polls, or the average) | the GPU reads 5 °C under it; a GPU not read holds it (`nvidia-smi` hung, failed or without a number, a GPU gone from LibreHardwareMonitor). With several GPUs each one that was over the limit counts on its own: a cooler one never answers for it, its own reading releases it also while another GPU is gone, and `nvidia-smi` answers only for NVIDIA GPUs and only when it names a temp for each |
+| no CPU temp for 2 polls after it was seen | the CPU reads again |
+| no temp at all | a temp reads again, and each one that was over its limit reads 5 °C under it |
+| the ceiling check itself fails | the check works again, by the rules above |
+
+A sensor that is gone for good is not silent: the Profile card, `fan-auto.json` and the log say it, e.g. "no GPU temp since
+14:02:11, last read 92.0 C (limit 87 C): held until it reads under 82 C". Below the limit there is no ceiling, but the
+last reading still counts and can hold a fan fast; the card and the fan's `note` in `fan-auto.json` then say "GPU not read
+since 14:02:11, last 86.0 C" and that it goes on counting. Turning fan control off and on forgets that last reading; the
+card says so in both cases. One raw reading over the limit (a 3 s spike)
 does not fire it, and a poll with no reading for a temp neither counts as over nor resets its run (v1.2.4). On every
 release, also after a sensor loss, each fan drops straight back to the speed it runs without the ceiling, then the
 normal ramp-down. It is logged and shown in red.
@@ -371,7 +427,13 @@ trim that held the target, per profile, `floors` in `fan-learn.json`), and the t
 floor relaxes 1% after 30 min with every 30 s mean 2 °C or more under the target, and is cleared after 10 min with every
 one 6 °C or more under it. Since v1.2.1 a short burst (an X3D CPU jumps 5 to 10 °C for a few seconds and falls back)
 keeps those means under their bounds and no longer wipes the trim, so a trim builds up and stays. After a profile switch
-the last 30 s are read again against the new profile's targets. The hard ceiling still beats every trim. Trims are kept per profile in `fan-learn.json`; a kept trim outside the
+the last 30 s are read again against the new profile's targets. Since v1.2.5 `fan-learn.json` also keeps the targets each
+fan learned against (`targets`): when one of them changes, up or down, the fan's floor is dropped. After a raise the trim
+walks down fast for up to 5 minutes: 2 to 5% once per 30 s while the last 30 s average more than 1 °C under the new
+target, a trim over 0 by at least half; every guard above runs first (also while a temp is not read: its last reading
+counts, and only the steps to a slower fan wait), and its first step back ends the fast walk. The
+walk belongs to the profile whose target was raised: it stops while another profile runs and goes on when it is back.
+The hard ceiling still beats every trim. Trims are kept per profile in `fan-learn.json`; a kept trim outside the
 active profile's `learnUpPct` / `learnDownPct` (learned before you lowered one) is clamped to them when used and as soon
 as the bound is lowered (logged `learn: trim ... -> ...: inside the profile limits`). Off: the dashboard's
 "Adjust on the fly" box, the tray, `--learning off`, `"learning": false` in a profile or in the config; reset:
@@ -432,7 +494,7 @@ Key schema (fan-curve.json; a missing key takes the default):
 | `targetMarginC` | number | 3 | target mode: below target minus this the rpm steps down |
 | `targetGainRpmPerC`, `targetMaxStepRpm`, `targetDownStepRpm` | number | 100, 400, 100 | target mode: rpm step up per C over target (capped), step down |
 | `curve` | [[temp C, rpm], ...] | 6 points 50..86 C | temps rising, rpm never dropping, inside minRpm..maxRpm |
-| `minRpm`, `maxRpm`, `fallbackRpm` | number | 2600, 5000, 4000 | fan limits (clamped to the backend: razer 2000..5000, lhm 500..10000); fallbackRpm after 3 failed polls in a row (sensor loss or a fan error), never in monitor only; it is held to the backend range only, not to minRpm..maxRpm |
+| `minRpm`, `maxRpm`, `fallbackRpm` | number | 2600, 5000, 4000 | fan limits (clamped to the backend: razer 2000..5000, lhm 500..10000); fallbackRpm after 3 failed polls in a row (a fan or read error), never slower than the fan runs or should run (v1.2.5), never in monitor only; it is held to the backend range only, not to minRpm..maxRpm |
 | `intervalSec`, `avgSamples`, `hysteresisC`, `verifyEveryLoops` | number | 3, 4, 3, 5 | in that order: intervalSec 3 = seconds between two polls; avgSamples 4 = readings averaged into the value the curve reads; hysteresisC 3 = the hysteresis band in °C (see hysteresisHoldSec); verifyEveryLoops 5 = razer backend only: every 5th poll the script reads the fan back and writes the rpm again when it is not in manual mode at the set rpm (another tool took over; the log line carries `(re-assert)`). On lhm the check compares only the value the script itself set, so it cannot see an outside write (another fan tool such as GIGABYTE Control Center, GCC; HOW-TO-TUNE.md section 2): watch the rpm instead |
 | `hysteresisHoldSec` (s) | number, 0..600 | 60 | the hysteresis band holds the last curve step at most this long, then the curve value at the temp is followed |
 | `boostEnabled`, `riseC`, `boostMinTempC`, `boostRpm`, `boostHoldSec` | bool, number | true, 2, 65, 400, 15 | rise boost: a rise of riseC C held for 2 polls, only when the averaged temp is at least boostMinTempC (app: Boost from, 40..100); a boost under 20 s drops at once when it ends |
@@ -558,9 +620,46 @@ LibreHardwareMonitor once the CPU temp driver is installed.
    off and on once (step 1). No config change. The first row after it moves the old `thermal-log.csv` (no clock
    columns) to `thermal-log.csv.1` and starts a new one with `cpuMHz,cpuMaxMHz` at the end. Trims in `fan-learn.json`
    are kept; floors start empty and are learned.
+12. v1.2.5 (CPU target on the dashboard, a learner that follows a changed target): replace the app and fan-curve.ps1, then
+   turn the task off and on once (step 1). No config change. The floors in an older `fan-learn.json` are dropped once (it
+   does not say which target they belong to) and learned again; trims are kept.
 
 ## Changelog
 
+- 1.2.5: the CPU target is on the dashboard: "Keep CPU under [-] 75 °C [+]" on the Profile card, for the profile that
+  runs, saved on its own (that one key of `fan-curve.json`), no restart. The CPU gauge shows it too. Settings > Tuning
+  shows the Target mode numbers only while `"mode"` is `"target"`.
+  Learner: a changed target drops the floor learned against the old one, and a raised one slows the fans within about
+  2 minutes; 1.2.4 kept a 0% floor learned at 70 °C after a raise to 75, so the fans stayed at full speed for an hour or
+  more. `fan-learn.json` keeps the targets learned against. The guards (3 °C over for 20 s, the 30 s step back, the
+  hard ceiling) are unchanged.
+  Processes: a program the app or fan-curve.ps1 starts ends with it, also after a crash or a forced end (a Windows job
+  object per program). A `razer-cli` that hangs is ended after 10 s, an `nvidia-smi` after 5 s, and each is tried again after 5, 10,
+  20, 40, at most 60 s (no GPU temp from `nvidia-smi` meanwhile); either used to stop the fan loop for good. A write that
+  makes the fan faster does not wait for that: it is tried at every poll, 3 s at most. HWiNFO started by the script ends with it, and one that hangs or keeps ending waits
+  2, 4, 8 ... at most 60 min. Exit waits for a running turn on, off or restart, so the fan is back in auto first. Three
+  programs outlive the app on purpose: the update's swap script, the PawnIO installer (elevated) and the restart of the fan
+  task. That last one ends by itself within 60 s and always starts the task again after stopping it, so an app ended by
+  force in between no longer leaves the fans without their task: a start that Windows refuses is tried twice a second for
+  as long as that program may run, a stop that takes effect late is waited for, and when Windows takes over 20 s to answer
+  at all the task is left running. A task you turned off stays off. Update now waits until a
+  turn on, off or restart is done; when that took over 60 s the update used to give up.
+  Faults: a sensor or a helper that fails never leaves a fan slow. A temp that was over its limit and is not read any more
+  holds the hard ceiling until it really reads under it again, and the app and the log say so; 1.2.4 let go after two
+  empty readings. Below the limits a lost temp goes on counting with its last reading, for the curve and
+  for learning: a fan that had learned to run slower speeds up again when a temp that still reads goes over its target,
+  and is never slower than with the lost temp read at that last value; only learning to run slower waits. The Profile
+  card and `fan-auto.json` name the lost temp, since when and its last value, and the card says that turning fan control
+  off and on ends it. With two GPUs the cooler one no longer answers for a lost hotter one (nor its line in `nvidia-smi`),
+  and a GPU that really cooled down releases the ceiling also while another one is gone. A temp source stays with its
+  sensor: a board sensor that is lost no longer turns into the next one on the board. Each fan header is written on its
+  own: one that refuses its write no longer keeps the others from full speed or sends them all to the board default. A
+  write at the ceiling that hangs is tried again at the next poll, also when another tool had taken the fan, and the
+  restore on exit is sent at once with `onExit` `fallback` too. A raised target slows the fans only in its own profile, not in the one you switch to.
+  Memory: no background GC thread, a young collection after each refresh, nothing drawn while hidden, and a compacting
+  collection plus a trimmed working set 5 s after hiding and every 10 minutes while hidden (measured on both versions: private 166 -> 119 MB
+  after 500 refreshes with the window open, 164 -> 110 MB hidden, in RAM 240 -> 32 MB hidden; CPU time with the window
+  open is about the same).
 - 1.2.4: the hard ceiling ignores one-poll spikes and drops back on release. A temp at or over its limit fires it only
   when it holds for 2 polls in a row (6 s at 3 s polls) or its average over the last avgSamples polls (at least 2)
   reaches the limit; 1.2.3 fired on one raw reading (a laptop CPU 67 -> 91 -> 68 C ran the fan at 5000 rpm). A poll

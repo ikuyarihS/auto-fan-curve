@@ -13,11 +13,12 @@ $fails = New-Object System.Collections.Generic.List[string]; $passed = 0
 # laptop; the script and app runs inherit it
 $env:FANCURVE_TEST_BATTERY = '0'
 function Test-That([bool]$ok, [string]$what) { if ($ok) { $script:passed++ } else { $script:fails.Add($what) } }
+. (Join-Path $root 'tests\shared.ps1')
 # one fan-curve.ps1 run, stdout returned; killed after 60 s (a script that ignores the sim switches would loop forever)
 function Invoke-Script([string[]]$argv) {
     $so = Join-Path $work ([guid]::NewGuid().ToString('N') + '.out')
     $q = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', ('"{0}"' -f $script)) + @($argv | ForEach-Object { '"{0}"' -f $_ })
-    $p = Start-Process -FilePath 'powershell.exe' -ArgumentList $q -RedirectStandardOutput $so -WindowStyle Hidden -PassThru
+    $p = Start-Process -FilePath 'powershell.exe' -ArgumentList $q -RedirectStandardOutput $so -WindowStyle Hidden -PassThru; $null = $p.Handle
     if (-not $p.WaitForExit(60000)) { try { $p.Kill(); $p.WaitForExit(10000) | Out-Null } catch {}; $script:fails.Add('run timed out: ' + ($argv -join ' ')) }
     try { return [System.IO.File]::ReadAllText($so) } catch { return '' }
 }function Invoke-Sim([string]$name, [string]$fixture, [hashtable]$cfgOver = @{}, [string[]]$extra = @(), [string]$seedHw = '') {
@@ -377,8 +378,8 @@ try {
     $Calibrate = $true
     Test-That ((Get-RestoreSet @('System Fan #2')).Count -eq 0) 'late: -Calibrate still skips a header hardware.json found empty'
     $Calibrate = $false; $cfg = [pscustomobject]@{}
-    # 8 the app's validator (when the app is built): the generated headers pass, a falling curve and a bad role fail
-    $exe = Get-ChildItem -Path (Join-Path $root 'app\bin') -Recurse -Filter 'FanCurveApp.exe' -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+    # 8 the app's validator (FanCurveApp.exe, built when needed): the generated headers pass, a falling curve and a bad role fail
+    $exe = Get-AppExe $root
     if ($exe) {
         $vo = Join-Path $work 'v.out'
         $p = Start-Process -FilePath $exe.FullName -ArgumentList @('--headers', 'validate', '--config', ('"{0}"' -f (Join-Path $r.dir 'fan-curve.json'))) -RedirectStandardOutput $vo -Wait -PassThru -WindowStyle Hidden
@@ -650,7 +651,7 @@ try {
             if ($ag[2]) { Test-That ($rc -eq 0 -and $fr.perHeader -and -not $fr.legacyChartShown -and @($seen -match '^Last status at').Count -eq 1) "status $($ag[0]): per-header view kept with the old-numbers line" }
             else { Test-That ($rc -eq 0 -and -not $fr.perHeader -and $fr.legacyChartShown -and ($seen -contains 'Curve chart') -and -not ($seen -contains 'Fans')) "status $($ag[0]): the single curve's chart shows, no per-header cards" }
         }
-    } else { Write-Output 'app checks skipped: app not built (dotnet build app)' }} finally {
+    } else { $fails.Add('app: FanCurveApp.exe is not there and could not be built') }} finally {
     try { Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction Stop } catch {}
 }
 if ($fails.Count -gt 0) { foreach ($f in $fails) { Write-Output "FAIL $f" }; Write-Output ("per-header tests: {0} passed, {1} FAILED" -f $passed, $fails.Count); exit 1 }

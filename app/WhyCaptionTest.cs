@@ -107,12 +107,11 @@ namespace FanCurveApp
             {
                 File.WriteAllText(tmp, sb.ToString(), new UTF8Encoding(true));
                 var psi = new ProcessStartInfo("powershell.exe", "-NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File \"" + tmp + "\"")
-                { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true, StandardOutputEncoding = Encoding.UTF8 };
-                using (var p = Process.Start(psi))
+                { StandardOutputEncoding = Encoding.UTF8, RedirectStandardOutput = true };
                 {
-                    var outText = p.StandardOutput.ReadToEnd(); var errText = p.StandardError.ReadToEnd();
-                    p.WaitForExit();
-                    if (p.ExitCode != 0) { err = "powershell exit " + p.ExitCode + ": " + errText.Trim(); return null; }
+                    var p = Helper.Run(psi, 60000);
+                    var outText = p.Out;
+                    if (p.Code != 0) { err = "powershell exit " + p.Code + ": " + p.Err.Trim(); return null; }
                     var res = new Dictionary<string, string>();
                     foreach (var ln in outText.Split('\n'))
                     {

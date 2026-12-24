@@ -50,6 +50,8 @@ namespace FanCurveApp
             public double GpuLoadPct = DefaultGpuLoadPct, HoldSec = DefaultHoldSec;
             public bool Learning = true;
             public double CeilingC = DefaultCeilingC, GpuCeilingC = DefaultGpuCeilingC;
+            // the file is there but could not be read (locked, not JSON): the list is only the built-ins
+            public bool Unreadable;
             public string Find(string n) => List.FirstOrDefault(e => string.Equals(e.Name, (n ?? "").Trim(), StringComparison.OrdinalIgnoreCase))?.Name;
             public Entry Get(string n) => List.FirstOrDefault(e => string.Equals(e.Name, (n ?? "").Trim(), StringComparison.OrdinalIgnoreCase));
         }
@@ -75,15 +77,19 @@ namespace FanCurveApp
             var s = new Set();
             foreach (var n in BuiltInNames) s.List.Add(new Entry { Name = n, Body = BuiltIn(n), BuiltIn = true });
             var root = ReadRoot(cfgPath);
-            if (root == null) return s;
-            if (root["profiles"] is JsonObject ps)
+            if (root == null) { s.Unreadable = File.Exists(cfgPath); return s; }
+            if (root[KeyOf(root, "profiles")] is JsonObject ps)
                 foreach (var kv in ps)
                 {
                     var nm = (kv.Key ?? "").Trim();
-                    if (nm.Length == 0 || !(kv.Value is JsonObject body)) continue;
+                    if (nm.Length == 0 || !(kv.Value is JsonObject raw)) continue;
+                    var body = (JsonObject)raw.DeepClone();
+                    // the script reads "cputargetc" too: one name for it here, so no second spelling is ever added
+                    var ck = KeyOf(body, CpuTargetKey);
+                    if (ck != CpuTargetKey) { var cv = body[ck]?.DeepClone(); body.Remove(ck); body[CpuTargetKey] = cv; }
                     var e = s.Get(nm);
-                    if (e != null) { e.Body = (JsonObject)body.DeepClone(); e.Overridden = true; }
-                    else s.List.Add(new Entry { Name = nm, Body = (JsonObject)body.DeepClone() });
+                    if (e != null) { e.Body = body; e.Overridden = true; }
+                    else s.List.Add(new Entry { Name = nm, Body = body });
                 }
             s.Default = s.Find(Str(root["profile"])) ?? "Balanced";
             s.Learning = Bool(root["learning"]) ?? true;
@@ -107,6 +113,11 @@ namespace FanCurveApp
             }
             return s;
         }
+        const string CpuTargetKey = "cpuTargetC";
+        // the object's own spelling of a key (fan-curve.ps1 reads keys in any case), the plain name when it has none
+        static string KeyOf(JsonObject o, string key) => o.Select(kv => kv.Key).FirstOrDefault(k => string.Equals(k, key, StringComparison.OrdinalIgnoreCase)) ?? key;
+        // the CPU target a profile runs with (clamped, 75 when it names none), as the script holds it
+        public static double CpuTarget(Entry e) => Num(Normalize(e?.Name, e?.Body)[CpuTargetKey]) ?? 75;
         static double Clamp(double v, double lo, double hi) => Math.Max(lo, Math.Min(hi, v));
 
         // a profile body's rule breaks, empty = valid. The script holds every number inside its range and ignores a bad curve;
@@ -204,11 +215,12 @@ namespace FanCurveApp
 
         // fan-curve.json changed under the config lock (the script and the app's other saves take the same lock), the old bytes
         // kept as fan-curve.json.bak, written to a temp file and moved over it; null = saved, else why not
-        public static string Edit(string cfgPath, Func<JsonObject, string> edit)
+        public static string Edit(string cfgPath, Func<JsonObject, string> edit, Func<Exception, string> say = null, int waitMs = 5000)
         {
+            string tmp = null;
             try
             {
-                using (ConfigLock.Take(cfgPath))
+                using (ConfigLock.Take(cfgPath, waitMs))
                 {
                     var bytes = File.ReadAllBytes(cfgPath);
                     var text = Encoding.UTF8.GetString(bytes, ConfigStore.BomLength(bytes), bytes.Length - ConfigStore.BomLength(bytes));
@@ -217,13 +229,64 @@ namespace FanCurveApp
                     var why = edit(root);
                     if (why != null) return why;
                     File.WriteAllBytes(cfgPath + ".bak", bytes);
-                    var tmp = cfgPath + "." + Environment.ProcessId + ".tmp";
+                    tmp = cfgPath + "." + Environment.ProcessId + ".tmp";
                     File.WriteAllText(tmp, root.ToJsonString(Indented), new UTF8Encoding(false));
                     File.Move(tmp, cfgPath, true);
                 }
                 return null;
             }
-            catch (Exception ex) { return ex.Message; }
+            catch (Exception ex)
+            {
+                try { if (tmp != null) File.Delete(tmp); } catch { }
+                return say == null ? ex.Message : say(ex);
+            }
+        }
+        // the dashboard's "Keep CPU under": cpuTargetC of one profile, every other key and value of the file kept. A built-in
+        // with no entry in the file gets its whole built-in body with it (an entry replaces the built-in, so the key alone
+        // would drop its shifts, limits and learn bounds). The value the profile has already writes nothing. null = saved or
+        // nothing to save, else why not, in plain words
+        const string Same = "\u0001same";
+        public static string SaveCpuTarget(string cfgPath, string name, double v)
+        {
+            v = Math.Round(Clamp(v, TopRanges[0].Lo, TopRanges[0].Hi), 6);
+            var why = Edit(cfgPath, root =>
+            {
+                var pk = KeyOf(root, "profiles");
+                var ps = root[pk] as JsonObject;
+                if (ps == null && root[pk] != null) return "\"profiles\" in fan-curve.json is not a JSON object";
+                var mine = ps == null ? new List<KeyValuePair<string, JsonNode>>() : ps.Where(kv => string.Equals(kv.Key.Trim(), (name ?? "").Trim(), StringComparison.OrdinalIgnoreCase)).ToList();
+                // two spellings of one name (" Quiet"): the last one runs, as Load and the script read them
+                var body = mine.Select(kv => kv.Value).OfType<JsonObject>().LastOrDefault();
+                if (body == null && mine.Count > 0) return "the profile " + name + " in fan-curve.json is not a JSON object";
+                if (body == null)
+                {
+                    var bi = BuiltIn((name ?? "").Trim());
+                    if (bi == null) return "there is no profile " + name + " any more";
+                    if (Num(bi[CpuTargetKey]) == v) return Same;
+                    bi[CpuTargetKey] = v;
+                    if (ps == null) root[pk] = ps = new JsonObject();
+                    ps[BuiltInNames.First(n => string.Equals(n, name.Trim(), StringComparison.OrdinalIgnoreCase))] = bi;
+                    return null;
+                }
+                var key = KeyOf(body, CpuTargetKey);
+                if (Num(body[key]) == v) return Same;
+                body[key] = v;
+                return null;
+            }, ex => PlainWhy(ex, cfgPath), 2000);
+            return why == Same ? null : why;
+        }
+        // a failed file save in plain words
+        static string PlainWhy(Exception ex, string cfgPath)
+        {
+            int code = ex.HResult & 0xFFFF;
+            // replacing a file another program holds open is refused as "access denied": opening it alone tells the two apart
+            if (ex is UnauthorizedAccessException) try { using (new FileStream(cfgPath, FileMode.Open, FileAccess.Read, FileShare.None)) { } } catch (IOException io) { code = io.HResult & 0xFFFF; ex = io; } catch { }
+            if (ex is JsonException) return "fan-curve.json is not valid JSON, so nothing was changed";
+            if (ex is FileNotFoundException || ex is DirectoryNotFoundException) return "fan-curve.json is not there";
+            if (ex is UnauthorizedAccessException) return "Windows does not let the app change fan-curve.json (is it read-only?)";
+            if (ex is IOException && (code == 32 || code == 33)) return "another program is using fan-curve.json";
+            if (ex is IOException && (code == 112 || code == 39)) return "the disk is full";
+            return "fan-curve.json could not be written (" + ex.Message.TrimEnd('.') + ")";
         }
         public static string SaveProfile(string cfgPath, string name, JsonObject body)
         {
@@ -378,6 +441,9 @@ namespace FanCurveApp
         public static double? D(JsonNode n) { try { return n is JsonValue v && v.GetValueKind() == JsonValueKind.Number ? v.GetValue<double>() : (double?)null; } catch { return null; } }
         public static string Str(JsonNode n) => S(n);
         public bool Fresh => Present && !Stale;
+        // v1.2.5: the temps that are not read any more and count with their last reading, from the fans' notes, each once:
+        // "GPU not read since 14:02:11, last 86.0 C"
+        public string LostTemps => string.Join("; ", Fans.SelectMany(f => System.Text.RegularExpressions.Regex.Matches(S(f["note"]), @"[^\s;:(]+ not read since [\d:]+, last -?[\d.]+ C").Select(m => m.Value)).Distinct());
         // the profile running now (or within one poll): the pin (the owner's latest choice wins over a report written
         // before it), else the script's report when fresh, else the default
         public string Active(Profiles.Set s, ControlState c) => s.Find(c.Pin) ?? (Fresh && s.Find(Profile) != null ? s.Find(Profile) : s.Default);
@@ -437,6 +503,7 @@ namespace FanCurveApp
                     Console.WriteLine("active " + st.Active(s, c) + (st.Fresh ? " (" + st.ProfileWhy + ")" : " (no report from the script in the last 90 s: " + (c.Pin != null ? "pinned" : "the default") + ")"));
                     Console.WriteLine("pin " + (c.Pin ?? "none") + "; auto " + (s.AutoOn ? "on" : "off") + "; default " + s.Default);
                     Console.WriteLine("ceiling " + (st.Fresh && st.CeilingOn ? "on: " + st.CeilingWhy : "off") + " (CPU " + Shown.Short(s.CeilingC) + " C, GPU " + Shown.Short(s.GpuCeilingC) + " C)");
+                    if (st.Fresh && st.LostTemps.Length > 0) Console.WriteLine("lost " + st.LostTemps + ": the last temp goes on counting; turn fan control off and on to end this");
                     Console.WriteLine("learning " + (c.Learning && s.Learning ? "on" : "off") + (st.Fresh && st.LearningWhy.Length > 0 ? " (" + st.LearningWhy + ")" : ""));
                     foreach (var kv in c.Pins) Console.WriteLine("fan pin " + kv.Key + " " + kv.Value + "%");
                     if (c.PinRpm != null) Console.WriteLine("fan pin laptop " + c.PinRpm + " rpm");

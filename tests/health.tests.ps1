@@ -42,6 +42,7 @@ $Script = Join-Path $root 'fan-curve.ps1'
 $fails = New-Object System.Collections.Generic.List[string]; $passed = 0
 function Test-Run([string]$s) { return (-not $Only -or @($Only -split ',') -contains $s) }
 function Test-That([bool]$ok, [string]$what) { if ($ok) { $script:passed++ } else { $script:fails.Add($what) } }
+. (Join-Path $root 'tests\shared.ps1')
 
 # ---- load the script's own functions and health constants (top level only; nothing of its main body runs) ----
 $perr = $null
@@ -280,7 +281,7 @@ try {
         $fx = Join-Path $d 'fixture.json'; [System.IO.File]::WriteAllText($fx, ($f | ConvertTo-Json -Depth 10), $utf8)
         $so = Join-Path $d 'out.txt'
         $q = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', ('"{0}"' -f $Script), '-Config', ('"{0}"' -f (Join-Path $d 'fan-curve.json')), '-SimHeaders', ('"{0}"' -f $fx), '-SimStepSec', '15')
-        $p = Start-Process -FilePath 'powershell.exe' -ArgumentList $q -RedirectStandardOutput $so -WindowStyle Hidden -PassThru
+        $p = Start-Process -FilePath 'powershell.exe' -ArgumentList $q -RedirectStandardOutput $so -WindowStyle Hidden -PassThru; $null = $p.Handle
         if (-not $p.WaitForExit(300000)) { try { $p.Kill() } catch {}; $script:fails.Add("$name : run timed out") }
         $st = $null; try { $st = Get-Content -LiteralPath (Join-Path $d 'fan-status.json') -Raw | ConvertFrom-Json } catch {}
         $au = $null; try { $au = Get-Content -LiteralPath (Join-Path $d 'fan-auto.json') -Raw | ConvertFrom-Json } catch {}
@@ -296,8 +297,8 @@ try {
     # the app (when built): the dashboard banner and the clock line from the e2e-ok run's config and a status rewritten per
     # case (fresh "at"), rendered offscreen (--render never shows a window): none / one / two warnings, clocks null; light
     # and dark, 100% and 150%, 900 and 480 px; nothing cut
-    $exe = Get-ChildItem -LiteralPath (Join-Path $root 'app\bin') -Recurse -Filter 'FanCurveApp.exe' -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 1
-    if (-not $exe) { $fails.Add('app: FanCurveApp.exe not built (dotnet build app -c Release)') } else {
+    $exe = Get-AppExe $root
+    if (-not $exe) { $fails.Add('app: FanCurveApp.exe is not there and could not be built') } else {
         $w1 = [ordered]@{ id = 'fan-wear:CPU Optional Fan'; kind = 'fan-wear'; target = 'CPU Optional Fan'; message = 'CPU Optional Fan spins 12% slower than it used to at the same speed setting: check it for dust or a worn bearing.'; since = '2026-12-14T08:04:00'; level = 'warn' }
         $w2 = [ordered]@{ id = 'thermal:cpu'; kind = 'thermal'; target = 'cpu'; message = 'The CPU runs 6.2 C hotter than it used to at the same power, fan trim and room temp: check the cooler mount, the thermal paste and the radiator for dust.'; since = '2026-12-14T03:00:00'; level = 'warn' }
         $cases = @(@('none', @(), 4850, 5050, '4850 MHz avg, 5050 max'), @('one', @($w1), 4850, $null, '4850 MHz avg'), @('two', @($w1, $w2), 4790, 5025, '4790 MHz avg, 5025 max'), @('noclock', @(), $null, $null, ''))
