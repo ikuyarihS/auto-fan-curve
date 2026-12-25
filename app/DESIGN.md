@@ -161,8 +161,9 @@ Owner 2026-12-11: see every fan and pump speed, set each header. Two dashboard c
 - Every temperature in the Rust app has its band colour (owner 2026-12-25: "every number related to temperature to have
   colors, everywhere"): numbers in texts, tooltips and boxes, the x ticks, the "now" label, the points and the line of a
   curve chart (cut at the band limits; it was the accent). A difference (hysteresis, shift, rise, "+ 4.0 °C") has none.
-  The value stands beside each colour, so colour is never alone (C-20). Room: cool to 30 °C, warm over it. A sensor
-  without limits of its own: warm from 60 °C, hot from 80 °C. A fan of two sources takes the limits of the one that
+  The value stands beside each colour, so colour is never alone (C-20). Bands (owner 2026-12-25): cool under 60 °C,
+  warm 60 to 75, hot from 75, for every sensor and in Paceline too; room: normal to 30 °C, warm over it; parts made to run
+  hotter: VRM and VSoC MOS 70 / 90, GPU memory junction and hot spot 80 / 95. A fan of two sources takes the limits of the one that
   is hotter now, so one reading never has two colours.
 - Temperatures card: every temp the script reads (temps.cell): CPU and GPU first (labelled "fan source"), then board,
   then every board, CPU and GPU sensor by its usual name (TempNames: VRM MOS, VSoC MOS, PCH, PCIe x16, ...; never a

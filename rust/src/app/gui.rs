@@ -81,6 +81,8 @@ enum Band {
     Warm,
     Hot,
 }
+/// warm from, hot from, in °C (owner 2026-12-25: "Bellow 60 is cool, 60-75 is warm, 75+ = hot")
+const TEMP: (f64, f64) = (60.0, 75.0);
 fn band(v: f64, warm: f64, hot: f64) -> Band {
     if v >= hot {
         Band::Hot
@@ -934,35 +936,16 @@ impl App {
     }
 
     // ---- readings ----
-    /// (warm from, hot from, words) of the CPU or GPU gauge
-    fn scale(&self, gpu: bool) -> Option<(f64, f64)> {
-        let c = &self.live.cfg;
-        if c.get("mode").text().trim().eq_ignore_ascii_case("target") {
-            let n = |k: &str, d: f64| c.get(k).dbl().filter(|_| !c.get(k).is_null()).unwrap_or(d);
-            let t = if gpu { n("gpuTargetC", 70.0) } else { n("cpuTargetC", 75.0) };
-            return Some((t - n("targetMarginC", 3.0).max(0.0), t + 0.001));
-        }
-        let cv = &self.was.curve;
-        if cv.len() < 2 {
-            return None;
-        }
-        let max = self.was.num("maxRpm");
-        let hot = cv.windows(2).find(|w| w[1].1 >= max - 50.0).map(|w| if w[1].1 > w[0].1 { w[0].0 + (w[1].0 - w[0].0) * ((max - 50.0 - w[0].1) / (w[1].1 - w[0].1)).clamp(0.0, 1.0) } else { w[1].0 }).unwrap_or(cv.last().map(|p| p.0).unwrap_or(85.0));
-        Some((cv[0].0, hot))
-    }
     fn reading_band(&self, key: &str, v: f64) -> Band {
         let k = key.to_lowercase();
-        if k == "cpu" || k.starts_with("cpu.") || k == "board.cpu" || k == "gpu" || k == "gpu.gpucore" {
-            return self.scale(k.starts_with("gpu")).map(|(w, h)| band(v, w, h)).unwrap_or(Band::None);
-        }
         if k == "room" {
             return if v > 30.0 { Band::Warm } else { Band::Cool };
         }
-        const T: [(&str, f64, f64); 9] = [("board.vrm", 70.0, 90.0), ("board.vsocmos", 70.0, 90.0), ("board.pch", 60.0, 75.0), ("board.chipset", 60.0, 75.0), ("board.pciex", 50.0, 70.0), ("board.m2", 50.0, 70.0), ("board", 45.0, 55.0), ("gpu.gpumemory", 80.0, 95.0), ("gpu.gpuhotspot", 80.0, 95.0)];
-        T.iter().find(|t| k == t.0 || (t.0 != "board" && k.starts_with(t.0)) || (t.0 == "board" && (k.starts_with("board.system") || k.starts_with("board.temperature")))).map(|t| band(v, t.1, t.2)).unwrap_or(
-            // a sensor without limits of its own; far out = no real reading
-            if (1.0..=115.0).contains(&v) { band(v, 60.0, 80.0) } else { Band::None },
-        )
+        // parts made to run hotter have limits of their own
+        const T: [(&str, f64, f64); 4] = [("board.vrm", 70.0, 90.0), ("board.vsocmos", 70.0, 90.0), ("gpu.gpumemory", 80.0, 95.0), ("gpu.gpuhotspot", 80.0, 95.0)];
+        let (w, h) = T.iter().find(|t| k.starts_with(t.0)).map(|t| (t.1, t.2)).unwrap_or(TEMP);
+        // far out = no real reading
+        if (1.0..=115.0).contains(&v) { band(v, w, h) } else { Band::None }
     }
     /// the band of what a fan or a curve follows: by the limits of the source that is the hotter one now (its
     /// temperature is the one shown); with no reading of them, the hottest band of all
@@ -1073,14 +1056,12 @@ impl App {
         type Card = (&'static str, &'static str, String, &'static str, f64, Band, String, Vec<String>, String);
         let mut v: Vec<Card> = vec![];
         for (g, n, t, is_gpu) in [(G_CPU, "CPU", cpu, false), (G_GPU, "GPU", gpu, true)] {
-            let s = self.scale(is_gpu);
-            let (w, h) = s.unwrap_or_default();
-            let b = t.filter(|_| s.is_some()).map(|t| band(t, w, h)).unwrap_or(Band::None);
+            let (w, h) = TEMP;
+            let b = t.map(|t| self.reading_band(if is_gpu { "gpu" } else { "cpu" }, t)).unwrap_or(Band::None);
             let cue = match b {
-                Band::Cool => format!("Cool, under {} °C", net::f1(w)),
-                Band::Warm => format!("Warm, {} to {} °C", net::f1(w), net::f1(h)),
-                Band::Hot => format!("Hot, {} °C or more", net::f1(h)),
-                Band::None if t.is_some() => "No curve to compare".into(),
+                Band::Cool => format!("Cool, under {} °C", net::g(w)),
+                Band::Warm => format!("Warm, {} to {} °C", net::g(w), net::g(h)),
+                Band::Hot => format!("Hot, {} °C or more", net::g(h)),
                 Band::None => "No reading".into(),
             };
             let mut more = vec![];
@@ -1115,7 +1096,7 @@ impl App {
         }
         if let Some((r, cap)) = self.live.room.clone() {
             let b = self.reading_band("room", r);
-            v.push((G_HOME, "Room (est.)", net::f1(r), "°C", (r - 10.0) / 30.0, b, if r > 30.0 { "Warm, over 30.0 °C" } else { "Normal, 30.0 °C or less" }.into(), vec![], cap));
+            v.push((G_HOME, "Room (est.)", net::f1(r), "°C", (r - 10.0) / 30.0, b, if r > 30.0 { "Warm, over 30 °C" } else { "Normal, 30 °C or less" }.into(), vec![], cap));
         }
         let full = ui.available_width();
         let gap = 8.0;
@@ -2887,19 +2868,20 @@ mod tests {
     #[test]
     fn a_fan_of_two_sources_takes_the_limits_of_the_hotter_one() {
         let mut p = Page::new("two", CFG, &[]);
-        let k = ["cpu".to_string(), "board".to_string()];
+        let k = ["cpu".to_string(), "gpu.gpuhotspot".to_string()];
         let mut at = |cpu: f64, board: f64| {
             let now = win::now().iso();
-            let s = format!(r#"{{"version":1,"at":"{now}","headers":[{{"name":"A"}}],"temps":[{{"key":"cpu","value":{cpu}}},{{"key":"board","value":{board}}}]}}"#);
+            let s = format!(r#"{{"version":1,"at":"{now}","headers":[{{"name":"A"}}],"temps":[{{"key":"cpu","value":{cpu}}},{{"key":"gpu.gpuhotspot","value":{board}}}]}}"#);
             std::fs::write(p.app.cfg.with_file_name("fan-status.json"), s).unwrap();
             p.app.live = Live::read(&p.app.cfg);
             assert!(p.app.live.status.is_some());
-            (p.app.hottest(&k, 60.0), p.app.reading_band("cpu", 60.0), p.app.reading_band("board", 60.0))
+            (p.app.hottest(&k, 60.0), p.app.reading_band("cpu", 60.0), p.app.reading_band("gpu.gpuhotspot", 60.0))
         };
         let (b, cpu, board) = at(60.0, 37.0);
         assert!(b == cpu && b != board);
         let (b, _, board) = at(40.0, 60.0);
         assert!(b == board);
+        assert!([59.9, 60.0, 74.9, 75.0].map(|t| p.app.reading_band("cpu", t)) == [Band::Cool, Band::Warm, Band::Warm, Band::Hot]);
     }
     const STATUS: &str = r#"{"version":1,"at":"2026-01-05T08:00:00","backend":"lhm","headers":[{"name":"System Fan #1","role":"case","enabled":true,"rpm":900,"pct":40,"mode":"software","source":["gpu","board"],"sourceTemp":55,"curve":[[35,35],[55,40],[75,100]],"minPct":35,"maxPct":100},{"name":"System Fan #4 / Pump","role":"pump","roleWhy":"config","rpm":3100,"mode":"readonly"}],"temps":[{"key":"cpu","name":"CPU","value":60}],"health":[]}"#;
 
