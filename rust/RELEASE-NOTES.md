@@ -3,7 +3,9 @@
 - Two programs of 1.2 and 4.7 MB; no .NET, no browser engine, no graphics driver. About 10 MB of private memory for all three processes with the window closed.
 - If the control loop crashes or hangs, a watcher hands the fans back to the board and starts it again. Helper programs end with it.
 
-**Fixed since 2.0.0:** after the PC's clock was set back (a time sync, a dual boot), `thermal-log.csv` got no new rows until the clock had caught up, and `fan-auto.json` was written only when something changed, not every 30 s. The time in "next try at" for a Razer laptop is right too.
+**New in 2.0.2:** each fan and pump in the Fans card is a round gauge: the arc is the percent set, the rpm is inside it.
+
+**Fixed in 2.0.1:** after the PC's clock was set back (a time sync, a dual boot), `thermal-log.csv` got no new rows until the clock had caught up, and `fan-auto.json` was written only when something changed, not every 30 s. The time in "next try at" for a Razer laptop is right too.
 
 **New on real hardware.** Every decision was compared with 1.x on recorded and made-up readings. It has driven real fans on one PC only, since 25 December 2026 (Gigabyte, ITE IT8689E, Ryzen 7 7800X3D, RTX 5070: a case fan, a CPU fan and a pump). Before that, in the shadow mode there, it found the same fan headers and read the same temperatures as 1.x within normal noise. It has not run on a Razer laptop yet. Start with the read-only shadow mode yourself: it reads, decides and logs next to your running 1.x and never writes a fan. The steps are in the README, "Try it beside 1.x".
 

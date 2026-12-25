@@ -417,6 +417,21 @@ fn temp_name(key: &str, name: &str) -> String {
         }
     }
 }
+/// the arc gauge (CP-31): a 270 degree track and the value arc over it
+fn dial(p: &egui::Painter, ctr: Pos2, frac: f64, track: Color32, col: Color32) {
+    let arc = |f: f64, col: Color32| {
+        let n = 48;
+        let pts: Vec<Pos2> = (0..=n).map(|i| {
+            let a = (135.0 + 270.0 * f * i as f64 / n as f64).to_radians() as f32;
+            ctr + vec2(a.cos(), a.sin()) * 33.0
+        }).collect();
+        p.add(Shape::line(pts, Stroke::new(6.0, col)));
+    };
+    arc(1.0, track);
+    if frac > 0.0 {
+        arc(frac.clamp(0.02, 1.0), col);
+    }
+}
 fn job(parts: &[(&str, FontId, Color32)]) -> LayoutJob {
     let mut j = LayoutJob::default();
     for (t, f, c) in parts {
@@ -899,18 +914,7 @@ impl App {
             p.rect(r, 4.0, c.gamma_multiply(if l.dark { 0.12 } else { 0.08 }), Stroke::new(1.0, c), StrokeKind::Inside);
         }
         let ctr = pos2(r.center().x, r.top() + 46.0);
-        let arc = |f: f64, col: Color32| {
-            let n = 48;
-            let pts: Vec<Pos2> = (0..=n).map(|i| {
-                let a = (135.0 + 270.0 * f * i as f64 / n as f64).to_radians() as f32;
-                ctr + vec2(a.cos(), a.sin()) * 33.0
-            }).collect();
-            p.add(Shape::line(pts, Stroke::new(6.0, col)));
-        };
-        arc(1.0, l.text.gamma_multiply(0.12));
-        if frac > 0.0 {
-            arc(frac.clamp(0.02, 1.0), c);
-        }
+        dial(&p, ctr, frac, l.text.gamma_multiply(0.12), c);
         // as large as fits inside the ring
         let mut sz = 18.0;
         let ga = loop {
@@ -1190,10 +1194,9 @@ impl App {
                 let (role, mode, name) = (h.get("role").text(), h.get("mode").text(), h.get("name").text());
                 let src: Vec<String> = h.get("source").items().iter().map(|s| s.text()).collect();
                 let w = ui.available_width();
-                let (r, resp) = ui.allocate_exact_size(vec2(w, 42.0), Sense::hover());
+                let (r, resp) = ui.allocate_exact_size(vec2(w, 78.0), Sense::hover());
                 let p = ui.painter();
-                let (cr, cp) = (if w < 420.0 { 74.0 } else { 112.0 }, if w < 420.0 { 60.0 } else { 100.0 });
-                let left = Rect::from_min_max(r.min, pos2(r.right() - cr - cp, r.bottom()));
+                let left = Rect::from_min_max(pos2(r.left(), r.center().y - 21.0), pos2(r.right() - 88.0, r.bottom()));
                 let line = |t: LayoutJob, y: f32| {
                     let mut t = t;
                     t.wrap.max_width = left.width();
@@ -1201,7 +1204,7 @@ impl App {
                     let g = p.layout_job(t);
                     p.galley(pos2(left.left(), y), g, l.text);
                 };
-                line(LayoutJob::simple_singleline(name.clone(), semi(14.0), l.text), r.top());
+                line(LayoutJob::simple_singleline(name.clone(), semi(14.0), l.text), left.top());
                 let f = FontId::proportional(13.0);
                 let words;
                 if role == "pump" {
@@ -1211,33 +1214,30 @@ impl App {
                         _ => "Pump, read only (never written)",
                     };
                     words = t.to_string();
-                    line(LayoutJob::simple_singleline(t.into(), f, l.dim), r.top() + 21.0);
+                    line(LayoutJob::simple_singleline(t.into(), f, l.dim), left.top() + 21.0);
                 } else {
-                    let s = format!("{}, {}", role_word(&role), self.source_word(&src));
+                    let s = format!("{}{}, {}", role_word(&role), if mode == "dry-run" { ", dry run" } else { "" }, self.source_word(&src));
                     let t = h.get("sourceTemp").num();
                     let b = t.map(|t| src.iter().map(|k| self.reading_band(k, t)).fold(Band::None, |a, b| if (b as u8) > (a as u8) { b } else { a })).unwrap_or(Band::None);
                     let tt = t.map(|t| format!(" {}{}", t1(t), if b == Band::None { String::new() } else { format!(", {b:?}").to_lowercase() })).unwrap_or_default();
                     words = format!("{s}{tt}");
-                    line(job(&[(&s, f.clone(), l.dim), (&tt, f, if b == Band::None { l.dim } else { l.band(b) })]), r.top() + 21.0);
+                    line(job(&[(&s, f.clone(), l.dim), (&tt, f, if b == Band::None { l.dim } else { l.band(b) })]), left.top() + 21.0);
                 }
                 let rpm = h.get("rpm").num().map(|r| net::rint(r).to_string());
-                let g = p.layout_job(job(&[(rpm.as_deref().unwrap_or("-"), semi(18.0), l.text), (" rpm", FontId::proportional(12.0), l.dim)]));
-                p.galley(pos2(r.right() - cp - 12.0 - g.size().x, r.center().y - g.size().y / 2.0), g, l.text);
                 let pct = h.get("pct").num().filter(|_| role != "pump" || mode == "fixed" || mode == "dry-run");
-                match pct {
-                    Some(v) => {
-                        let x0 = r.right() - cp;
-                        p.text(pos2(r.right(), r.center().y - 3.0), Align2::RIGHT_BOTTOM, format!("{}%{}", net::rint(v), if mode == "dry-run" { " (dry run)" } else { "" }), FontId::proportional(12.0), l.text);
-                        let bar = Rect::from_min_size(pos2(x0, r.center().y + 3.0), vec2(cp, 4.0));
-                        p.rect_filled(bar, 2.0, l.text.gamma_multiply(0.15));
-                        p.rect_filled(Rect::from_min_size(bar.min, vec2(cp * (v as f32 / 100.0).clamp(0.0, 1.0), 4.0)), 2.0, l.dim);
-                    }
-                    None => {
-                        p.text(pos2(r.right(), r.center().y), Align2::RIGHT_CENTER, if w < 420.0 { "Board" } else { "Board control" }, FontId::proportional(12.0), l.dim);
-                    }
-                }
+                // the arc = the percent set (of full speed), the rpm inside it, the percent in the gap under it
+                let ctr = pos2(r.right() - 38.0, r.center().y);
+                dial(p, ctr, pct.unwrap_or(0.0) / 100.0, l.text.gamma_multiply(0.12), l.dim);
+                p.text(ctr - vec2(0.0, 5.0), Align2::CENTER_CENTER, rpm.as_deref().unwrap_or("-"), semi(17.0), l.text);
+                p.text(ctr + vec2(0.0, 10.0), Align2::CENTER_CENTER, "rpm", FontId::proportional(10.0), l.dim);
+                let under = pct.map(|v| format!("{}%", net::rint(v))).unwrap_or("Board".into());
+                p.text(ctr + vec2(0.0, 29.0), Align2::CENTER_CENTER, &under, FontId::proportional(12.0), if pct.is_some() { l.text } else { l.dim });
+                let set = match pct {
+                    Some(v) => format!(", {}% set{}", net::rint(v), if mode == "dry-run" { " (dry run)" } else { "" }),
+                    None => ", speed set by the board".into(),
+                };
                 let note = h.get("note").text();
-                let t = format!("{name}: {words}{}{}. Role from {}.", rpm.map(|r| format!(", {r} rpm")).unwrap_or_default(), if note.is_empty() { String::new() } else { format!(". {note}") }, h.get("roleWhy").text());
+                let t = format!("{name}: {words}{}{set}{}. Role from {}.", rpm.map(|r| format!(", {r} rpm")).unwrap_or_default(), if note.is_empty() { String::new() } else { format!(". {note}") }, h.get("roleWhy").text());
                 resp.widget_info(|| WidgetInfo::labeled(Role::Label, true, &t));
                 resp.on_hover_text(t);
             }

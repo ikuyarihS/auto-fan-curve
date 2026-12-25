@@ -46,7 +46,7 @@ The code reads every token below from one place: `MainWindow.Tokens` in `app/Mai
 | tooltip.delay | WPF default (about 400ms) | Z-25 |
 | segmented.max | 360px wide (Quiet / Balanced / Cool, CP-28) | Z-10 |
 | fans.row | a 40px minimum row: name column (star), rpm column 112px, percent column 112px; 12px between rows, no dividers | G-1, T-3, SL-2 |
-| fans.bar | 4px percent bar, radius 2px: neutral fill (TextFillColorSecondaryBrush) on a subtle track (ControlStrokeColorDefaultBrush), no accent | C-2, SL-5 |
+| fans.bar | 1.x: 4px percent bar, radius 2px: neutral fill (TextFillColorSecondaryBrush) on a subtle track (ControlStrokeColorDefaultBrush), no accent | C-2, SL-5 |
 | temps.cell | 132px wide, value at text.stat over its label at text.dense, 8px across and 12px down between cells, no box | G-1, SL-2 |
 | header.chart | 220px tall per-header curve (v1.1.1), drawn by the Curve chart's own code (PlotCurve, one copy): 0 / 25 / 50 / 75 / 100 gridlines with a "%" unit title, x ticks every 10 °C with the source as the axis title ("CPU (°C)"), the curve 2.5px accent with numbered 12px points, the dashed "now N °C" line at the source temp (its label beside the line top, right else left; the left spot may start in the margin up to the y title, never slid next to a point number), the grey curve dot there (curvePct), the caution ring and dashed set line at the percent set labelled "N% set (N rpm actual)" and "curve N%"; v1.1.1: the set label sits next to its own line (on it, above or under it, anywhere along it), never at the end of a leader; only the curve label may take a leader, and a leader never crosses the curve nor runs up or down the now line; narrow: "N% set" and "curve N%" apart first, then merged, then "N% set" alone; the script's heldWhy under it in the why line's style | V-7, D-5 |
 | glyph.fans / glyph.temps | Segoe Fluent Icons U+EC4A / U+E9CA (the Fans card and panel section, the Temperatures card) | G-4 |
@@ -152,7 +152,9 @@ Owner 2026-12-11: see every fan and pump speed, set each header. Two dashboard c
   semibold) over its role and source temp in one secondary line ("Radiator, CPU 65.5 °C"; the pump: "Pump, read only
   (never written)"). Middle: the rpm at text.stat, tabular, with a smaller secondary "rpm". Right: the percent the
   script set (text.dense, tabular) over fans.bar; a header the script does not drive says "Board control" in secondary
-  text with no bar (status = text, never colour alone, C-20). Empty headers are one secondary line under the rows. A
+  text with no bar (status = text, never colour alone, C-20). The Rust app draws each row's speed as an arc gauge
+  instead (owner 2026-12-25; dial.stat, CP-31): the arc is the percent set, the rpm is inside it, the percent sits in
+  the gap under it ("Board" when the script does not drive the header); neutral arc, no accent. Empty headers are one secondary line under the rows. A
   status older than 30 s adds one line above the rows: "Last status at HH:mm:ss: the fan task is not running, these
   numbers are old." (announced politely, L-8). No accent anywhere on the card (C-2: Save keeps the one accent).
 - Temperatures card: every temp the script reads (temps.cell): CPU and GPU first (labelled "fan source"), then board,
