@@ -1833,8 +1833,11 @@ impl App {
         }
         self.card(ui, G_TEMPS, "Temperatures", |ui| {
             let l = &self.look;
-            let cols = ((ui.available_width() + 8.0) / 132.0).floor().max(1.0) as usize;
-            let w = ((ui.available_width() + 8.0) / cols as f32 - 8.0).min(150.0);
+            let full = ui.available_width();
+            // a column is as wide as the longest name, so no name is cut
+            let need = ts.iter().map(|t| ui.painter().layout_no_wrap(temp_name(&t.get("key").text(), &t.get("name").text()), FontId::proportional(13.0), l.dim).size().x.ceil() + 1.0).fold(124.0, f32::max).min(full);
+            let cols = ((full + 8.0) / (need + 8.0)).floor().max(1.0) as usize;
+            let w = ((full + 8.0) / cols as f32 - 8.0).min(need.max(150.0));
             for r in ts.chunks(cols) {
                 ui.horizontal(|ui| {
                     for t in r {
@@ -3316,7 +3319,7 @@ mod tests {
         assert!(b == board);
         assert!([59.9, 60.0, 74.9, 75.0].map(|t| p.app.reading_band("cpu", t)) == [Band::Cool, Band::Warm, Band::Warm, Band::Hot]);
     }
-    const STATUS: &str = r#"{"version":1,"at":"2026-01-05T08:00:00","backend":"lhm","headers":[{"name":"System Fan #1","role":"case","enabled":true,"rpm":900,"pct":40,"mode":"software","source":["gpu","board"],"sourceTemp":55,"curve":[[35,35],[55,40],[75,100]],"minPct":35,"maxPct":100},{"name":"System Fan #4 / Pump","role":"pump","roleWhy":"config","rpm":3100,"mode":"readonly"}],"temps":[{"key":"cpu","name":"CPU","value":60}],"health":[]}"#;
+    const STATUS: &str = r#"{"version":1,"at":"2026-01-05T08:00:00","backend":"lhm","headers":[{"name":"System Fan #1","role":"case","enabled":true,"rpm":900,"pct":40,"mode":"software","source":["gpu","board"],"sourceTemp":55,"curve":[[35,35],[55,40],[75,100]],"minPct":35,"maxPct":100},{"name":"System Fan #4 / Pump","role":"pump","roleWhy":"config","rpm":3100,"mode":"readonly"}],"temps":[{"key":"cpu","name":"CPU","value":60},{"key":"gpu.gpumemoryjunction","name":"NVIDIA GeForce RTX 5070 GPU Memory Junction","value":62},{"key":"gpu.gpuhotspot","name":"GPU Hot Spot","value":58},{"key":"board.system","name":"Board System","value":41}],"health":[]}"#;
 
     #[test]
     fn profile_buttons_pin_and_let_go() {
@@ -3694,6 +3697,32 @@ mod tests {
             p.frame(vec![]);
             let (a, b) = (p.at("Profile"), p.at("Fans"));
             assert_eq!((a.y - b.y).abs() < 1.0 && b.x > w / 2.0, side, "{w}: {a} {b}");
+        }
+    }
+    #[test]
+    fn no_sensor_name_is_cut_at_any_width() {
+        let mut p = Page::new("names", HDR, &[("fan-status.json", STATUS)]);
+        for w in (340..=1920).step_by(4) {
+            for _ in 0..2 {
+                let i = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(w as f32, 1500.0))), ..Default::default() };
+                let app = &mut p.app;
+                let o = p.ctx.run_ui(i, |ui| app.ui(ui));
+                o.shapes.iter().for_each(|s| whole(&s.shape, w as f32));
+            }
+        }
+    }
+    #[test]
+    fn the_last_row_of_cards_fills_the_width() {
+        let cfg = CFG.replace("\"ambientEnabled\":  true", "\"ambientEnabled\": false");
+        assert_ne!(cfg, CFG);
+        for w in [340.0, 400.0, 480.0, 640.0] {
+            let mut p = Page::new("last-row", &cfg, &[]);
+            p.w = w;
+            // CPU, GPU and fan: three cards in two columns
+            p.frame(vec![]);
+            p.frame(vec![]);
+            let right = p.nodes.iter().find(|n| n.0.starts_with("Fan -")).unwrap().1.right();
+            assert!(right > w - 40.0, "{w}: {right}");
         }
     }
     // four tests, so they run side by side
