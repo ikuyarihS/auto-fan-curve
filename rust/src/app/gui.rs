@@ -1207,6 +1207,8 @@ impl App {
                 line(LayoutJob::simple_singleline(name.clone(), semi(14.0), l.text), left.top());
                 let f = FontId::proportional(13.0);
                 let words;
+                // hot, warm or cool: the temperature this fan follows; none for a pump
+                let mut b = Band::None;
                 if role == "pump" {
                     let t = match mode.as_str() {
                         "fixed" => "Pump, held at a fixed speed (pumpFixedPct)",
@@ -1218,7 +1220,7 @@ impl App {
                 } else {
                     let s = format!("{}{}, {}", role_word(&role), if mode == "dry-run" { ", dry run" } else { "" }, self.source_word(&src));
                     let t = h.get("sourceTemp").num();
-                    let b = t.map(|t| src.iter().map(|k| self.reading_band(k, t)).fold(Band::None, |a, b| if (b as u8) > (a as u8) { b } else { a })).unwrap_or(Band::None);
+                    b = t.map(|t| src.iter().map(|k| self.reading_band(k, t)).fold(Band::None, |a, b| if (b as u8) > (a as u8) { b } else { a })).unwrap_or(Band::None);
                     let tt = t.map(|t| format!(" {}{}", t1(t), if b == Band::None { String::new() } else { format!(", {b:?}").to_lowercase() })).unwrap_or_default();
                     words = format!("{s}{tt}");
                     line(job(&[(&s, f.clone(), l.dim), (&tt, f, if b == Band::None { l.dim } else { l.band(b) })]), left.top() + 21.0);
@@ -1227,11 +1229,11 @@ impl App {
                 let pct = h.get("pct").num().filter(|_| role != "pump" || mode == "fixed" || mode == "dry-run");
                 // the arc = the percent set (of full speed), the rpm inside it, the percent in the gap under it
                 let ctr = pos2(r.right() - 38.0, r.center().y);
-                dial(p, ctr, pct.unwrap_or(0.0) / 100.0, l.text.gamma_multiply(0.12), l.dim);
-                p.text(ctr - vec2(0.0, 5.0), Align2::CENTER_CENTER, rpm.as_deref().unwrap_or("-"), semi(17.0), l.text);
+                dial(p, ctr, pct.unwrap_or(0.0) / 100.0, l.text.gamma_multiply(0.12), if b == Band::None { l.dim } else { l.band(b) });
+                p.text(ctr - vec2(0.0, 5.0), Align2::CENTER_CENTER, rpm.as_deref().unwrap_or("-"), semi(17.0), l.band(b));
                 p.text(ctr + vec2(0.0, 10.0), Align2::CENTER_CENTER, "rpm", FontId::proportional(10.0), l.dim);
                 let under = pct.map(|v| format!("{}%", net::rint(v))).unwrap_or("Board".into());
-                p.text(ctr + vec2(0.0, 29.0), Align2::CENTER_CENTER, &under, FontId::proportional(12.0), if pct.is_some() { l.text } else { l.dim });
+                p.text(ctr + vec2(0.0, 29.0), Align2::CENTER_CENTER, &under, FontId::proportional(12.0), if pct.is_some() { l.band(b) } else { l.dim });
                 let set = match pct {
                     Some(v) => format!(", {}% set{}", net::rint(v), if mode == "dry-run" { " (dry run)" } else { "" }),
                     None => ", speed set by the board".into(),

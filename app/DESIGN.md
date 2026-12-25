@@ -154,7 +154,8 @@ Owner 2026-12-11: see every fan and pump speed, set each header. Two dashboard c
   script set (text.dense, tabular) over fans.bar; a header the script does not drive says "Board control" in secondary
   text with no bar (status = text, never colour alone, C-20). The Rust app draws each row's speed as an arc gauge
   instead (owner 2026-12-25; dial.stat, CP-31): the arc is the percent set, the rpm is inside it, the percent sits in
-  the gap under it ("Board" when the script does not drive the header); neutral arc, no accent. Empty headers are one secondary line under the rows. A
+  the gap under it ("Board" when the script does not drive the header); arc, rpm and percent take the band colour of the temperature the fan follows (owner 2026-12-25; the word
+  "cool", "warm" or "hot" stands in the row, C-20), a pump and a fan without a known band stay neutral. Empty headers are one secondary line under the rows. A
   status older than 30 s adds one line above the rows: "Last status at HH:mm:ss: the fan task is not running, these
   numbers are old." (announced politely, L-8). No accent anywhere on the card (C-2: Save keeps the one accent).
 - Temperatures card: every temp the script reads (temps.cell): CPU and GPU first (labelled "fan source"), then board,
