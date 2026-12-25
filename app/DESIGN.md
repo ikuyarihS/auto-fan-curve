@@ -135,7 +135,8 @@ table: in the column header), never beside the box, so every row stays 40px and 
   always agree; a curve that asks for the max speed while cool shows "Max fan" in the cool colour.
 - Rust app, widths (`WIDE`, `PAIR` in `rust/src/app/gui.rs`): a stat card of 212 or more has its words beside the dial, a
   narrower one below it and without "Keep under" (the Profile card has that number); a line that does not fit uses fewer
-  words (`shorter`); a shorter last row of wide cards fills the width. From 860 of content width Profile stands beside
+  words (`shorter`); a shorter last row of cards fills the width. No text of the dashboard is cut (unit test): the line
+  under a fan's name takes two rows, and "Keep CPU under" stands above its box where one row is too short. From 860 of content width Profile stands beside
   Fans (one curve for all fans: beside the curve), both of one height. Nothing may run out of the window at the right at
   340 to 2000 (unit test).
 - Stat cards, even grid: columns = min(5, floor(width / card.min)), rows = ceil(5 / columns), then columns =

@@ -5,7 +5,7 @@
 
 **New in 2.0.5:** the window uses its space at every width from 340 up. The reading cards have their words beside the gauge from 212 points per card, a long line gets shorter words instead of being cut, and from about 900 points the Profile card stands beside the Fans card (on a laptop beside the fan curve).
 
-**Fixed in 2.0.5:** a page in Settings could run into the right edge of the window: with a long choice in a list ("Hotter of GPU and board") at any width, and with the table of curve points in the narrowest window.
+**Fixed in 2.0.5:** a page in Settings could run into the right edge of the window: with a long choice in a list ("Hotter of GPU and board") at any width, and with the table of curve points in the narrowest window. The dashboard at 340 to 420 is whole too: no cut line under a fan, and the - and + of "Keep CPU under" stay beside their box.
 
 **New in 2.0.4:** the speeds beside a fan curve have colours too: each has the colour of the curve where it asks for that speed. The fan gauge of a laptop follows the same rule, so 2900 rpm is no longer orange while the curve is still blue there.
 

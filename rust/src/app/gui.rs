@@ -1333,7 +1333,7 @@ impl App {
         }
         for r in v.chunks(cols) {
             // a shorter last row fills the width too
-            let w = if w >= WIDE { (full - gap * (r.len() - 1) as f32) / r.len() as f32 } else { w };
+            let w = (full - gap * (r.len() - 1) as f32) / r.len() as f32;
             let more = r.iter().map(|c| c.7.len()).max().unwrap_or(0) as f32;
             let h = if w >= WIDE { 92.0 } else { 130.0 + 17.0 * more };
             ui.horizontal(|ui| {
@@ -1399,6 +1399,10 @@ impl App {
             Frame::NONE.fill(look.control).corner_radius(6).inner_margin(Margin::same(3)).show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing.x = 2.0;
+                    // the five built-in buttons stay in one row in the narrowest window
+                    if ui.available_width() < 304.0 {
+                        ui.spacing_mut().button_padding.x = 8.0;
+                    }
                     for (i, n) in std::iter::once("Auto".to_string()).chain(names.iter().cloned()).enumerate() {
                         let on = if i == 0 { pinned.is_none() } else { pinned.as_ref() == Some(&n) };
                         let f = if on { semi(14.0) } else { FontId::proportional(14.0) };
@@ -1410,13 +1414,22 @@ impl App {
                     }
                 });
             });
+            // where the name, the box with its two buttons and the short words do not fit in one row, the name has its own
+            let wide = |ui: &Ui, t: &str, f: FontId| ui.painter().layout_no_wrap(t.into(), f, look.text).size().x;
+            let (name, body) = (RichText::new("Keep CPU under").font(semi(14.0)).color(look.text), TextStyle::Body.resolve(ui.style()));
+            let one = wide(ui, "Keep CPU under", semi(14.0)) + 164.0 + wide(ui, &format!("in {active}"), body.clone()) + 4.0 * ui.spacing().item_spacing.x;
+            let one = one <= ui.available_width();
+            if !one {
+                ui.label(name.clone());
+            }
             ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new("Keep CPU under").font(semi(14.0)).color(look.text));
+                if one {
+                    ui.label(name);
+                }
                 tch = this.number(ui, "target", "Keep CPU under, degrees", &mut tv, 40.0, 95.0, 1.0, true);
                 // the short words where the long ones would break in two
                 let long = format!("in the {active} profile");
-                let need = ui.painter().layout_no_wrap(long.clone(), TextStyle::Body.resolve(ui.style()), look.text).size().x;
-                let t = if need <= ui.available_size_before_wrap().x { long } else { format!("in {active}") };
+                let t = if wide(ui, &long, body) <= ui.available_size_before_wrap().x { long } else { format!("in {active}") };
                 ui.label(RichText::new(t).color(look.text));
                 save_now = ui.input(|i| i.key_pressed(Key::Enter));
             });
@@ -1523,14 +1536,17 @@ impl App {
                 let (r, resp) = ui.allocate_exact_size(vec2(w, 78.0), Sense::hover());
                 let p = ui.painter();
                 let left = Rect::from_min_max(pos2(r.left(), r.center().y - 21.0), pos2(r.right() - 88.0, r.bottom()));
-                let line = |t: LayoutJob, y: f32| {
-                    let mut t = t;
+                // the name, then one line under it, or two where the window is narrow
+                let lines = |mut t: LayoutJob| {
                     t.wrap.max_width = left.width();
-                    t.wrap.max_rows = 1;
+                    t.wrap.max_rows = 2;
                     let g = p.layout_job(t);
-                    p.galley(pos2(left.left(), y), g, l.text);
+                    let top = left.top() - if g.rows.len() > 1 { 8.0 } else { 0.0 };
+                    let mut n = LayoutJob::simple_singleline(name.clone(), semi(14.0), l.text);
+                    n.wrap = egui::text::TextWrapping::truncate_at_width(left.width());
+                    p.galley(pos2(left.left(), top), p.layout_job(n), l.text);
+                    p.galley(pos2(left.left(), top + 21.0), g, l.text);
                 };
-                line(LayoutJob::simple_singleline(name.clone(), semi(14.0), l.text), left.top());
                 let f = FontId::proportional(13.0);
                 let words;
                 // hot, warm or cool: the temperature this fan follows; none for a pump
@@ -1542,14 +1558,15 @@ impl App {
                         _ => "Pump, read only (never written)",
                     };
                     words = t.to_string();
-                    line(LayoutJob::simple_singleline(t.into(), f, l.dim), left.top() + 21.0);
+                    lines(job(&[(t, f, l.dim)]));
                 } else {
                     let s = format!("{}{}, {}", role_word(&role), if mode == "dry-run" { ", dry run" } else { "" }, self.source_word(&src));
                     let t = h.get("sourceTemp").num();
                     b = t.map(|t| self.hottest(&Self::follows(h), t)).unwrap_or(Band::None);
                     let tt = t.map(|t| format!(" {}{}", t1(t), if b == Band::None { String::new() } else { format!(", {b:?}").to_lowercase() })).unwrap_or_default();
                     words = format!("{s}{tt}");
-                    line(job(&[(&s, f.clone(), l.dim), (&tt, f, if b == Band::None { l.dim } else { l.band(b) })]), left.top() + 21.0);
+                    // a number and its unit stay in one row
+                    lines(job(&[(&s, f.clone(), l.dim), (&tt.replace(" °", "\u{a0}°"), f, if b == Band::None { l.dim } else { l.band(b) })]));
                 }
                 let rpm = h.get("rpm").num().map(|r| net::rint(r).to_string());
                 let pct = h.get("pct").num().filter(|_| role != "pump" || mode == "fixed" || mode == "dry-run");
@@ -1880,8 +1897,11 @@ impl App {
         let desk = self.per_header();
         if ui.available_width() >= PAIR {
             ui.scope(|ui| {
-                ui.spacing_mut().item_spacing.x = 12.0;
+                let gap = std::mem::replace(&mut ui.spacing_mut().item_spacing.x, 12.0);
                 ui.columns(2, |c| {
+                    for c in c.iter_mut() {
+                        c.spacing_mut().item_spacing.x = gap;
+                    }
                     let left = Layout::top_down(Align::LEFT);
                     self.pair.set(Some(0));
                     c[0].with_layout(left, |ui| self.profile_card(ui));
@@ -3693,6 +3713,25 @@ mod tests {
     fn every_page_draws_wide_light() {
         every_page_draws([880.0, 960.0, 1180.0, 2000.0], false);
     }
+    fn whole(s: &Shape, w: f32) {
+        match s {
+            Shape::Vec(v) => v.iter().for_each(|s| whole(s, w)),
+            Shape::Text(t) => assert!(!t.galley.elided, "{w}: cut: {}", t.galley.job.text),
+            _ => {}
+        }
+    }
+    #[test]
+    fn the_target_box_keeps_its_buttons_and_words_together() {
+        for w in (340..=480).step_by(10) {
+            let mut p = Page::new("target-row", HDR, &[("fan-status.json", STATUS)]);
+            p.w = w as f32;
+            p.frame(vec![]);
+            p.frame(vec![]);
+            let (less, more) = (p.at("Keep CPU under, degrees: less"), p.at("Keep CPU under, degrees: more"));
+            let words = p.nodes.iter().find(|n| n.0.starts_with("in ")).unwrap().1;
+            assert!((less.y - more.y).abs() < 2.0 && words.height() < 40.0 && (words.center().y - more.y).abs() < 4.0, "{w}: {less} {more} {words}");
+        }
+    }
     fn every_page_draws(widths: [f32; 4], dark: bool) {
         for w in widths {
             {
@@ -3711,6 +3750,10 @@ mod tests {
                             let i = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(w, 900.0))), ..Default::default() };
                             let app = &mut p.app;
                             let o = p.ctx.run_ui(i, |ui| app.ui(ui));
+                            // no text of the dashboard is cut
+                            if t.is_none() {
+                                o.shapes.iter().for_each(|s| whole(&s.shape, w));
+                            }
                             assert!(!p.ctx.tessellate(o.shapes, 1.0).is_empty());
                             // nothing runs into the margin at the right
                             for (_, n) in o.platform_output.accesskit_update.iter().flat_map(|u| &u.nodes) {
