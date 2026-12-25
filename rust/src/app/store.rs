@@ -240,39 +240,43 @@ const fn f(key: &'static str, label: &'static str, min: f64, max: f64, step: f64
 pub const CURVE: &str = "Curve";
 pub const TIMING: &str = "Smoothing and timing";
 pub const TARGET: &str = "Target mode";
-pub const BACKEND: &str = "Backend";
-pub const WATCH: &str = "CPU watch";
+pub const BACKEND: &str = "Keeping control";
+pub const WATCH: &str = "Who heats the CPU";
 pub const LEGACY: &str = "Older CPU sources";
+/// only the window reads these: no restart of the fan task
+pub const COLOURS: &str = "Temperature colours";
 /// labels, ranges and texts of app/ConfigStore.cs (Settings, Symptoms, ReactiveStore.Fields)
-pub const FIELDS: [Field; 29] = [
-    f("minRpm", "Min fan", 2000.0, 5000.0, 100.0, "rpm", CURVE, Some(2600.0), "idle too loud (lower it), idle too warm (raise it)"),
-    f("maxRpm", "Max fan", 2000.0, 5000.0, 100.0, "rpm", CURVE, Some(5000.0), "fan never reaches full speed: put the top curve point at maxRpm (razer: maxRpm 5000 is its top speed; lhm: maxRpm is the 100 % duty scale, so raising it lowers the duty for the same curve rpm)"),
-    f("fallbackRpm", "Fallback fan", 2000.0, 5000.0, 100.0, "rpm", CURVE, Some(4000.0), "too loud or too weak when sensors drop"),
-    f("riseC", "Rise", 1.0, 10.0, 1.0, "°C", "boostEnabled", Some(2.0), "boost fires too often (raise), load gets hot before the fan reacts (lower)"),
-    f("boostMinTempC", "Boost from", 40.0, 100.0, 1.0, "°C", "boostEnabled", Some(65.0), "boost noise at idle or light load (raise), warm load gets hot before the fan reacts (lower)"),
-    f("boostRpm", "Boost", 0.0, 3000.0, 100.0, "rpm", "boostEnabled", Some(400.0), "spikes reach the hot band (raise), boost too loud (lower)"),
-    f("boostHoldSec", "Hold", 0.0, 120.0, 1.0, "s", "boostEnabled", Some(15.0), "short bursts of noise (lower)"),
-    f("rampDownStep", "Step", 100.0, 1000.0, 100.0, "rpm", "rampDownEnabled", Some(100.0), "fan stays loud long after load (raise)"),
-    f("rampDownEverySec", "Every", 1.0, 120.0, 1.0, "s", "rampDownEnabled", Some(15.0), "slow to quiet down (lower), audible stepping (raise)"),
-    f("hysteresisC", "Hysteresis", 0.0, 10.0, 1.0, "°C", TIMING, Some(3.0), "fan hunting up and down around one temp (raise)"),
-    f("avgSamples", "Average of samples", 1.0, 10.0, 1.0, "", TIMING, Some(4.0), "fan follows every spike (raise), reacts late (lower)"),
-    f("intervalSec", "Poll every", 1.0, 30.0, 1.0, "s", TIMING, Some(3.0), "reacts too slowly (lower) or log too busy (raise)"),
-    f("cpuTargetC", "CPU target", 40.0, 100.0, 1.0, "°C", TARGET, Some(75.0), "CPU sits in the hot band (lower)"),
-    f("gpuTargetC", "GPU target", 40.0, 100.0, 1.0, "°C", TARGET, Some(70.0), "GPU sits in the hot band (lower)"),
-    f("targetMarginC", "Hold band under target", 0.0, 20.0, 0.5, "°C", TARGET, Some(3.0), "fan hunting in target mode (raise)"),
-    f("targetGainRpmPerC", "Step up per °C over", 0.0, 2000.0, 10.0, "rpm/°C", TARGET, Some(100.0), "overshoots the target under load (raise)"),
-    f("targetMaxStepRpm", "Largest step up", 100.0, 3000.0, 100.0, "rpm", TARGET, Some(400.0), "fan surges in big jumps (lower)"),
-    f("targetDownStepRpm", "Step down", 100.0, 3000.0, 100.0, "rpm", TARGET, Some(100.0), "slow to quiet after load (raise)"),
-    f("targetDownEverySec", "Step down at most every", 3.0, 120.0, 1.0, "s", TARGET, Some(15.0), "stepping down audible or hunting (raise)"),
-    f("roomTempC", "Room temp", 10.0, 40.0, 1.0, "°C", "ambientEnabled", Some(24.0), "floor wrong for your room in hot weather (set the temp your AC holds)"),
-    f("ambientBaseC", "Base", 15.0, 40.0, 1.0, "°C", "ambientEnabled", Some(25.0), "floor kicks in too early (raise)"),
-    f("ambientRpmPerC", "Per °C", 0.0, 500.0, 10.0, "rpm", "ambientEnabled", Some(100.0), "room heat makes idle too loud (lower) or too warm (raise)"),
-    f("ambientEverySec", "Fetch", 60.0, 3600.0, 60.0, "s", "ambientEnabled", Some(900.0), "none for the fan; network use"),
-    f("verifyEveryLoops", "Verify fan every", 1.0, 50.0, 1.0, "loops", BACKEND, Some(5.0), "another tool keeps taking the fan (lower)"),
-    f("cpuWatch.tempC", "CPU watch at temp", 50.0, 100.0, 1.0, "°C", WATCH, None, ""),
-    f("cpuWatch.loadPct", "CPU watch at load", 10.0, 100.0, 1.0, "%", WATCH, None, ""),
-    f("cpuWatch.top", "CPU watch logs top", 1.0, 20.0, 1.0, "processes", WATCH, None, ""),
-    f("cpuWatch.cooldownSec", "CPU watch cooldown", 10.0, 600.0, 10.0, "s", WATCH, None, ""),
+pub const FIELDS: [Field; 31] = [
+    f("minRpm", "Min fan", 2000.0, 5000.0, 100.0, "rpm", CURVE, Some(2600.0), "Too loud when idle: lower it. Too warm when idle: raise it."),
+    f("maxRpm", "Max fan", 2000.0, 5000.0, 100.0, "rpm", CURVE, Some(5000.0), "The fan's top speed (5000 on a Razer laptop). Give the last curve point this speed too."),
+    f("fallbackRpm", "Without a reading", 2000.0, 5000.0, 100.0, "rpm", CURVE, Some(4000.0), "The speed it runs at while no temperature can be read."),
+    f("riseC", "Rise", 1.0, 10.0, 1.0, "°C", "boostEnabled", Some(2.0), "A jump of this much starts the boost. It starts too often: raise it."),
+    f("boostMinTempC", "Boost from", 40.0, 100.0, 1.0, "°C", "boostEnabled", Some(65.0), "No boost under this temperature. Boosts at light work: raise it."),
+    f("boostRpm", "Boost", 0.0, 3000.0, 100.0, "rpm", "boostEnabled", Some(400.0), "How much faster it runs during a boost. Too loud: lower it."),
+    f("boostHoldSec", "Hold", 0.0, 120.0, 1.0, "s", "boostEnabled", Some(15.0), "How long a boost lasts."),
+    f("rampDownStep", "Step", 100.0, 1000.0, 100.0, "rpm", "rampDownEnabled", Some(100.0), "How much it slows each time. Stays loud long after work: raise it."),
+    f("rampDownEverySec", "Slow down every", 1.0, 120.0, 1.0, "s", "rampDownEnabled", Some(15.0), "How often it slows. You hear the steps: raise it."),
+    f("hysteresisC", "Drop before it slows", 0.0, 10.0, 1.0, "°C", TIMING, Some(3.0), "How far the temperature falls before the fan slows. Goes up and down all the time: raise it."),
+    f("avgSamples", "Readings to average", 1.0, 10.0, 1.0, "", TIMING, Some(4.0), "More = calmer, less = quicker to react."),
+    f("intervalSec", "Check every", 1.0, 30.0, 1.0, "s", TIMING, Some(3.0), "How often it reads the temperatures and sets the fans. Less = quicker to react."),
+    f("cpuTargetC", "CPU target", 40.0, 100.0, 1.0, "°C", TARGET, Some(75.0), "The fan speeds up while the CPU is over this."),
+    f("gpuTargetC", "GPU target", 40.0, 100.0, 1.0, "°C", TARGET, Some(70.0), "The fan speeds up while the graphics card is over this."),
+    f("targetMarginC", "Hold band under target", 0.0, 20.0, 0.5, "°C", TARGET, Some(3.0), "It holds its speed this far under the target. Goes up and down all the time: raise it."),
+    f("targetGainRpmPerC", "Step up per °C over", 0.0, 2000.0, 10.0, "rpm/°C", TARGET, Some(100.0), "How much faster per degree over the target. Gets too hot under work: raise it."),
+    f("targetMaxStepRpm", "Largest step up", 100.0, 3000.0, 100.0, "rpm", TARGET, Some(400.0), "The most it speeds up at a time."),
+    f("targetDownStepRpm", "Step down", 100.0, 3000.0, 100.0, "rpm", TARGET, Some(100.0), "How much it slows each time. Stays loud long after work: raise it."),
+    f("targetDownEverySec", "Step down at most every", 3.0, 120.0, 1.0, "s", TARGET, Some(15.0), "How often it slows. You hear the steps: raise it."),
+    f("roomTempC", "Room temp", 10.0, 40.0, 1.0, "°C", "ambientEnabled", Some(24.0), "The temperature your air conditioner holds."),
+    f("ambientBaseC", "Base", 15.0, 40.0, 1.0, "°C", "ambientEnabled", Some(25.0), "A room warmer than this raises the slowest speed."),
+    f("ambientRpmPerC", "Per °C", 0.0, 500.0, 10.0, "rpm", "ambientEnabled", Some(100.0), "How much faster per degree over that. Too loud when idle: lower it."),
+    f("ambientEverySec", "Ask every", 60.0, 3600.0, 60.0, "s", "ambientEnabled", Some(900.0), "How often it asks for the weather."),
+    f("verifyEveryLoops", "Set again every", 1.0, 50.0, 1.0, "checks", BACKEND, Some(5.0), "Another program keeps taking the fans: lower it."),
+    f("cpuWatch.tempC", "Log from", 50.0, 100.0, 1.0, "°C", WATCH, None, "At this CPU temperature it writes down the busiest programs (About shows them)."),
+    f("cpuWatch.loadPct", "Log from load", 10.0, 100.0, 1.0, "%", WATCH, None, "The same at this CPU load."),
+    f("cpuWatch.top", "How many programs", 1.0, 20.0, 1.0, "", WATCH, None, ""),
+    f("cpuWatch.cooldownSec", "Wait between entries", 10.0, 600.0, 10.0, "s", WATCH, None, ""),
+    f("tempWarmC", "Warm from", 30.0, 110.0, 1.0, "°C", COLOURS, Some(60.0), ""),
+    f("tempHotC", "Hot from", 30.0, 110.0, 1.0, "°C", COLOURS, Some(75.0), ""),
     f("hwinfoRestartHours", "Restart HWiNFO after", 1.0, 11.0, 1.0, "h", LEGACY, None, ""),
 ];
 pub const SWITCHES: [(&str, &str, &str); 3] = [

@@ -1,4 +1,4 @@
-//! The window: the dashboard and the Settings panel (app/DESIGN.md), a process of its own that exists only while it is
+//! The window: the dashboard and the Settings page (app/DESIGN.md), a process of its own that exists only while it is
 //! open. Everything it shows comes from the files the fan task writes; everything it changes goes through `store`.
 
 use super::raster::Raster;
@@ -81,8 +81,6 @@ enum Band {
     Warm,
     Hot,
 }
-/// warm from, hot from, in °C (owner 2026-12-25: "Bellow 60 is cool, 60-75 is warm, 75+ = hot")
-const TEMP: (f64, f64) = (60.0, 75.0);
 fn band(v: f64, warm: f64, hot: f64) -> Band {
     if v >= hot {
         Band::Hot
@@ -190,21 +188,19 @@ fn set_look(ctx: &Context, l: &Look) {
 // ---- what is on screen ----
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Tab {
-    Curve,
-    Fans,
+    General,
     Profiles,
-    Task,
-    Tuning,
-    Driver,
+    Fans,
+    Curve,
+    Advanced,
     About,
 }
-const TABS: [(Tab, &str, &str); 7] = [
-    (Tab::Curve, "Curve", G_CURVE),
-    (Tab::Fans, "Fans", G_FANS),
+const TABS: [(Tab, &str, &str); 6] = [
+    (Tab::General, "General", G_SETTINGS),
     (Tab::Profiles, "Profiles", G_PROFILES),
-    (Tab::Task, "Fan task", G_POWER),
-    (Tab::Tuning, "Tuning", G_TUNE),
-    (Tab::Driver, "Driver", G_CPU),
+    (Tab::Fans, "Fans", G_FANS),
+    (Tab::Curve, "Fan curve", G_CURVE),
+    (Tab::Advanced, "Advanced", G_TUNE),
     (Tab::About, "About", G_INFO),
 ];
 enum Msg {
@@ -289,7 +285,15 @@ impl Form {
             e.push((0, format!("Min fan {} rpm is above max fan {} rpm", net::g(a), net::g(b))));
         }
         e.extend(header_errors(&J::Arr(self.headers.clone())).into_iter().map(|x| (99, x)));
+        let (a, b) = self.limits();
+        if a >= b {
+            e.push((98, format!("Warm from {} °C must be under hot from {} °C", net::g(a), net::g(b))));
+        }
         e
+    }
+    /// warm from, hot from, in °C (standard: owner 2026-12-25, "Bellow 60 is cool, 60-75 is warm, 75+ = hot")
+    fn limits(&self) -> (f64, f64) {
+        (self.num("tempWarmC"), self.num("tempHotC"))
     }
     fn edits(&self, was: &Form) -> Vec<store::Edit> {
         let mut e = vec![];
@@ -351,11 +355,13 @@ pub struct App {
     // Settings > Profiles
     edit_name: String,
     edit_body: J,
+    body_was: J,
     edit_note: String,
     new_name: String,
     games: String,
     sw: (String, bool, String, f64, f64),
-    sw_note: String,
+    /// the switching settings as the file has them
+    sw_was: (String, (String, bool, String, f64, f64)),
     preset_name: String,
     preset_note: String,
     // location
@@ -493,6 +499,97 @@ fn job(parts: &[(&str, FontId, Color32)]) -> LayoutJob {
 fn box_info(on: bool, text: &str, name: &str) -> WidgetInfo {
     WidgetInfo { label: Some(name.into()), ..WidgetInfo::text_edit(on, text, text, "") }
 }
+/// "Min fan (rpm)" = ("Min fan", "rpm")
+fn split_unit(name: &str) -> (&str, &str) {
+    name.strip_suffix(')').and_then(|n| n.rsplit_once(" (")).unwrap_or((name, ""))
+}
+/// the width of every control at the right of a setting
+const CTL: f32 = 176.0;
+/// a group of settings: a heading, what it is about, its rows
+fn group<R>(l: &Look, ui: &mut Ui, title: &str, desc: impl Into<WidgetText>, f: impl FnOnce(&mut Ui) -> R) -> R {
+    let r = Frame::NONE.fill(l.card).corner_radius(8).inner_margin(Margin::symmetric(16, 14)).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.label(RichText::new(title).font(semi(16.0)).color(l.text));
+        let d: WidgetText = desc.into();
+        if !d.is_empty() {
+            ui.scope(|ui| {
+                ui.spacing_mut().item_spacing.y = 4.0;
+                ui.add(Label::new(d).wrap());
+            });
+        }
+        ui.add_space(4.0);
+        f(ui)
+    });
+    ui.add_space(8.0);
+    r.inner
+}
+/// one setting: its name and what it does at the left, its control at the right; under each other where it is narrow
+fn line<R>(l: &Look, ui: &mut Ui, label: &str, desc: impl Into<WidgetText>, f: impl FnOnce(&mut Ui) -> R) -> R {
+    let full = ui.available_width();
+    let side = full >= 400.0;
+    let w = if side { full - CTL - 24.0 } else { full };
+    let d: WidgetText = desc.into();
+    let a = WidgetText::from(RichText::new(label).color(l.text)).into_galley(ui, Some(TextWrapMode::Wrap), w, TextStyle::Body);
+    let b = (!d.is_empty()).then(|| d.into_galley(ui, Some(TextWrapMode::Wrap), w, TextStyle::Small));
+    let text = a.size().y + b.as_ref().map_or(0.0, |b| b.size().y + 2.0);
+    let h = if side { (text + 6.0).max(36.0) } else { text };
+    let words = |ui: &mut Ui| {
+        let (r, resp) = ui.allocate_exact_size(vec2(w, h), Sense::hover());
+        let say = format!("{label}{}", b.as_ref().map(|b| format!(". {}", b.text())).unwrap_or_default());
+        resp.widget_info(|| WidgetInfo::labeled(Role::Label, true, &say));
+        let y = r.center().y - text / 2.0;
+        let ay = a.size().y;
+        ui.painter().galley(pos2(r.left(), y), a, l.text);
+        if let Some(b) = b {
+            ui.painter().galley(pos2(r.left(), y + ay + 2.0), b, l.dim);
+        }
+    };
+    if side {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+            words(ui);
+            ui.add_space(24.0);
+            ui.allocate_ui_with_layout(vec2(CTL, h), Layout::left_to_right(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                f(ui)
+            })
+            .inner
+        })
+        .inner
+    } else {
+        words(ui);
+        let r = ui.horizontal(f).inner;
+        ui.add_space(4.0);
+        r
+    }
+}
+/// a setting that is on or off
+fn toggle_line(l: &Look, ui: &mut Ui, label: &str, desc: impl Into<WidgetText>, v: &mut bool, enabled: bool) -> bool {
+    let side = ui.available_width() >= 400.0;
+    line(l, ui, label, desc, |ui| {
+        if side {
+            ui.add_space(CTL - 44.0);
+        }
+        let (r, resp) = ui.allocate_exact_size(vec2(44.0, 24.0), if enabled { Sense::click() } else { Sense::hover() });
+        if resp.clicked() {
+            *v = !*v;
+        }
+        let dim = |c: Color32| if enabled { c } else { c.gamma_multiply(0.4) };
+        let (p, b) = (ui.painter(), r.shrink(2.0));
+        if *v {
+            p.rect_filled(b, 10.0, dim(l.accent));
+        } else {
+            p.rect(b, 10.0, if resp.hovered() { l.control } else { Color32::TRANSPARENT }, Stroke::new(1.0, dim(l.faint)), StrokeKind::Inside);
+        }
+        p.circle_filled(pos2(if *v { b.right() - 10.0 } else { b.left() + 10.0 }, b.center().y), 6.0, dim(if *v { l.on_accent } else { l.faint }));
+        if resp.has_focus() {
+            p.rect_stroke(r, 12.0, Stroke::new(1.0, l.text), StrokeKind::Inside);
+        }
+        let on = *v;
+        resp.widget_info(|| WidgetInfo::selected(Role::CheckBox, enabled, on, label));
+        resp.clicked()
+    })
+}
 fn glyph_text(g: &str, t: &str, c: Color32, size: f32) -> LayoutJob {
     let mut j = LayoutJob::default();
     j.append(g, 0.0, TextFormat { font_id: icon(size + 1.0), color: c, valign: Align::Center, ..Default::default() });
@@ -535,7 +632,7 @@ impl App {
             busy: false,
             jobs: vec![],
             open: false,
-            tab: Tab::Curve,
+            tab: Tab::General,
             form: Form::default(),
             was: Form::default(),
             load_error: String::new(),
@@ -546,11 +643,12 @@ impl App {
             target_note: String::new(),
             edit_name: String::new(),
             edit_body: J::Null,
+            body_was: J::Null,
             edit_note: String::new(),
             new_name: String::new(),
             games: String::new(),
             sw: Default::default(),
-            sw_note: String::new(),
+            sw_was: Default::default(),
             preset_name: String::new(),
             preset_note: String::new(),
             city: String::new(),
@@ -569,9 +667,6 @@ impl App {
             cfg,
         };
         a.load();
-        if a.live.status.is_some() {
-            a.tab = Tab::Fans;
-        }
         a
     }
     /// the form from the file; unsaved edits are gone
@@ -606,11 +701,13 @@ impl App {
         let p = &self.live.profiles;
         let ap = r.as_ref().and_then(|r| p.find(&r.get("profile").text())).map(|e| e.name.clone()).unwrap_or("Game".into());
         self.sw = (p.default.clone(), p.auto_on, ap, r.as_ref().map(|r| r.get("gpuLoadPct").num().unwrap_or(0.0)).unwrap_or(85.0), c.get("autoProfile").get("holdSec").num().unwrap_or(60.0));
+        self.sw_was = (self.games.clone(), self.sw.clone());
     }
     fn pick_edit(&mut self, n: &str) {
         if let Some(e) = self.live.profiles.find(n) {
             self.edit_name = e.name.clone();
             self.edit_body = e.body.clone();
+            self.body_was = e.body.clone();
             self.edit_note = if !e.built_in { "Your own profile.".into() } else if e.edited { "Built in, with your edits.".into() } else { "Built in, no edits to reset.".into() };
         }
     }
@@ -762,7 +859,7 @@ impl App {
     fn box_of(&self, key: &str) -> Option<Vec<String>> {
         let of = |k: &str| Some(vec![k.to_string()]);
         match key.strip_prefix('p').unwrap_or(key) {
-            "target" | "cpuTargetC" | "boostMinTempC" | "cpuWatch.tempC" => of("cpu"),
+            "target" | "cpuTargetC" | "boostMinTempC" | "cpuWatch.tempC" | "tempWarmC" | "tempHotC" => of("cpu"),
             "gpuTargetC" => of("gpu"),
             "boardTargetC" => of("board"),
             "roomTempC" | "ambientBaseC" => of("room"),
@@ -803,6 +900,8 @@ impl App {
         let ink = self.look.band(self.box_of(key).map(|k| self.hottest(&k, *v)).unwrap_or(Band::None));
         // the one box of the dashboard has its buttons on both sides
         let big_box = key == "target";
+        // the unit stands behind the value: "Min fan (rpm)"; the two boxes of a curve point are smaller
+        let (unit, table) = (split_unit(name).1, name.starts_with("Point "));
         let step_button = |ui: &mut Ui, g: &str, d: f64, n: &str| {
             let b = Button::new(RichText::new(g).font(icon(if big_box { 16.0 } else { 12.0 })).color(if big_box { self.look.text } else { self.look.dim })).fill(Color32::TRANSPARENT);
             let b = ui.add(if big_box { b.min_size(vec2(32.0, 32.0)).stroke(Stroke::new(1.0, self.look.faint)) } else { b.stroke(Stroke::NONE).min_size(vec2(28.0, 30.0)) });
@@ -818,15 +917,15 @@ impl App {
             pressed += step_button(ui, G_MINUS, -1.0, "less");
         }
         Frame::NONE.fill(self.look.control).corner_radius(4).stroke(Stroke::new(1.0, if bad { self.look.error } else { self.look.edge })).show(ui, |ui| {
-            ui.set_width(if big_box { 78.0 } else { 118.0 });
+            ui.set_width(if big_box { 78.0 } else if table { 114.0 } else { CTL - 2.0 });
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 0.0;
                 ui.spacing_mut().button_padding = vec2(4.0, 4.0);
                 ui.add_enabled_ui(enabled, |ui| {
-                    let r = ui.add(TextEdit::singleline(&mut text).id(id).text_color(ink).desired_width(54.0).align(Align2::RIGHT_CENTER).frame(Frame::NONE).margin(Margin::symmetric(4, 6)));
+                    let mut by = if big_box { 0.0 } else { step_button(ui, G_MINUS, -1.0, "less") };
+                    let r = ui.add(TextEdit::singleline(&mut text).id(id).text_color(ink).desired_width(if table { 50.0 } else { 54.0 }).align(if table { Align2::CENTER_CENTER } else { Align2::RIGHT_CENTER }).frame(Frame::NONE).margin(Margin::symmetric(4, 6)));
                     r.widget_info(|| box_info(enabled, &text, name));
                     let big = if ui.input(|i| i.modifiers.shift) { 5.0 } else { 1.0 };
-                    let mut by = 0.0;
                     if r.has_focus() {
                         let n = |k| ui.input(|i| i.num_presses(k)) as f64;
                         by += n(Key::ArrowUp) - n(Key::ArrowDown) + 5.0 * (n(Key::PageUp) - n(Key::PageDown));
@@ -849,9 +948,14 @@ impl App {
                         ui.add_space(4.0);
                         ui.label(RichText::new("°C").color(ink));
                     } else {
-                        for (g, d, n) in [(G_MINUS, -1.0, "less"), (G_ADD, 1.0, "more")] {
-                            by += step_button(ui, g, d, n);
+                        if !table {
+                            ui.allocate_ui_with_layout(vec2(CTL - 2.0 - 56.0 - 62.0, 30.0), Layout::left_to_right(Align::Center), |ui| {
+                                ui.set_min_width(CTL - 2.0 - 56.0 - 62.0);
+                                ui.add_space(if unit == "%" { 0.0 } else { 3.0 });
+                                ui.label(RichText::new(unit).color(if ink == self.look.text { self.look.dim } else { ink }).size(13.0));
+                            });
                         }
+                        by += step_button(ui, G_ADD, 1.0, "more");
                     }
                     if by != 0.0 {
                         // onto the step grid, then on
@@ -879,29 +983,12 @@ impl App {
         }
         *v != was
     }
-    /// the name in front of a control, one width per column
-    fn name(&self, ui: &mut Ui, label: &str, w: f32) {
-        ui.allocate_ui_with_layout(vec2(w, 32.0), Layout::left_to_right(Align::Center), |ui| {
-            ui.set_min_width(w);
-            ui.add(Label::new(RichText::new(label).color(self.look.text)).wrap());
-        });
-    }
-    fn row(&self, ui: &mut Ui, label: &str, w: f32, f: impl FnOnce(&mut Ui)) {
-        ui.horizontal(|ui| {
-            self.name(ui, label, w);
-            f(ui);
-        });
-    }
-    fn hint(&self, ui: &mut Ui, w: f32, t: &str) {
-        ui.scope(|ui| {
-            ui.spacing_mut().interact_size.y = 12.0;
-            ui.spacing_mut().item_spacing.y = 4.0;
-            ui.add_space(-4.0);
-            ui.horizontal(|ui| {
-                ui.add_space(w);
-                ui.add(Label::new(self.small(t)).wrap());
-            });
-        });
+    /// one setting that is a number: `name` carries its unit, "Min fan (rpm)"
+    #[allow(clippy::too_many_arguments)]
+    fn num_line(&mut self, ui: &mut Ui, key: &str, name: &str, desc: &str, v: &mut f64, lo: f64, hi: f64, step: f64, on: bool) -> bool {
+        let l = self.look;
+        let d = self.small(desc);
+        line(&l, ui, split_unit(name).0, d, |ui| self.number(ui, key, name, v, lo, hi, step, on))
     }
     fn check(&self, ui: &mut Ui, v: &mut bool, t: &str) -> bool {
         let l = self.look;
@@ -943,7 +1030,7 @@ impl App {
         }
         // parts made to run hotter have limits of their own
         const T: [(&str, f64, f64); 4] = [("board.vrm", 70.0, 90.0), ("board.vsocmos", 70.0, 90.0), ("gpu.gpumemory", 80.0, 95.0), ("gpu.gpuhotspot", 80.0, 95.0)];
-        let (w, h) = T.iter().find(|t| k.starts_with(t.0)).map(|t| (t.1, t.2)).unwrap_or(TEMP);
+        let (w, h) = T.iter().find(|t| k.starts_with(t.0)).map(|t| (t.1, t.2)).unwrap_or(self.form.limits());
         // far out = no real reading
         if (1.0..=115.0).contains(&v) { band(v, w, h) } else { Band::None }
     }
@@ -981,6 +1068,11 @@ impl App {
     }
     fn per_header(&self) -> bool {
         self.live.status.is_some()
+    }
+    /// the fan task drives each board header by its own curve here (it leaves fan-status.json behind, also while it is
+    /// off); a laptop has one curve, and headers copied from the example file drive nothing there
+    fn own_curves(&self) -> bool {
+        self.per_header() || !self.form.headers.is_empty() && self.cfg.with_file_name("fan-status.json").exists()
     }
     fn fan_now(&self) -> (Option<f64>, Option<f64>, Option<f64>) {
         // the fan task's own files first, the log's last poll line else
@@ -1056,7 +1148,7 @@ impl App {
         type Card = (&'static str, &'static str, String, &'static str, f64, Band, String, Vec<String>, String);
         let mut v: Vec<Card> = vec![];
         for (g, n, t, is_gpu) in [(G_CPU, "CPU", cpu, false), (G_GPU, "GPU", gpu, true)] {
-            let (w, h) = TEMP;
+            let (w, h) = self.form.limits();
             let b = t.map(|t| self.reading_band(if is_gpu { "gpu" } else { "cpu" }, t)).unwrap_or(Band::None);
             let cue = match b {
                 Band::Cool => format!("Cool, under {} °C", net::g(w)),
@@ -1254,6 +1346,7 @@ impl App {
         self.live = Live::read(&self.cfg);
         if n.eq_ignore_ascii_case(&self.edit_name) {
             self.edit_body.set("cpuTargetC", v.into());
+            self.body_was.set("cpuTargetC", v.into());
         }
     }
     fn learn_lines(&self) -> Vec<String> {
@@ -1538,7 +1631,7 @@ impl App {
                 ui.label(RichText::new(G_CURVE).font(icon(16.0)).color(look.text));
                 ui.label(RichText::new("Fan curve").font(semi(18.0)).color(look.text));
             });
-            ui.add(Label::new(self.dim("Drag a point to move it, double-click to add one, right-click to remove one. Settings, Curve has the numbers.")).wrap());
+            ui.add(Label::new(self.dim("Drag a point to move it, double-click to add one, right-click to remove one. Settings, Fan curve has the numbers.")).wrap());
             let (a, b) = ((lo / 500.0).floor() * 500.0, (hi / 500.0).ceil() * 500.0);
             let n = ((b - a) / 500.0) as usize;
             let st = if n > 8 { 1000.0 } else { 500.0 };
@@ -1633,7 +1726,7 @@ impl App {
                 }
             });
         });
-        for t in [self.load_error.clone(), if self.open { String::new() } else { self.status.clone() }] {
+        for t in [self.load_error.clone(), if self.bar_height() > 0.0 { String::new() } else { self.status.clone() }] {
             if !t.is_empty() {
                 ui.add(Label::new(self.tint(&t, l.dim, 14.0)).wrap());
             }
@@ -1647,25 +1740,70 @@ impl App {
         self.temps_card(ui);
     }
 
-    // ---- the Settings panel ----
-    fn field(&mut self, ui: &mut Ui, f: &'static Field, w: f32) {
+    // ---- the Settings page ----
+    fn field(&mut self, ui: &mut Ui, f: &'static Field) {
         let Some(i) = self.form.nums.iter().position(|x| x.0 == f.key) else { return };
-        let label = if f.unit.is_empty() || f.unit == "rpm/°C" { f.label.to_string() } else { format!("{} ({})", f.label, f.unit) };
+        let name = if f.unit.is_empty() { f.label.to_string() } else { format!("{} ({})", f.label, f.unit) };
+        let desc = f.tip;
         let mut v = self.form.nums[i].1;
-        let me = std::cell::RefCell::new(&mut *self);
-        let r = ui.horizontal(|ui| {
-            me.borrow().name(ui, &label, w);
-            me.borrow_mut().number(ui, f.key, &label, &mut v, f.min, f.max, f.step, true)
-        });
-        let tip = format!("{}{} to {}{}", if f.tip.is_empty() { String::new() } else { format!("Fixes: {}\n", f.tip) }, net::g(f.min), net::g(f.max), if f.unit.is_empty() { String::new() } else { format!(" {}", f.unit) });
-        // the limits of a difference (rise, hysteresis, hold band) stay plain
-        match self.box_of(f.key) {
-            Some(k) => r.response.on_hover_text(self.tint_of(&k, &tip, self.look.text, 13.0)),
-            None => r.response.on_hover_text(tip),
-        };
-        if r.inner {
+        if self.num_line(ui, f.key, &name, desc, &mut v, f.min, f.max, f.step, true) {
             self.form.nums[i].1 = v;
         }
+    }
+    /// something here is not in the file yet
+    fn dirty(&self) -> bool {
+        self.form != self.was || (&self.games, &self.sw) != (&self.sw_was.0, &self.sw_was.1) || self.edit_body != self.body_was
+    }
+    fn bar_height(&self) -> f32 {
+        if self.dirty() || !self.bad.is_empty() || self.open && !self.status.is_empty() { 52.0 } else { 0.0 }
+    }
+    /// the one Save of the window: what is not saved yet, or how the last save went
+    fn save_bar(&mut self, ui: &mut Ui) {
+        if self.bar_height() == 0.0 {
+            return;
+        }
+        let l = self.look;
+        let dirty = self.dirty() || !self.bad.is_empty();
+        let mut errs: Vec<String> = self.form.errors().into_iter().map(|e| e.1).collect();
+        if self.edit_body != self.body_was {
+            errs.extend(store::profile_errors(&self.edit_body));
+        }
+        if !self.bad.is_empty() {
+            errs.insert(0, "A box holds no number".into());
+        }
+        let (t, c) = if !dirty || self.status.starts_with("Not saved") {
+            (self.status.clone(), if dirty { l.error } else { l.dim })
+        } else if let Some(e) = errs.first() {
+            (e.clone(), l.error)
+        } else {
+            ("Not saved yet".into(), l.text)
+        };
+        ui.separator();
+        ui.allocate_ui_with_layout(vec2(ui.available_width() - 6.0, 34.0), Layout::right_to_left(Align::Center), |ui| {
+            if dirty {
+                let on = self.dirty() && errs.is_empty() && !self.busy && self.load_error.is_empty();
+                let b = Button::new(glyph_text(G_SAVE, "Save", if on { l.on_accent } else { l.faint }, 14.0)).fill(if on { l.accent } else { l.control });
+                let b = ui.add_enabled(on, b);
+                b.widget_info(|| WidgetInfo::labeled(Role::Button, on, "Save"));
+                if b.clicked() {
+                    self.save(ui.ctx());
+                }
+                if self.button(ui, G_UNDO, "Revert", true).clicked() {
+                    self.revert(ui.ctx());
+                }
+            }
+            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                ui.add(Label::new(RichText::new(&t).color(c)).truncate()).on_hover_text(&t);
+            });
+        });
+    }
+    fn revert(&mut self, ctx: &Context) {
+        let (n, h) = (self.edit_name.clone(), self.header);
+        ctx.data_mut(|d| d.clear());
+        self.load();
+        self.pick_edit(&n);
+        self.header = h.min(self.form.headers.len().saturating_sub(1));
+        self.status.clear();
     }
     fn settings(&mut self, ui: &mut Ui) {
         let l = self.look;
@@ -1675,94 +1813,139 @@ impl App {
             }
             ui.label(RichText::new("Settings").font(semi(22.0)).color(l.text));
         });
-        // a laptop has one curve and no fan headers
-        let fans = self.per_header() || !self.form.headers.is_empty();
-        if !fans && self.tab == Tab::Fans {
-            self.tab = Tab::Curve;
+        // a laptop has one curve and no fan headers; where each fan runs its own curve the one curve drives nothing
+        let fans = self.own_curves();
+        let one = !fans;
+        let tabs: Vec<_> = TABS.into_iter().filter(|t| (fans || t.0 != Tab::Fans) && (one || t.0 != Tab::Curve)).collect();
+        if !tabs.iter().any(|t| t.0 == self.tab) {
+            self.tab = if fans { Tab::Fans } else { Tab::Curve };
         }
-        let w = (ui.available_width() / if fans { 7.0 } else { 6.0 }).floor();
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 0.0;
-            for (t, n, g) in TABS.into_iter().filter(|t| fans || t.0 != Tab::Fans) {
-                let (r, resp) = ui.allocate_exact_size(vec2(w, 50.0), Sense::click());
-                let on = self.tab == t;
-                let p = ui.painter();
-                if on || resp.hovered() || resp.has_focus() {
-                    p.rect_filled(r.shrink(1.0), 4.0, l.text.gamma_multiply(if on { 0.10 } else { 0.05 }));
-                }
-                p.text(r.center() - vec2(0.0, 9.0), Align2::CENTER_CENTER, g, icon(16.0), if on { l.accent } else { l.text });
-                p.text(r.center() + vec2(0.0, 13.0), Align2::CENTER_CENTER, n, FontId::proportional(if w < 50.0 { 10.0 } else { 12.0 }), l.text);
-                resp.widget_info(|| WidgetInfo::selected(Role::RadioButton, true, on, n));
-                if resp.clicked() {
-                    self.tab = t;
-                }
-            }
-        });
-        let edits = self.form != self.was;
-        let errs = self.form.errors();
-        let bad = !errs.is_empty() || !self.bad.is_empty();
-        let foot = if edits || bad || !self.status.is_empty() { 84.0 } else { 0.0 };
-        let h = (ui.available_height() - foot).max(100.0);
-        ScrollArea::vertical().id_salt(("panel", self.tab as u8)).max_height(h).min_scrolled_height(h).auto_shrink([false, true]).show(ui, |ui| {
-            ui.set_width(ui.available_width() - 6.0);
-            ui.add_space(4.0);
-            match self.tab {
-                Tab::Curve => self.tab_curve(ui, &errs),
-                Tab::Fans => self.tab_fans(ui, &errs),
-                Tab::Profiles => self.tab_profiles(ui),
-                Tab::Task => self.tab_task(ui),
-                Tab::Tuning => self.tab_tuning(ui),
-                Tab::Driver => self.tab_driver(ui),
-                Tab::About => self.tab_about(ui),
-            }
-        });
-        if foot > 0.0 {
-            ui.separator();
-            if !self.status.is_empty() {
-                ui.add(Label::new(self.dim(self.status.clone())).truncate());
-            } else if let Some(e) = errs.first() {
-                ui.add(Label::new(RichText::new(&e.1).color(l.error).size(13.0)).truncate());
-            } else if !self.bad.is_empty() {
-                ui.label(RichText::new("A box holds no number").color(l.error).size(13.0));
-            } else {
-                ui.label(self.dim("Not saved yet"));
-            }
+        ui.add_space(4.0);
+        let wide = ui.available_width() >= 700.0;
+        if !wide {
+            let w = (ui.available_width() / tabs.len() as f32).floor();
             ui.horizontal(|ui| {
-                if self.button(ui, G_SAVE, "Save", edits && !bad && !self.busy && self.load_error.is_empty()).clicked() {
-                    self.save(ui.ctx());
-                }
-                if self.button(ui, G_UNDO, "Revert", edits || !self.bad.is_empty()).clicked() {
-                    ui.ctx().data_mut(|d| d.clear());
-                    self.load();
-                    self.status.clear();
+                ui.spacing_mut().item_spacing.x = 0.0;
+                for t in &tabs {
+                    self.nav(ui, t, vec2(w, 50.0), false);
                 }
             });
         }
+        let h = (ui.available_height() - self.bar_height()).max(100.0);
+        let full = ui.available_width();
+        ui.allocate_ui_with_layout(vec2(full, h), Layout::left_to_right(Align::Min), |ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+            if wide {
+                ui.allocate_ui_with_layout(vec2(176.0, h), Layout::top_down(Align::LEFT), |ui| {
+                    ui.spacing_mut().item_spacing.y = 4.0;
+                    for t in &tabs {
+                        self.nav(ui, t, vec2(176.0, 38.0), true);
+                    }
+                });
+                ui.add_space(20.0);
+            }
+            let w = ui.available_width();
+            ui.allocate_ui_with_layout(vec2(w, h), Layout::top_down(Align::LEFT), |ui| {
+                ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
+                ScrollArea::vertical().id_salt(("panel", self.tab as u8)).max_height(h).min_scrolled_height(h).auto_shrink([false, false]).show(ui, |ui| {
+                    ui.set_width((ui.available_width() - 8.0).min(720.0));
+                    if !self.load_error.is_empty() {
+                        ui.add(Label::new(RichText::new(&self.load_error).color(l.error)).wrap());
+                    }
+                    let errs = self.form.errors();
+                    match self.tab {
+                        Tab::General => self.tab_general(ui),
+                        Tab::Profiles => self.tab_profiles(ui),
+                        Tab::Fans => self.tab_fans(ui, &errs),
+                        Tab::Curve => self.tab_curve(ui, &errs),
+                        Tab::Advanced => self.tab_advanced(ui),
+                        Tab::About => self.tab_about(ui),
+                    }
+                });
+            });
+        });
+        self.save_bar(ui);
     }
+    /// one section in the list at the left (wide), or in the row on top
+    fn nav(&mut self, ui: &mut Ui, (t, n, g): &(Tab, &'static str, &'static str), size: Vec2, wide: bool) {
+        let l = self.look;
+        let (r, resp) = ui.allocate_exact_size(size, Sense::click());
+        let on = self.tab == *t;
+        let p = ui.painter();
+        if on || resp.hovered() || resp.has_focus() {
+            p.rect_filled(r.shrink(if wide { 0.0 } else { 1.0 }), 4.0, l.text.gamma_multiply(if on { 0.10 } else { 0.05 }));
+        }
+        let ink = if on { l.accent } else { l.text };
+        if wide {
+            if on {
+                p.rect_filled(Rect::from_min_size(pos2(r.left(), r.center().y - 8.0), vec2(3.0, 16.0)), 2.0, l.accent);
+            }
+            p.text(pos2(r.left() + 24.0, r.center().y), Align2::CENTER_CENTER, g, icon(16.0), ink);
+            p.text(pos2(r.left() + 44.0, r.center().y), Align2::LEFT_CENTER, n, if on { semi(14.0) } else { FontId::proportional(14.0) }, l.text);
+        } else {
+            p.text(r.center() - vec2(0.0, 9.0), Align2::CENTER_CENTER, g, icon(16.0), ink);
+            p.text(r.center() + vec2(0.0, 13.0), Align2::CENTER_CENTER, n, FontId::proportional(if size.x < 62.0 { 10.0 } else { 12.0 }), l.text);
+        }
+        resp.widget_info(|| WidgetInfo::selected(Role::RadioButton, true, on, *n));
+        if resp.clicked() {
+            self.tab = *t;
+        }
+    }
+    /// everything not saved yet, whichever page it is on; what fails stays in its boxes
     fn save(&mut self, ctx: &Context) {
+        let mut bad = vec![];
+        if self.edit_body != self.body_was {
+            let n = self.edit_name.clone();
+            match store::save_profile(&self.cfg, &n, self.edit_body.clone()) {
+                Ok(_) => {
+                    self.live = Live::read(&self.cfg);
+                    self.pick_edit(&n);
+                }
+                Err(e) => bad.push(e),
+            }
+        }
+        if (&self.games, &self.sw) != (&self.sw_was.0, &self.sw_was.1) {
+            if let Err(e) = self.save_switching() {
+                bad.push(e);
+            }
+        }
         let e = self.form.edits(&self.was);
-        let only_headers = e.iter().all(|x| x.0[0] == "headers");
+        // the fan task reads headers again by itself and never reads the colours; the other keys only when it starts
+        let restart = e.iter().any(|x| x.0[0] != "headers" && !FIELDS.iter().any(|f| f.group == store::COLOURS && f.key == x.0[0]));
         match store::save(&self.cfg, &e) {
             Ok(_) => {
                 self.was = self.form.clone();
                 self.live = Live::read(&self.cfg);
                 self.status = "Saved.".into();
-                // the fan task reads headers again by itself; the other keys only when it starts
-                if !only_headers && self.live_cfg && self.task.running() {
+                if restart && self.live_cfg && self.task.running() {
                     self.act(ctx, "Saved, restarting the fan task", sys::restart_if_running);
-                } else if only_headers {
-                    self.status = "Saved. The fan task applies it within one poll.".into();
                 }
             }
-            Err(x) => self.status = format!("Not saved: {x}"),
+            Err(x) => bad.push(x),
+        }
+        if !bad.is_empty() {
+            self.status = format!("Not saved: {}", bad.join("; "));
         }
     }
     fn tab_curve(&mut self, ui: &mut Ui, errs: &[(usize, String)]) {
         let look = self.look;
-        if self.per_header() {
-            ui.add(Label::new(self.dim("Every fan header runs its own curve (Fans). This rpm curve drives nothing while per-header control runs.")).wrap());
-        }
-        ui.add(Label::new(self.dim("Fan speed by temperature (the hotter of CPU and GPU, averaged). 2 to 16 points; each point needs a higher temp than the one before, the fan never drops as temp rises.")).wrap());
+        let d = self.dim("How fast the fan runs at each temperature (the hotter of CPU and GPU, averaged). 2 to 16 points, each hotter than the one before.");
+        group(&look, ui, "Points", d, |ui| self.curve_points(ui, errs));
+        self.hold(ui);
+    }
+    /// the heads of the two number columns of a curve
+    fn point_head(&self, ui: &mut Ui, unit: &str) {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            ui.add_space(16.0 + 6.0);
+            for t in ["Temp (°C)", unit] {
+                ui.add_sized(vec2(116.0, 16.0), Label::new(self.small(t)));
+            }
+        });
+    }
+    fn curve_points(&mut self, ui: &mut Ui, errs: &[(usize, String)]) {
+        let look = self.look;
+        self.point_head(ui, "Speed (rpm)");
         let (lo, hi) = (self.form.num("minRpm"), self.form.num("maxRpm"));
         let mut del = None;
         for i in 0..self.form.curve.len() {
@@ -1794,7 +1977,7 @@ impl App {
             }
         }
         ui.add_space(6.0);
-        ui.label(RichText::new("Start from").color(look.text));
+        ui.label(RichText::new("Start from a ready curve").color(look.text));
         ui.horizontal(|ui| {
             for (k, s) in store::STARTS.iter().enumerate() {
                 if ui.button(s.0).clicked() {
@@ -1855,14 +2038,19 @@ impl App {
     }
     fn tab_fans(&mut self, ui: &mut Ui, errs: &[(usize, String)]) {
         let look = self.look;
-        ui.add(Label::new(self.dim("Each fan header runs its own curve from its own temp. Save writes \"headers\" in fan-curve.json; the fan task applies it within one poll. A pump is never written unless you hold it at a fixed speed (60% or more).")).wrap());
         if self.form.headers.is_empty() {
-            ui.add(Label::new(RichText::new("No fan headers yet: the fan task lists them here on its first run on a desktop board. A laptop runs one curve (Curve).").color(look.text)).wrap());
+            group(&look, ui, "Fans", "", |ui| ui.add(Label::new(RichText::new("No fan headers yet: the fan task lists them here on its first run on a desktop board.").color(look.text)).wrap()));
             return;
         }
+        let d = self.dim("Each fan follows a temperature of its own. A pump is left to the board unless you hold it at a fixed speed.");
+        group(&look, ui, "Fan", d, |ui| self.fan_page(ui, errs));
+        self.hold(ui);
+    }
+    fn fan_page(&mut self, ui: &mut Ui, errs: &[(usize, String)]) {
+        let look = self.look;
         let names: Vec<String> = self.form.headers.iter().map(|h| format!("{}  ({})", if h.get("match").truthy() { h.get("match").text() } else { h.get("name").text() }, role_word(&h.get("role").text()))).collect();
         self.header = self.header.min(names.len() - 1);
-        if let Some(i) = self.combo(ui, "hdr", "Fan header", &names[self.header], &names, ui.available_width() - 40.0) {
+        if let Some(i) = self.combo(ui, "hdr", "Fan header", &names[self.header], &names, ui.available_width().min(420.0) - 8.0) {
             self.header = i;
             ui.ctx().data_mut(|d| d.clear());
         }
@@ -1886,12 +2074,11 @@ impl App {
                 ui.add(Label::new(self.dim("Now: no reading (the fan task has not reported this header).")).wrap());
             }
         }
-        let w = 104.0;
         if is_pump {
             let why = st.as_ref().map(|s| s.get("roleWhy").text()).filter(|w| !w.is_empty()).unwrap_or("its name".into());
             ui.add(Label::new(RichText::new(format!("Pump, known by {why}: its curve is never written.")).color(look.text)).wrap());
             let mut on = h.get("pumpFixedPct").num().is_some();
-            if self.check(ui, &mut on, "Hold the pump at a fixed speed") {
+            if toggle_line(&look, ui, "Hold the pump at a fixed speed", "", &mut on, true) {
                 if on {
                     h.set("role", "pump".into());
                     h.set("pumpFixedPct", 100.into());
@@ -1900,12 +2087,7 @@ impl App {
                 }
             }
             let mut v = h.get("pumpFixedPct").num().unwrap_or(100.0);
-            let me = std::cell::RefCell::new(&mut *self);
-            let row = ui.horizontal(|ui| {
-                me.borrow().name(ui, "Speed (%)", w);
-                me.borrow_mut().number(ui, &format!("pump{i}"), "Pump speed, percent", &mut v, 60.0, 100.0, 1.0, on)
-            });
-            if row.inner {
+            if line(&look, ui, "Pump speed", "60% or more.", |ui| self.number(ui, &format!("pump{i}"), "Pump speed, percent", &mut v, 60.0, 100.0, 1.0, on)) {
                 h.set("pumpFixedPct", net::rint(v).into());
             }
             self.form.headers[i] = h;
@@ -1913,8 +2095,8 @@ impl App {
         }
         let roles = ["radiator", "case", "empty", "ignore", "pump"];
         let words: Vec<String> = roles.iter().map(|r| role_word(r)).collect();
-        self.row(ui, "Role", w, |ui| {
-            if let Some(k) = self.combo(ui, "role", "Role", &role_word(&h.get("role").text()), &words, 130.0) {
+        line(&look, ui, "What it cools", "Profiles treat radiator and case fans apart.", |ui| {
+            if let Some(k) = self.combo(ui, "role", "Role", &role_word(&h.get("role").text()), &words, CTL) {
                 h.set("role", roles[k].into());
                 if !["radiator", "case"].contains(&roles[k]) {
                     h.set("enabled", false.into());
@@ -1922,11 +2104,9 @@ impl App {
             }
         });
         let mut on = h.get("enabled").is_null() || h.get("enabled").bool() == Some(true);
-        self.row(ui, "Control", w, |ui| {
-            if self.check(ui, &mut on, "Set by the fan task") {
-                h.set("enabled", on.into());
-            }
-        });
+        if toggle_line(&look, ui, "Control this fan", "Off leaves it to the board.", &mut on, true) {
+            h.set("enabled", on.into());
+        }
         let key = h.get("source").items().iter().map(|s| s.text()).collect::<Vec<_>>().join(",");
         let mut ch: Vec<(String, String)> = [("CPU", "cpu"), ("GPU", "gpu"), ("Board", "board"), ("Hotter of GPU and board", "gpu,board"), ("Hotter of CPU and GPU", "cpu,gpu")].iter().map(|x| (x.0.to_string(), x.1.to_string())).collect();
         if let Some(s) = &self.live.status {
@@ -1938,31 +2118,18 @@ impl App {
             }
         }
         let cur = ch.iter().find(|c| c.1 == key).map(|c| c.0.clone()).unwrap_or(key.clone());
-        ui.label(RichText::new("Temp source").color(look.text));
-        if let Some(k) = self.combo(ui, "src", "Temp source", &cur, &ch.iter().map(|c| c.0.clone()).collect::<Vec<_>>(), ui.available_width() - 40.0) {
+        if let Some(k) = line(&look, ui, "Follows", "The temperature this fan reacts to.", |ui| self.combo(ui, "src", "Temp source", &cur, &ch.iter().map(|c| c.0.clone()).collect::<Vec<_>>(), CTL)) {
             h.set("source", J::Arr(ch[k].1.split(',').map(J::from).collect()));
         }
         for (k, n, lo, hi, step, def, tip) in [
-            ("minPct", "Min (%)", 0.0, 100.0, 1.0, 35.0, ""),
-            ("maxPct", "Max (%)", 0.0, 100.0, 1.0, 100.0, ""),
-            ("hysteresisC", "Hysteresis (°C)", 0.0, 20.0, 1.0, 3.0, "How far the temp falls before the fan slows."),
-            ("emaAlpha", "Smoothing", 0.05, 1.0, 0.05, 0.3, "Weight of each new reading: 1 follows at once, 0.3 settles over about 10 s."),
-            ("stepDownPct", "Step down (%)", 0.5, 100.0, 0.5, 2.0, "Most it slows per poll; speeding up is at once."),
+            ("minPct", "Slowest (%)", 0.0, 100.0, 1.0, 35.0, "It never runs slower than this."),
+            ("maxPct", "Fastest (%)", 0.0, 100.0, 1.0, 100.0, "It never runs faster, except when something is too hot."),
         ] {
-            let mut v = h.get(k).num().unwrap_or(def);
-            let me = std::cell::RefCell::new(&mut *self);
-            let ch = ui.horizontal(|ui| {
-                me.borrow().name(ui, n, w);
-                me.borrow_mut().number(ui, &format!("h{i}{k}"), n, &mut v, lo, hi, step, true)
-            }).inner;
-            if ch {
-                h.set(k, v.into());
-            }
-            if !tip.is_empty() {
-                self.hint(ui, w, tip);
-            }
+            self.head_num(ui, &mut h, i, k, n, tip, (lo, hi, step, def));
         }
-        ui.label(self.dim("Curve: temp (°C) and speed (%)"));
+        ui.add_space(4.0);
+        ui.label(RichText::new("Curve").font(semi(14.0)).color(look.text));
+        self.point_head(ui, "Speed (%)");
         let mut c = curve.clone();
         let mut del = None;
         for k in 0..c.len() {
@@ -1991,20 +2158,32 @@ impl App {
         if c != curve {
             h.set("curve", curve_json(&c));
         }
+        ui.add_space(4.0);
+        CollapsingHeader::new("How it reacts").default_open(self.headless).show_unindented(ui, |ui| {
+            for (k, n, lo, hi, step, def, tip) in [
+                ("hysteresisC", "Drop before it slows (°C)", 0.0, 20.0, 1.0, 3.0, "How far the temp falls before the fan slows."),
+                ("emaAlpha", "Follow speed", 0.05, 1.0, 0.05, 0.3, "1 follows each reading at once, 0.3 settles over about 10 s."),
+                ("stepDownPct", "Slow down per step (%)", 0.5, 100.0, 0.5, 2.0, "The most it slows at a time; speeding up is at once."),
+            ] {
+                self.head_num(ui, &mut h, i, k, n, tip, (lo, hi, step, def));
+            }
+        });
         self.form.headers[i] = h;
         for e in errs.iter().filter(|e| e.0 == 99) {
             ui.add(Label::new(RichText::new(&e.1).color(look.error).size(12.0)).wrap());
         }
     }
+    #[allow(clippy::too_many_arguments)]
+    fn head_num(&mut self, ui: &mut Ui, h: &mut J, i: usize, k: &str, n: &str, tip: &str, (lo, hi, step, def): (f64, f64, f64, f64)) {
+        let mut v = h.get(k).num().unwrap_or(def);
+        if self.num_line(ui, &format!("h{i}{k}"), n, tip, &mut v, lo, hi, step, true) {
+            h.set(k, v.into());
+        }
+    }
     fn body_num(&mut self, ui: &mut Ui, role: &str, key: &str, label: &str, lo: f64, hi: f64, def: f64, tip: &str) {
         let o = if role.is_empty() { &self.edit_body } else { self.edit_body.get(role) };
         let mut v = o.get(key).num().unwrap_or(def);
-        let me = std::cell::RefCell::new(&mut *self);
-        let ch = ui.horizontal(|ui| {
-            me.borrow().name(ui, label, 136.0);
-            me.borrow_mut().number(ui, &format!("p{role}{key}"), label, &mut v, lo, hi, if key.ends_with("Rpm") { 100.0 } else { 1.0 }, true)
-        }).inner;
-        if ch {
+        if self.num_line(ui, &format!("p{role}{key}"), label, tip, &mut v, lo, hi, if key.ends_with("Rpm") { 100.0 } else { 1.0 }, true) {
             if role.is_empty() {
                 self.edit_body.set(key, v.into());
             } else {
@@ -2016,75 +2195,56 @@ impl App {
                 self.edit_body.set(role, r);
             }
         }
-        if !tip.is_empty() {
-            self.hint(ui, 136.0, tip);
-        }
     }
     fn tab_profiles(&mut self, ui: &mut Ui) {
         let look = self.look;
         let names: Vec<String> = self.live.profiles.list.iter().map(|e| e.name.clone()).collect();
-        let head = |ui: &mut Ui, t: &str| {
-            ui.add_space(4.0);
-            ui.label(RichText::new(t).font(semi(16.0)).color(look.text));
-        };
-        head(ui, "Switching");
-        let w = 104.0;
-        let mut sw = self.sw.clone();
-        self.row(ui, "Default", w, |ui| {
-            if let Some(i) = self.combo(ui, "swd", "Default profile", &sw.0, &names, 130.0) {
-                sw.0 = names[i].clone();
-            }
-        });
-        self.row(ui, "Auto", w, |ui| {
-            self.check(ui, &mut sw.1, "Switch automatically");
-        });
-        self.row(ui, "Auto profile", w, |ui| {
-            if let Some(i) = self.combo(ui, "swa", "Auto profile", &sw.2, &names, 130.0) {
-                sw.2 = names[i].clone();
-            }
-        });
-        ui.label(RichText::new("Games").color(look.text));
-        let r = ui.add(TextEdit::multiline(&mut self.games).desired_width(f32::INFINITY).desired_rows(3));
-        r.widget_info(|| box_info(true, &self.games, "Games, comma separated"));
-        ui.label(self.small("Comma separated, no .exe; * matches any ending."));
-        for (k, n, lo, hi, tip) in [(0, "GPU load (%)", 0.0, 100.0, "At or over this for 20 s also switches (0 = off)."), (1, "Hold (s)", 0.0, 3600.0, "How long the auto profile stays after the game or load ends.")] {
-            let mut v = if k == 0 { sw.3 } else { sw.4 };
-            let me = std::cell::RefCell::new(&mut *self);
-            ui.horizontal(|ui| {
-                me.borrow().name(ui, n, w);
-                me.borrow_mut().number(ui, &format!("sw{k}"), n, &mut v, lo, hi, 1.0, true);
+        let d = self.dim("One profile while you play, another the rest of the time. A profile you pick yourself (dashboard, tray, Ctrl+Alt+F) stays until you pick Auto.");
+        group(&look, ui, "Switch by itself", d, |ui| {
+            let mut sw = self.sw.clone();
+            toggle_line(&look, ui, "Switch automatically", "", &mut sw.1, true);
+            line(&look, ui, "While playing", "", |ui| {
+                if let Some(i) = self.combo(ui, "swa", "Profile while playing", &sw.2, &names, CTL) {
+                    sw.2 = names[i].clone();
+                }
             });
-            if k == 0 {
-                sw.3 = v;
-            } else {
-                sw.4 = v;
-            }
-            self.hint(ui, w, tip);
-        }
-        self.sw = sw;
-        if self.button(ui, G_SAVE, "Save switching", self.load_error.is_empty()).clicked() {
-            self.save_switching();
-        }
-        if !self.sw_note.is_empty() {
-            ui.add(Label::new(self.small(self.sw_note.clone())).wrap());
-        }
-        ui.separator();
-        head(ui, "Edit profile");
-        let cur = self.edit_name.clone();
-        let mut to = None;
-        self.row(ui, "Profile", 136.0, |ui| {
-            to = self.combo(ui, "ep", "Profile to edit", &cur, &names, 130.0);
+            line(&look, ui, "Otherwise", "", |ui| {
+                if let Some(i) = self.combo(ui, "swd", "Profile otherwise", &sw.0, &names, CTL) {
+                    sw.0 = names[i].clone();
+                }
+            });
+            self.num_line(ui, "sw0", "Also at GPU load (%)", "At this load for 20 s it counts as playing. 0 = off.", &mut sw.3, 0.0, 100.0, 1.0, true);
+            self.num_line(ui, "sw1", "Stay after the game (s)", "How long it waits before it switches back.", &mut sw.4, 0.0, 3600.0, 1.0, true);
+            self.sw = sw;
+            ui.label(RichText::new("Games").color(look.text));
+            let r = ui.add(TextEdit::multiline(&mut self.games).desired_width(f32::INFINITY).desired_rows(3));
+            r.widget_info(|| box_info(true, &self.games, "Games, comma separated"));
+            ui.label(self.small("Program names with commas between, no .exe; * matches any ending."));
         });
+        let d = self.dim("How warm and how loud each profile may be.");
+        group(&look, ui, "Edit a profile", d, |ui| self.edit_card(ui, &names));
+    }
+    fn edit_card(&mut self, ui: &mut Ui, names: &[String]) {
+        let look = self.look;
+        let cur = self.edit_name.clone();
+        // another profile would drop what is typed for this one
+        let held = self.edit_body != self.body_was;
+        let to = line(&look, ui, "Profile", if held { "Save or revert first to pick another one." } else { "" }, |ui| ui.add_enabled_ui(!held, |ui| self.combo(ui, "ep", "Profile to edit", &cur, names, CTL)).inner);
         if let Some(i) = to {
             ui.ctx().data_mut(|d| d.clear());
             self.pick_edit(&names[i]);
         }
-        self.body_num(ui, "", "cpuTargetC", "CPU target (°C)", 40.0, 95.0, 75.0, "Learning holds the CPU under this; the curve still sets the base speed.");
-        self.body_num(ui, "", "gpuTargetC", "GPU target (°C)", 40.0, 95.0, 78.0, "");
-        self.body_num(ui, "", "boardTargetC", "Board target (°C)", 30.0, 90.0, 55.0, "");
-        self.body_num(ui, "", "learnUpPct", "Learn up to (%)", 0.0, 50.0, 10.0, "The most learning may add to a fan's speed.");
-        self.body_num(ui, "", "learnDownPct", "Learn down to (%)", 0.0, 50.0, 10.0, "The most learning may take off (quieter).");
-        let laptop = !self.per_header() && self.form.headers.is_empty();
+        self.body_num(ui, "", "cpuTargetC", "CPU target (°C)", 40.0, 95.0, 75.0, "Learning keeps the CPU under this. Lower is cooler and louder.");
+        self.body_num(ui, "", "gpuTargetC", "GPU target (°C)", 40.0, 95.0, 78.0, "The same for the graphics card.");
+        self.body_num(ui, "", "boardTargetC", "Board target (°C)", 30.0, 90.0, 55.0, "The same for the mainboard.");
+        self.body_num(ui, "", "learnUpPct", "Learning may add (%)", 0.0, 50.0, 10.0, "The most it speeds a fan up over its curve.");
+        self.body_num(ui, "", "learnDownPct", "Learning may take off (%)", 0.0, 50.0, 10.0, "The most it slows a fan under its curve. More is quieter.");
+        CollapsingHeader::new("Fan limits in this profile").default_open(self.headless).show_unindented(ui, |ui| self.profile_fans(ui));
+        self.profile_ends(ui);
+    }
+    fn profile_fans(&mut self, ui: &mut Ui) {
+        let look = self.look;
+        let laptop = !self.own_curves();
         if laptop {
             self.body_num(ui, "laptop", "shiftC", "Fan shift (°C)", -20.0, 20.0, 0.0, "Plus = the curve starts later (quieter); minus = earlier (cooler).");
             self.body_num(ui, "laptop", "offsetRpm", "Fan offset (rpm)", -3000.0, 3000.0, 0.0, "");
@@ -2098,7 +2258,7 @@ impl App {
                 self.body_num(ui, r, "maxPct", &format!("{n} max (%)"), 0.0, 100.0, 100.0, "");
             }
             let mut on = self.edit_body.get("pump").get("fixedPct").num().is_some();
-            if self.check(ui, &mut on, "Set the pump speed") {
+            if toggle_line(&look, ui, "Set the pump speed", "", &mut on, true) {
                 if on {
                     self.edit_body.set("pump", obj! { "fixedPct" => 100 });
                 } else {
@@ -2109,21 +2269,12 @@ impl App {
                 self.body_num(ui, "pump", "fixedPct", "Pump (%)", 60.0, 100.0, 100.0, "Only for a pump held at a fixed speed in Fans; it only raises that speed.");
             }
         }
+    }
+    fn profile_ends(&mut self, ui: &mut Ui) {
+        let look = self.look;
         let e = self.live.profiles.find(&self.edit_name);
         let (bi, ed) = e.map(|e| (e.built_in, e.edited)).unwrap_or((false, false));
         ui.horizontal_wrapped(|ui| {
-            if self.button(ui, G_SAVE, "Save profile", self.load_error.is_empty()).clicked() {
-                let errs = store::profile_errors(&self.edit_body);
-                self.edit_note = if !errs.is_empty() {
-                    errs.join("; ")
-                } else {
-                    match store::save_profile(&self.cfg, &self.edit_name, self.edit_body.clone()) {
-                        Ok(_) => format!("Saved: {}. The fan task applies it within one poll.", self.edit_name),
-                        Err(e) => format!("Not saved: {e}"),
-                    }
-                };
-                self.live = Live::read(&self.cfg);
-            }
             if self.button(ui, G_TRASH, if bi { "Reset to built-in" } else { "Delete profile" }, !bi || ed).clicked() {
                 let n = self.edit_name.clone();
                 let r = store::remove_profile(&self.cfg, &n);
@@ -2140,7 +2291,7 @@ impl App {
             }
         });
         ui.add(Label::new(self.small(self.edit_note.clone())).wrap());
-        ui.label(RichText::new("New profile (copies the one above)").color(look.text));
+        ui.label(RichText::new("New profile, a copy of this one").color(look.text));
         ui.horizontal(|ui| {
             let r = ui.add(TextEdit::singleline(&mut self.new_name).desired_width(130.0));
             r.widget_info(|| box_info(true, &self.new_name, "New profile name"));
@@ -2156,19 +2307,24 @@ impl App {
                 }
             }
         });
-        ui.separator();
-        head(ui, "Hold a fan");
-        ui.add(Label::new(self.dim("Hold a fan at a speed you pick, over the profile and learning, until you let it go; never under 20% or the fan's own min. The hard ceiling still runs it at full speed.")).wrap());
+    }
+    /// a fan at a fixed speed until it is let go
+    fn hold(&mut self, ui: &mut Ui) {
+        let look = self.look;
+        let d = self.dim("Over the profile and learning until you let it go; never under 20% or the fan's slowest. Too hot still means full speed.");
+        group(&look, ui, "Hold at one speed", d, |ui| self.hold_rows(ui));
+    }
+    fn hold_rows(&mut self, ui: &mut Ui) {
+        let look = self.look;
         let fans: Vec<String> = self.live.status.as_ref().map(|s| s.j.get("headers").items().iter().filter(|h| ["radiator", "case"].contains(&h.get("role").text().as_str())).map(|h| h.get("name").text()).collect()).unwrap_or_default();
         for f in &fans {
             let pin = self.live.ctl.pins.iter().find(|p| p.0.eq_ignore_ascii_case(f)).map(|p| p.1);
             let (mut on, mut v) = (pin.is_some(), pin.unwrap_or(60) as f64);
             let mut ch = false;
-            let me = std::cell::RefCell::new(&mut *self);
-            ui.add(Label::new(RichText::new(f).color(look.text)).wrap());
-            ui.horizontal(|ui| {
-                let t = me.borrow().check(ui, &mut on, "Hold at (%)");
-                ch = me.borrow_mut().number(ui, &format!("pin{f}"), &format!("{f}, percent"), &mut v, 20.0, 100.0, 1.0, on) || t;
+            ch |= toggle_line(&look, ui, &format!("Hold {f}"), "", &mut on, true);
+            line(&look, ui, "Speed", "", |ui| {
+                ui.spacing_mut().item_spacing.x = 0.0;
+                ch |= self.number(ui, &format!("pin{f}"), &format!("{f}, speed (%)"), &mut v, 20.0, 100.0, 1.0, on);
             });
             if ch {
                 let f = f.clone();
@@ -2183,11 +2339,8 @@ impl App {
         if fans.is_empty() {
             let (mut on, mut v) = (self.live.ctl.pin_rpm.is_some(), self.live.ctl.pin_rpm.unwrap_or(3500) as f64);
             let mut ch = false;
-            let me = std::cell::RefCell::new(&mut *self);
-            ui.horizontal(|ui| {
-                let t = me.borrow().check(ui, &mut on, "Hold the fan at (rpm)");
-                ch = me.borrow_mut().number(ui, "pinrpm", "Fan, rpm", &mut v, 2000.0, 5000.0, 100.0, on) || t;
-            });
+            ch |= toggle_line(&look, ui, "Hold the fan", "", &mut on, true);
+            ch |= self.num_line(ui, "pinrpm", "Speed (rpm)", "", &mut v, 2000.0, 5000.0, 100.0, on);
             if ch {
                 self.set_control(move |c| c.pin_rpm = on.then_some(v as i32));
             }
@@ -2198,18 +2351,8 @@ impl App {
                 c.pin_rpm = None;
             });
         }
-        ui.separator();
-        head(ui, "Learning");
-        ui.add(Label::new(self.dim("The fan task logs temp, fan speed, CPU power and GPU load (thermal-log.csv). From the same readings each fan learns how many degrees 10% more speed buys at this load, and trims its speed a few percent: up when the temp stays over the profile's target, down when it stays well under, never past the profile's limits.")).wrap());
-        ui.add(Label::new(self.dim(self.learn_lines().join("\n"))).wrap());
-        if self.button(ui, G_UNDO, "Forget what it learned", true).clicked() {
-            let t = win::now().iso();
-            self.set_control(|c| c.reset_at = t);
-            self.status = "Learning starts over within one poll.".into();
-        }
-        ui.add(Label::new(self.dim("Ctrl+Alt+F switches to the next profile (and pins it); the tray menu has Auto.")).wrap());
     }
-    fn save_switching(&mut self) {
+    fn save_switching(&mut self) -> Result<(), String> {
         let procs: Vec<J> = self.games.split([',', '\n', ';']).map(|p| win::bare(p.trim())).filter(|p| !p.is_empty()).map(J::from).collect();
         let c = &self.live.cfg;
         // only the first rule is edited here; any further rule of the file stays
@@ -2228,87 +2371,126 @@ impl App {
             rules[0] = r;
         }
         let e = [edit("profile", self.sw.0.as_str()), edit("autoProfile.enabled", self.sw.1), edit("autoProfile.rules", J::Arr(rules)), edit("autoProfile.holdSec", self.sw.4)];
-        self.sw_note = match store::save(&self.cfg, &e) {
-            Ok(true) => "Saved. The fan task applies it within one poll.".into(),
-            Ok(false) => "Nothing to save.".into(),
-            Err(e) => format!("Not saved: {e}"),
-        };
+        store::save(&self.cfg, &e)?;
         self.live = Live::read(&self.cfg);
+        self.load_switching();
+        Ok(())
     }
-    fn tab_task(&mut self, ui: &mut Ui) {
-        let look = self.look;
-        ui.add(Label::new(RichText::new(self.task.line()).color(look.text)).wrap());
-        ui.horizontal(|ui| {
+    fn tab_general(&mut self, ui: &mut Ui) {
+        let l = self.look;
+        group(&l, ui, "Fan control", "", |ui| {
+            let mut on = self.task.running();
             let can = !self.busy && self.task.can_toggle();
-            if self.button(ui, G_POWER, "Turn on", can && !self.task.running()).clicked() {
-                self.act(ui.ctx(), "Turning on", sys::start);
+            let d = self.small(format!("{}. Off gives the fans back to the board.", self.task.line()));
+            if toggle_line(&l, ui, "Control the fans", d, &mut on, can) {
+                if on {
+                    self.act(ui.ctx(), "Turning on", sys::start);
+                } else {
+                    self.act(ui.ctx(), "Turning off, the fans go back to the board", sys::stop);
+                }
             }
-            if self.button(ui, G_POWER, "Turn off", can && self.task.running()).clicked() {
-                self.act(ui.ctx(), "Turning off, the fans go back to the board", sys::stop);
+            let mut on = self.startup.get().is_some();
+            let d = self.small(self.startup.line());
+            if toggle_line(&l, ui, "Start with Windows", d, &mut on, true) {
+                let exe = std::env::current_exe().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+                if let Err(e) = self.startup.set(on, &exe) {
+                    self.status = format!("Start with Windows: {e}");
+                }
             }
         });
-        if let Some((_, c)) = &self.live.room {
-            ui.add(Label::new(self.dim(c.clone())).wrap());
-        }
-        let l = &self.live.log;
-        if !l.time.is_empty() {
-            ui.add(Label::new(self.dim(format!("Curve input {} °C (the hotter of CPU and GPU, smoothed), logged {}", l.avg, l.time))).wrap());
-        }
-        ui.add(Label::new(self.dim(format!("Last log line: {}", if l.last.is_empty() { "none yet".into() } else { state::clean_line(&l.last) }))).wrap());
-        ui.separator();
-        let mut on = self.startup.get().is_some();
-        if self.check(ui, &mut on, "Start with Windows") {
-            let exe = std::env::current_exe().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
-            if let Err(e) = self.startup.set(on, &exe) {
-                self.status = format!("Start with Windows: {e}");
+        let d = self.dim("Every temperature in this window is blue, orange or red. Pick where it changes; only the colours change, not the fans.");
+        group(&l, ui, "Temperature colours", d, |ui| {
+            for (k, d) in [("tempWarmC", "Orange from here up. Blue is everything under it."), ("tempHotC", "Red from here up.")] {
+                let f = FIELDS.iter().find(|f| f.key == k).unwrap();
+                let i = self.form.nums.iter().position(|x| x.0 == k).unwrap();
+                let mut v = self.form.nums[i].1;
+                if self.num_line(ui, k, &format!("{} ({})", f.label, f.unit), d, &mut v, f.min, f.max, f.step, true) {
+                    self.form.nums[i].1 = v;
+                }
             }
-        }
-        ui.add(Label::new(self.dim(self.startup.line())).wrap());
-        ui.separator();
-        CollapsingHeader::new("CPU watch log").default_open(self.headless).show(ui, |ui| {
-            let w = &self.live.log.watch;
-            if w.is_empty() {
-                ui.add(Label::new(self.dim("Empty: it lists the busiest programs when the CPU is hot or busy (cpuWatch in fan-curve.json).")).wrap());
+            for e in self.form.errors().iter().filter(|e| e.0 == 98) {
+                ui.add(Label::new(RichText::new(&e.1).color(l.error).size(12.0)).wrap());
             }
-            for x in w {
-                ui.add(Label::new(self.small(x.clone())).wrap());
+            ui.add(Label::new(self.small("The board's power parts and the graphics card's memory and hot spot are made to run hotter and keep limits of their own.")).wrap());
+        });
+        let d = self.dim("Each fan learns how many degrees 10% more speed buys, then trims its speed a few percent: up when the temp stays over the profile's target, down when it stays well under.");
+        group(&l, ui, "Learning", d, |ui| {
+            let off = !self.live.profiles.learning;
+            let mut on = self.live.ctl.learning && !off;
+            if toggle_line(&l, ui, "Adjust on the fly", "", &mut on, !off) {
+                self.set_control(|c| c.learning = on);
+            }
+            ui.add(Label::new(self.small(self.learn_lines().join("\n"))).wrap());
+            if self.button(ui, G_UNDO, "Forget what it learned", true).clicked() {
+                let t = win::now().iso();
+                self.set_control(|c| c.reset_at = t);
+                self.status = "Learning starts over within one poll.".into();
             }
         });
     }
-    fn tab_tuning(&mut self, ui: &mut Ui) {
-        let look = self.look;
-        ui.label(self.dim("The fan task reads these when it starts; Save restarts it."));
-        let w = 150.0;
-        for g in [store::CURVE, store::TIMING, store::TARGET, "Room and outdoor", store::BACKEND, store::WATCH, store::LEGACY] {
-            let room = g == "Room and outdoor";
-            if !room && !FIELDS.iter().any(|f| f.group == g && self.form.nums.iter().any(|n| n.0 == f.key)) {
-                continue;
-            }
-            ui.add_space(4.0);
-            ui.label(RichText::new(g).font(semi(14.0)).color(look.text));
-            for f in FIELDS.iter().filter(|f| f.group == g) {
-                self.field(ui, f, w);
-            }
-            let sw: &[&str] = if g == store::CURVE { &["boostEnabled", "rampDownEnabled"] } else if room { &["ambientEnabled"] } else { &[] };
-            for k in sw {
-                let s = store::SWITCHES.iter().find(|s| s.0 == *k).unwrap();
-                let i = self.form.on.iter().position(|x| x.0 == *k).unwrap();
-                let mut on = self.form.on[i].1;
-                let r = ui.scope(|ui| self.check(ui, &mut on, s.1));
-                r.response.on_hover_text(s.2);
-                self.form.on[i].1 = on;
-                ui.indent(*k, |ui| {
-                    ui.add_enabled_ui(on, |ui| {
-                        for f in FIELDS.iter().filter(|f| f.group == *k) {
-                            self.field(ui, f, w - 18.0);
-                        }
-                    });
+    fn tab_advanced(&mut self, ui: &mut Ui) {
+        let l = self.look;
+        ui.add(Label::new(self.dim("The standard values suit most PCs. Saving a change here restarts the fan task, which takes a few seconds.")).wrap());
+        // each fan with a curve of its own: only the timing, the CPU watch and the backend act
+        let own = self.own_curves();
+        let show = |a: &App, g: &str| FIELDS.iter().any(|f| f.group == g && a.form.nums.iter().any(|n| n.0 == f.key));
+        if own {
+            group(&l, ui, "Timing", "", |ui| self.field(ui, FIELDS.iter().find(|f| f.key == "intervalSec").unwrap()));
+        } else {
+            self.one_curve(ui);
+        }
+        for g in [store::TARGET, store::BACKEND, store::WATCH, store::LEGACY] {
+            if show(self, g) {
+                group(&l, ui, g, "", |ui| {
+                    for f in FIELDS.iter().filter(|f| f.group == g) {
+                        self.field(ui, f);
+                    }
                 });
             }
-            if room {
-                self.location(ui);
-            }
         }
+        if own {
+            CollapsingHeader::new("Not used on this PC").default_open(self.headless).show_unindented(ui, |ui| {
+                ui.add(Label::new(self.dim("Each fan here runs a curve of its own (Fans). These act only on a PC or laptop with one curve for all fans.")).wrap());
+                self.one_curve(ui);
+            });
+        }
+    }
+    /// what acts only on the one rpm curve
+    fn one_curve(&mut self, ui: &mut Ui) {
+        let l = self.look;
+        let own = self.own_curves();
+        group(&l, ui, "Fan speed", "", |ui| {
+            for f in FIELDS.iter().filter(|f| f.group == store::CURVE) {
+                self.field(ui, f);
+            }
+        });
+        for k in ["boostEnabled", "rampDownEnabled"] {
+            self.switched(ui, k, |_, _| {});
+        }
+        group(&l, ui, store::TIMING, "", |ui| {
+            for f in FIELDS.iter().filter(|f| f.group == store::TIMING && !(own && f.key == "intervalSec")) {
+                self.field(ui, f);
+            }
+        });
+        self.switched(ui, "ambientEnabled", |a, ui| a.location(ui));
+    }
+    /// a switch and, while it is on, its numbers
+    fn switched(&mut self, ui: &mut Ui, k: &'static str, more: impl FnOnce(&mut App, &mut Ui)) {
+        let l = self.look;
+        let s = store::SWITCHES.iter().find(|s| s.0 == k).unwrap();
+        let i = self.form.on.iter().position(|x| x.0 == k).unwrap();
+        group(&l, ui, s.1, "", |ui| {
+            let mut on = self.form.on[i].1;
+            let d = self.small(s.2);
+            toggle_line(&l, ui, &format!("Use {}", s.1.to_lowercase()), d, &mut on, true);
+            self.form.on[i].1 = on;
+            if on {
+                for f in FIELDS.iter().filter(|f| f.group == k) {
+                    self.field(ui, f);
+                }
+            }
+            more(self, ui);
+        });
     }
     fn location(&mut self, ui: &mut Ui) {
         let look = self.look;
@@ -2372,46 +2554,65 @@ impl App {
             ui.add(Label::new(self.small(self.loc_note.clone())).wrap());
         }
     }
-    fn tab_driver(&mut self, ui: &mut Ui) {
-        if !self.driver_asked {
+    fn tab_about(&mut self, ui: &mut Ui) {
+        let look = self.look;
+        if !self.driver_asked && !self.headless {
             self.driver_asked = true;
             self.job(ui.ctx(), || Msg::Driver(sys::latest_driver()));
         }
-        let l = &self.live.log;
-        for t in [l.backend_line(), l.source_line()] {
-            ui.add(Label::new(RichText::new(t).color(self.look.text)).wrap());
-        }
-        ui.add(Label::new(self.dim("The CPU temp and the board's fan headers are read through PawnIO, a signed driver (https://pawnio.eu). Without it the fans follow the GPU temp only and no board header is set.")).wrap());
-        let (t, on) = sys::driver_button(self.driver_latest);
-        if on {
-            if self.button(ui, G_CPU, &t, !self.busy).clicked() {
-                self.busy = true;
-                self.driver_note = "Downloading and checking the signature; Windows asks before it runs".into();
-                self.job(ui.ctx(), || Msg::Installed(sys::install_driver()));
+        let d = self.dim(self.update_note.clone());
+        group(&look, ui, &format!("Auto Fan Curve {}", sys::VERSION), d, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                if self.button(ui, G_SYNC, "Check for updates", self.update_note != "Checking").clicked() {
+                    self.update_note = "Checking".into();
+                    self.job(ui.ctx(), || Msg::Update(sys::check_update(), true));
+                }
+                if self.update_new && ui.button("Open the release page").clicked() {
+                    sys::open_page(sys::RELEASES);
+                }
+            });
+        });
+        let d = self.dim("The CPU temp and the board's fan headers are read through PawnIO, a signed driver (https://pawnio.eu). Without it the fans follow the GPU temp only and no board header is set.");
+        group(&look, ui, "Sensor driver", d, |ui| {
+            let l = &self.live.log;
+            for t in [l.backend_line(), l.source_line()] {
+                ui.add(Label::new(RichText::new(t).color(look.text)).wrap());
             }
-        } else {
-            ui.label(RichText::new(format!("{t}.")).color(self.look.text));
-        }
-        if !self.driver_note.is_empty() {
-            ui.add(Label::new(self.dim(self.driver_note.clone())).wrap());
-        }
-    }
-    fn tab_about(&mut self, ui: &mut Ui) {
-        ui.label(RichText::new(format!("Auto Fan Curve {}", sys::VERSION)).font(semi(16.0)).color(self.look.text));
-        ui.horizontal(|ui| {
-            if self.button(ui, G_SYNC, "Check for updates", self.update_note != "Checking").clicked() {
-                self.update_note = "Checking".into();
-                self.job(ui.ctx(), || Msg::Update(sys::check_update(), true));
+            let (t, on) = sys::driver_button(self.driver_latest);
+            if on {
+                if self.button(ui, G_CPU, &t, !self.busy).clicked() {
+                    self.busy = true;
+                    self.driver_note = "Downloading and checking the signature; Windows asks before it runs".into();
+                    self.job(ui.ctx(), || Msg::Installed(sys::install_driver()));
+                }
+            } else {
+                ui.label(RichText::new(format!("{t}.")).color(look.text));
             }
-            if self.update_new && ui.button("Open the release page").clicked() {
-                sys::open_page(sys::RELEASES);
+            if !self.driver_note.is_empty() {
+                ui.add(Label::new(self.dim(self.driver_note.clone())).wrap());
             }
         });
-        if !self.update_note.is_empty() {
-            ui.add(Label::new(self.dim(self.update_note.clone())).wrap());
-        }
-        ui.add(Label::new(self.dim(format!("Config: {}", self.cfg.display()))).wrap());
-        ui.add(Label::new(self.dim("MIT licence. Board header names from LibreHardwareMonitor (MPL 2.0). Weather: Open-Meteo.com (CC BY 4.0).")).wrap());
+        group(&look, ui, "What the fan task does", "", |ui| {
+            if let Some((_, c)) = &self.live.room {
+                ui.add(Label::new(self.dim(c.clone())).wrap());
+            }
+            let l = &self.live.log;
+            if !l.time.is_empty() {
+                ui.add(Label::new(self.dim(format!("Curve input {} °C (the hotter of CPU and GPU, smoothed), logged {}", l.avg, l.time))).wrap());
+            }
+            ui.add(Label::new(self.dim(format!("Last log line: {}", if l.last.is_empty() { "none yet".into() } else { state::clean_line(&l.last) }))).wrap());
+            CollapsingHeader::new("Busiest programs when the CPU was hot").default_open(self.headless).show(ui, |ui| {
+                let w = &self.live.log.watch;
+                if w.is_empty() {
+                    ui.add(Label::new(self.small("Empty: nothing was logged yet (cpuWatch in fan-curve.json).")).wrap());
+                }
+                for x in w {
+                    ui.add(Label::new(self.small(x.clone())).wrap());
+                }
+            });
+        });
+        ui.add(Label::new(self.small(format!("Settings file: {}", self.cfg.display()))).wrap());
+        ui.add(Label::new(self.small("MIT licence. Board header names from LibreHardwareMonitor (MPL 2.0). Weather: Open-Meteo.com (CC BY 4.0).")).wrap());
     }
 
     /// one frame
@@ -2425,26 +2626,18 @@ impl App {
             }
         }
         let l = self.look;
-        let full = ui.available_width();
-        let pw = (full * 0.4).round().clamp(320.0, 440.0);
-        let push = full - pw >= 560.0;
-        if self.open {
-            let w = if push { pw } else { full.min(440.0).max(320.0).min(full) };
-            Panel::right("settings").exact_size(w).resizable(false).show_separator_line(false).frame(Frame::NONE.fill(l.panel).inner_margin(Margin::same(14))).show(ui, |ui| self.settings(ui));
-        }
-        if !self.open || push || full - pw > 60.0 {
-            CentralPanel::default().frame(Frame::NONE.fill(l.page).inner_margin(Margin { left: 16, right: 10, top: 14, bottom: 0 })).show(ui, |ui| {
-                // under an overlaid panel the page keeps its width instead of being squeezed
-                ScrollArea::vertical().id_salt("dash").auto_shrink([false, false]).show(ui, |ui| {
-                    if self.open && !push {
-                        ui.set_width(full - 26.0);
-                    } else {
-                        ui.set_width(ui.available_width() - 8.0);
-                    }
-                    self.dashboard(ui);
-                });
+        CentralPanel::default().frame(Frame::NONE.fill(l.page).inner_margin(Margin { left: 16, right: 10, top: 14, bottom: 0 })).show(ui, |ui| {
+            if self.open {
+                return self.settings(ui);
+            }
+            // a point moved in the chart waits for Save here too
+            let h = ui.available_height() - self.bar_height();
+            ScrollArea::vertical().id_salt("dash").max_height(h).min_scrolled_height(h).auto_shrink([false, false]).show(ui, |ui| {
+                ui.set_width(ui.available_width() - 8.0);
+                self.dashboard(ui);
             });
-        }
+            self.save_bar(ui);
+        });
     }
 }
 fn d_is_poll(t: &Task) -> bool {
@@ -2470,13 +2663,16 @@ pub fn cli(a: &[String], cfg: &Path) -> i32 {
     };
     let mut app = App::new(cfg.to_path_buf(), Startup::new(), true, dark);
     if let Some(s) = super::cli::arg(a, "--section") {
-        match TABS.iter().find(|t| t.1.to_lowercase().replace("fan ", "") == s.to_lowercase()) {
+        // the names of the sections before 2.0.3 open where their settings are now
+        let s = s.to_lowercase();
+        let s = [("task", "general"), ("tuning", "advanced"), ("driver", "about")].iter().find(|x| x.0 == s).map_or(s.as_str(), |x| x.1);
+        match TABS.iter().find(|t| t.1.to_lowercase().replace("fan ", "") == s) {
             Some(t) => {
                 app.tab = t.0;
                 app.open = true;
             }
             None => {
-                eprintln!("--section curve|fans|profiles|task|tuning|driver|about");
+                eprintln!("--section general|profiles|fans|curve|advanced|about");
                 return 2;
             }
         }
@@ -2918,7 +3114,7 @@ mod tests {
     fn a_box_with_no_number_blocks_save_and_revert_brings_it_back() {
         let mut p = Page::new("box", CFG, &[]);
         p.click("Settings");
-        p.click("Tuning");
+        p.click("Advanced");
         p.type_in("Min fan (rpm)", "abc");
         assert_eq!(p.app.bad.len(), 1);
         p.click("Save");
@@ -2943,7 +3139,8 @@ mod tests {
     fn a_fan_curve_is_edited_and_a_pump_is_not() {
         let mut p = Page::new("fans", HDR, &[("fan-status.json", STATUS)]);
         p.click("Settings");
-        assert!(p.app.tab == Tab::Fans);
+        assert!(p.app.tab == Tab::General && !p.has("Fan curve"));
+        p.click("Fans");
         p.type_in("Point 1 percent", "38");
         p.click("Save");
         assert_eq!(p.cfg().get("headers").arr()[0].get("curve").arr()[0].arr()[1].num(), Some(38.0));
@@ -2958,11 +3155,51 @@ mod tests {
         assert_eq!(p.cfg().get("headers").arr()[1].get("pumpFixedPct").num(), Some(60.0));
     }
     #[test]
+    fn colour_limits_are_yours_and_the_fan_task_goes_on() {
+        let mut p = Page::new("limits", CFG, &[]);
+        assert!([59.9, 60.0, 74.9, 75.0].map(|t| p.app.reading_band("cpu", t)) == [Band::Cool, Band::Warm, Band::Warm, Band::Hot]);
+        p.app.live_cfg = true;
+        p.app.task.state = "Running".into();
+        p.click("Settings");
+        p.type_in("Warm from (°C)", "65");
+        p.type_in("Hot from (°C)", "80");
+        assert!(p.app.reading_band("cpu", 64.0) == Band::Cool && p.app.reading_band("gpu", 79.0) == Band::Warm);
+        p.click("Save");
+        assert_eq!((p.cfg().get("tempWarmC").num(), p.cfg().get("tempHotC").num()), (Some(65.0), Some(80.0)));
+        assert!(!p.app.busy, "a colour is no reason to restart the fan task");
+        // the wrong way round is refused with its reason
+        p.type_in("Warm from (°C)", "85");
+        assert!(p.has("Warm from 85 °C must be under hot from 80 °C"));
+        p.click("Save");
+        assert_eq!(p.cfg().get("tempWarmC").num(), Some(65.0));
+    }
+    #[test]
+    fn one_save_writes_every_page_and_revert_drops_every_page() {
+        let mut p = Page::new("onesave", CFG, &[]);
+        p.click("Settings");
+        p.click("Profiles");
+        let to = p.app.edit_name.clone();
+        p.type_in("Stay after the game (s)", "90");
+        p.type_in("GPU target (°C)", "71");
+        p.click("Advanced");
+        p.type_in("Check every (s)", "5");
+        p.click("Save");
+        let c = p.cfg();
+        assert_eq!((c.get("autoProfile").get("holdSec").num(), c.get("profiles").get(&to).get("gpuTargetC").num(), c.get("intervalSec").num()), (Some(90.0), Some(71.0), Some(5.0)));
+        assert!(!p.app.dirty() && !p.has("Revert"));
+        p.click("Profiles");
+        p.type_in("GPU target (°C)", "60");
+        p.type_in("Stay after the game (s)", "10");
+        p.click("Revert");
+        assert!(!p.app.dirty() && p.app.edit_name == to);
+        assert_eq!((p.app.edit_body.get("gpuTargetC").num(), p.app.sw.4), (Some(71.0), 90.0));
+    }
+    #[test]
     fn a_broken_config_is_never_saved_over() {
         let mut p = Page::new("broken", "{\"minRpm\": 2600,, }", &[]);
         assert!(!p.app.load_error.is_empty());
         p.click("Settings");
-        p.click("Tuning");
+        p.click("Advanced");
         p.click("Min fan (rpm): less");
         p.click("Save");
         assert_eq!(std::fs::read_to_string(&p.app.cfg).unwrap(), "{\"minRpm\": 2600,, }");

@@ -64,7 +64,7 @@ speeds must be the same. An empty file `shadow\fan-curve.stop` ends it.
    Set-ScheduledTask -TaskName RazerFanCurve -Action $a
    ```
 
-3. Start `rust\FanCurveApp.exe`, turn the fan task on, and turn Start with Windows (Settings > Fan task) off and on once,
+3. Start `rust\FanCurveApp.exe`, turn the fan task on, and turn Start with Windows (Settings, General) off and on once,
    so the entry names this copy.
 
 Back to 1.x: turn off, exit, run `install-task.ps1` in an admin PowerShell, start the old app.
@@ -128,8 +128,8 @@ settings are found through the Start with Windows entry, or name them with `"arg
 - A header that does not take three writes goes back to the board alone; 1.x gives every header back.
 - `--save` also takes the switches (`boostEnabled=false`), `--tail` says `stopped=true` after a normal exit, and
   `--render --section <name>` refuses a name it does not know.
-- In the window the mouse wheel scrolls and never changes a number box; arrow and page keys step it. The Settings panel
-  opens without an animation.
+- In the window the mouse wheel scrolls and never changes a number box; arrow and page keys step it. Settings is a
+  full page instead of a side panel.
 - The test options of the WPF app (`--toast-test`, `--process-test`, `--target-test`, `--update-ui` and the like) are gone;
   the tests below replace them.
 

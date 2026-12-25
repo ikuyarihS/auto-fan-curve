@@ -379,7 +379,7 @@ def save_then_window_killed(mk):
         ps = os.path.join(t.dir, 'click.ps1')
         open(ps, 'w').write(CLICK)
         was = a.config().get('boostRpm')
-        c = a.launch(['powershell.exe', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', ps, str(a.win()), 'Settings|Tuning|Boost (rpm): more|Save'])
+        c = a.launch(['powershell.exe', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', ps, str(a.win()), 'Settings|Advanced|Boost (rpm): more|Save'])
         pid = a.child()
         ok(a.until(lambda: t.acts() == ['stop'], 90) and a.config().get('boostRpm') != was, 'Save in the window restarts the task (%s, boost %s rpm)' % (t.acts(), a.config().get('boostRpm')))
         a.until(lambda: not running(c), 10)

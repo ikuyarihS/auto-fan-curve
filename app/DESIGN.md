@@ -61,6 +61,20 @@ The code reads every token below from one place: `MainWindow.Tokens` in `app/Mai
 | target.save | 700ms after the last click, 1500ms after the last typed digit (a number still out of range waits for Enter or leaving the box) | L-8 |
 | toast | 10000ms tray balloon with the Warning icon, once per new warning id (`Tokens.ToastMs`) | Z-25, N-1 |
 
+## The Rust window: Settings is a full page (owner 2026-12-25: "Setting UI for fan app is shit btw", "Make it customizable maybe?")
+This replaces, for the Rust app (rust/src/app/gui.rs) only, every rule below on the Settings side panel; the 1.x app keeps it.
+- Settings takes the whole window (Back or Esc returns to the dashboard). From 700 px a list at the left (icon and word, accent
+  bar on the open page), the page beside it at most 720 px wide; narrower, the list is a row on top.
+- Pages: General (fan control, start with Windows, temperature colours, learning), Profiles, Fans or Fan curve, Advanced,
+  About. Only the one that drives something shows: Fans where each header runs its own curve, Fan curve on a laptop.
+  Advanced puts what is not used on this PC under a closed heading that says so.
+- One setting is one row: name and one plain sentence at the left, its control in one 176 px column at the right; under
+  each other below 400 px. A number box is minus, value with its unit, plus. A choice of on or off is a switch.
+- One bar at the bottom holds the only Save and Revert, for every page at once; it says what is wrong or "Not saved yet",
+  and is gone when nothing waits. Save is the one accent button (C-2).
+- Temperature colours: cool, warm from 60, hot from 75 °C, moved in General (`tempWarmC`, `tempHotC` in fan-curve.json);
+  the fan task never reads them, so saving them restarts nothing. Power parts, GPU memory and hot spot keep their own limits.
+
 ## Layout: dashboard and Settings panel
 One window: the dashboard, and Settings as a right side panel (owner 2026-12-10). The Settings button (glyph.settings,
 top right of the dashboard) opens or closes it; Back (glyph.back) and Esc close it; in overlay a click on the dimmed
