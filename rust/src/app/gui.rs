@@ -755,7 +755,8 @@ impl App {
         let games = r.as_ref().map(|r| r.get("processes").items().iter().map(|p| p.text()).collect::<Vec<_>>()).unwrap_or(crate::engine::profile::GAMES.iter().map(|s| s.to_string()).collect());
         self.games = games.join(", ");
         let p = &self.live.profiles;
-        let ap = r.as_ref().and_then(|r| p.find(&r.get("profile").text())).map(|e| e.name.clone()).unwrap_or("Game".into());
+        // a name the file has and no profile goes by is shown as it is: picking another one is a change then
+        let ap = r.as_ref().map(|r| r.get("profile").text()).map(|n| p.find(&n).map(|e| e.name.clone()).unwrap_or(n)).unwrap_or("Game".into());
         self.sw = (p.default.clone(), p.auto_on, ap, r.as_ref().map(|r| r.get("gpuLoadPct").num().unwrap_or(0.0)).unwrap_or(85.0), c.get("autoProfile").get("holdSec").num().unwrap_or(60.0));
         self.sw_was = (self.games.clone(), self.sw.clone());
     }
@@ -955,6 +956,12 @@ impl App {
         let mut text = ui.data(|d| d.get_temp::<String>(id)).unwrap_or_else(|| net::g(*v));
         let bad = is_bad(&self.bad, id);
         self.drawn.push(id);
+        // a box that is off cannot be put right
+        if !enabled && bad {
+            self.bad.retain(|x| x.0 != id);
+            ui.data_mut(|d| d.remove_temp::<String>(id));
+            text = net::g(*v);
+        }
         let ink = self.look.band(self.box_of(key).map(|k| self.hottest(&k, *v)).unwrap_or(Band::None));
         // the one box of the dashboard has its buttons on both sides
         let big_box = key == "target";
@@ -2357,17 +2364,17 @@ impl App {
         ui.horizontal_wrapped(|ui| {
             if self.button(ui, G_TRASH, if bi { "Reset to built-in" } else { "Delete profile" }, !bi || ed).clicked() {
                 let n = self.edit_name.clone();
-                let r = store::remove_profile(&self.cfg, &n);
-                if r.is_ok() && !bi && self.live.ctl.pin.as_ref().is_some_and(|p| p.eq_ignore_ascii_case(&n)) {
+                if let Err(e) = store::remove_profile(&self.cfg, &n) {
+                    self.edit_note = format!("Not removed: {e}");
+                    return;
+                }
+                if !bi && self.live.ctl.pin.as_ref().is_some_and(|p| p.eq_ignore_ascii_case(&n)) {
                     self.set_control(|c| c.pin = None);
                 }
                 self.live = Live::read(&self.cfg);
                 let next = if bi { n } else { self.live.profiles.default.clone() };
                 self.pick_edit(&next);
                 self.follow();
-                if let Err(e) = r {
-                    self.edit_note = format!("Not removed: {e}");
-                }
                 self.fresh_boxes(ui.ctx());
             }
         });
@@ -3408,6 +3415,59 @@ mod tests {
         p.click("Save");
         let c = p.cfg();
         assert_eq!((c.get("profile").text().as_str(), c.get("autoProfile").get("holdSec").num(), c.get("profiles").has("Mine")), ("Balanced", Some(90.0), false));
+    }
+    #[test]
+    fn a_deleted_game_profile_leaves_a_rule_that_works() {
+        let mut p = Page::new("delgame", CFG, &[]);
+        store::save_profile(&p.app.cfg, "Mine", obj! { "cpuTargetC" => 70 }).unwrap();
+        reread(&mut p);
+        p.click("Settings");
+        p.click("Profiles");
+        p.app.sw.2 = "Mine".into();
+        p.frame(vec![]);
+        p.click("Save");
+        let rule = |p: &Page| p.cfg().get("autoProfile").get("rules").arr()[0].get("profile").text();
+        assert_eq!(rule(&p), "Mine");
+        p.app.pick_edit("Mine");
+        p.type_in("GPU target (°C)", "71");
+        // locked: nothing is lost
+        let l = crate::files::lock_config(&p.app.cfg, || {}).ok().unwrap();
+        p.click("Delete profile");
+        assert!(p.app.edit_name == "Mine" && p.app.edit_body.get("gpuTargetC").num() == Some(71.0) && p.app.edit_note.starts_with("Not removed"));
+        drop(l);
+        p.click("Delete profile");
+        assert!(rule(&p) == "Game" && p.app.sw.2 == "Game" && !p.app.dirty());
+        // a name from elsewhere that no profile has: shown, and another pick is saved
+        write(&p, |c| {
+            let mut a = c.get("autoProfile").clone();
+            let mut r = a.get("rules").arr()[0].clone();
+            r.set("profile", "Nope".into());
+            a.set("rules", J::Arr(vec![r]));
+            c.set("autoProfile", a);
+        });
+        reread(&mut p);
+        assert!(p.app.sw.2 == "Nope" && !p.app.dirty());
+        p.app.sw.2 = "Game".into();
+        p.frame(vec![]);
+        p.click("Save");
+        assert_eq!(rule(&p), "Game");
+    }
+    #[test]
+    fn a_box_that_is_switched_off_blocks_nothing() {
+        let mut p = Page::new("boxoff", CFG, &[]);
+        // the switch itself, not the text of its row
+        let toggle = |p: &mut Page| {
+            let q = p.nodes.iter().filter(|n| n.0 == "Hold the fan").min_by_key(|n| n.1.width() as i32).unwrap().1.center();
+            p.press(q, PointerButton::Primary);
+        };
+        p.click("Settings");
+        p.click("Fan curve");
+        toggle(&mut p);
+        p.type_in("Speed (rpm)", "x");
+        assert_eq!(p.app.bad.len(), 1);
+        toggle(&mut p);
+        p.frame(vec![]);
+        assert!(p.app.bad.is_empty());
     }
     #[test]
     fn a_locked_file_is_waited_for_once_and_the_newest_reason_shows() {
