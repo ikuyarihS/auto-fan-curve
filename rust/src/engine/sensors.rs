@@ -123,7 +123,7 @@ impl Engine {
         let paused = paused(self.razer.pause.next);
         let short = paused && call == Call::Faster;
         if let Some(n) = self.razer.pause.next.filter(|_| paused && call == Call::Normal) {
-            return Err(format!("razer-cli did not answer ({} time(s) in a row): next try at {}", self.razer.pause.hung, n.hms()));
+            return Err(format!("razer-cli did not answer ({} time(s) in a row): next try at {}", self.razer.pause.hung, win::now().plus(n.since(win::steady())).hms()));
         }
         let mut a: Vec<String> = if self.cfg.get("pid").truthy() { vec!["manual".into(), "-p".into(), self.cfg.get("pid").text()] } else { vec!["auto".into()] };
         a.extend_from_slice(args);

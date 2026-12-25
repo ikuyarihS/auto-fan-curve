@@ -4,8 +4,8 @@
 //! header names are the ones fan-curve.ps1 sees. As a port of LibreHardwareMonitor code this file is under the Mozilla
 //! Public License 2.0 (http://mozilla.org/MPL/2.0/), Copyright (C) LibreHardwareMonitor and Contributors; the rest is MIT.
 //!
-//! NOT YET PROVEN ON REAL HARDWARE: written and built without opening any. -Shadow is the first step on a real PC: it
-//! reads and logs, and `Ite::write` is never reached.
+//! Reading and writing are checked on one real board (Gigabyte, ITE IT8689E, Ryzen 7 7800X3D, RTX 5070), the other chips on none.
+//! -Shadow is the first step on a real PC: it reads and logs, and `Ite::write` is never reached.
 
 use crate::fanwrite::Permit;
 use crate::hw::*;

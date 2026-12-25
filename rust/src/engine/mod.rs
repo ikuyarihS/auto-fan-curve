@@ -1139,10 +1139,10 @@ impl Engine {
         (txt, vec![row])
     }
     fn thermal_row(&mut self, now: T, cpu: Option<f64>, gpu: Option<f64>, fans: &str) {
-        if self.pc.tlog_every <= 0.0 || (self.sim && !self.opt.has_config) || now.since(self.tlog_at) < self.pc.tlog_every {
+        if self.pc.tlog_every <= 0.0 || (self.sim && !self.opt.has_config) || self.steady().since(self.tlog_at) < self.pc.tlog_every {
             return;
         }
-        self.tlog_at = now;
+        self.tlog_at = self.steady();
         let n = |v: Option<f64>, d: usize| v.map(|v| net::fixed(v, d, d)).unwrap_or_default();
         let line = format!(
             "{},{},{},{},{},{},{},\"{}\",{},{}",
@@ -1188,11 +1188,11 @@ impl Engine {
             "learning" => obj!{ "on" => self.learn_on(), "why" => self.learn_off_why() }, "targets" => obj!{ "cpuC" => p.cpu, "gpuC" => p.gpu, "boardC" => p.board },
             "fans" => fans, "lost" => self.lost_rows().into_iter().map(|r| obj! { "name" => r.name, "since" => r.since.iso(), "last" => net::rd(r.last, 1), "text" => r.text }).collect::<Vec<_>>(), "thermalLog" => "thermal-log.csv", "health" => self.health.items.clone() };
         let sig = o.compact();
-        if sig == self.auto_sig && now.since(self.auto_wrote) < 30.0 {
+        if sig == self.auto_sig && self.steady().since(self.auto_wrote) < 30.0 {
             return;
         }
         self.auto_sig = sig;
-        self.auto_wrote = now;
+        self.auto_wrote = self.steady();
         o.set("at", now.iso().into());
         o.set("cpuMHz", self.cpu_mhz.map(net::rint).into());
         o.set("cpuMaxMHz", self.cpu_max_mhz.map(net::rint).into());

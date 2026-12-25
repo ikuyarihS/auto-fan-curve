@@ -1131,6 +1131,25 @@ def clock_set(mk):
 
 
 @test
+def clock_log(mk):
+    """the PC's clock is set back by an hour: the thermal log goes on being written"""
+    f = os.path.join(tempfile.gettempdir(), 'fancurve-clock-%s' % uuid.uuid4().hex)
+    open(f, 'w').write('0')
+    pc = mk({'thermalLogEverySec': 5}, {'FANCURVE_TEST_CLOCK': f})
+    pc.start()
+    pc.driven()
+    csv = os.path.join(pc.dir, 'thermal-log.csv')
+    size = lambda: os.path.getsize(csv) if os.path.exists(csv) else 0
+    ok(pc.until(size, 10) is not None, 'the thermal log is written')
+    time.sleep(8)
+    open(f, 'w').write('-3600')
+    time.sleep(1.5)
+    n = size()
+    ok(pc.until(lambda: size() > n, 12) is not None, 'clock set back by an hour: the thermal log gets its next row in time')
+    os.remove(f)
+
+
+@test
 def second_instance(mk):
     pc = mk()
     pc.start()
