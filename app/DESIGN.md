@@ -133,6 +133,11 @@ table: in the column header), never beside the box, so every row stays 40px and 
   temperature at which the curve asks for it; words Low, Mid, High, Max fan.
   The curve is the one the chart draws (the file's own, without a profile's shift or a learned trim), so gauge and chart
   always agree; a curve that asks for the max speed while cool shows "Max fan" in the cool colour.
+- Rust app, widths (`WIDE`, `PAIR` in `rust/src/app/gui.rs`): a stat card of 212 or more has its words beside the dial, a
+  narrower one below it and without "Keep under" (the Profile card has that number); a line that does not fit uses fewer
+  words (`shorter`); a shorter last row of wide cards fills the width. From 860 of content width Profile stands beside
+  Fans (one curve for all fans: beside the curve), both of one height. Nothing may run out of the window at the right at
+  340 to 2000 (unit test).
 - Stat cards, even grid: columns = min(5, floor(width / card.min)), rows = ceil(5 / columns), then columns =
   ceil(5 / rows); every card has the same width and height (Room too, same dial.stat), and a short last row is centred.
   Result: 5 in one row at about 900px and up, 3+2 at middle widths, 2+2+1 at the narrowest; never one card on a row

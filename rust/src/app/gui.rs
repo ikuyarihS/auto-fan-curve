@@ -123,7 +123,19 @@ const G_SYNC: &str = "\u{E895}";
 const G_UNDO: &str = "\u{E7A7}";
 
 /// a reading's card this wide has its words beside the gauge, a narrower one below it
-const WIDE: f32 = 272.0;
+const WIDE: f32 = 212.0;
+/// a dashboard this wide has two cards side by side
+const PAIR: f32 = 860.0;
+/// a line of a reading's card in fewer words, for a card too narrow for all of them
+fn shorter(t: &str) -> String {
+    if let Some((a, _)) = t.split_once(" (idle") {
+        a.into()
+    } else if let Some((a, b)) = t.split_once(" MHz avg, ") {
+        format!("{a} of {} MHz", b.trim_end_matches(" max"))
+    } else {
+        t.into()
+    }
+}
 const SEMI: &str = "semi";
 const ICONS: &str = "icons";
 fn semi(size: f32) -> FontId {
@@ -399,6 +411,11 @@ pub struct App {
     update_new: bool,
     update_asked: bool,
     drag: Option<usize>,
+    /// which of two cards side by side is being drawn, and the height each needs
+    pair: std::cell::Cell<Option<usize>>,
+    pair_h: std::cell::Cell<[f32; 2]>,
+    /// the width of the two number boxes of a curve point: less in the narrowest window
+    point_w: std::cell::Cell<f32>,
 }
 
 fn t1(v: f64) -> String {
@@ -687,7 +704,7 @@ impl App {
             update_note: String::new(),
             update_new: false,
             update_asked: false,
-            drag: None,
+            drag: None, pair: Default::default(), pair_h: Default::default(), point_w: std::cell::Cell::new(116.0),
             cfg,
         };
         a.load();
@@ -978,9 +995,11 @@ impl App {
         let big_box = key == "target";
         // the unit stands behind the value: "Min fan (rpm)"; the two boxes of a curve point are smaller
         let (unit, table) = (split_unit(name).1, name.starts_with("Point "));
+        let tw = self.point_w.get() - 2.0;
+        let bw = if table && tw < 114.0 { 24.0 } else { 28.0 };
         let step_button = |ui: &mut Ui, g: &str, d: f64, n: &str| {
             let b = Button::new(RichText::new(g).font(icon(if big_box { 16.0 } else { 12.0 })).color(if big_box { self.look.text } else { self.look.dim })).fill(Color32::TRANSPARENT);
-            let b = ui.add(if big_box { b.min_size(vec2(32.0, 32.0)).stroke(Stroke::new(1.0, self.look.faint)) } else { b.stroke(Stroke::NONE).min_size(vec2(28.0, 30.0)) });
+            let b = ui.add(if big_box { b.min_size(vec2(32.0, 32.0)).stroke(Stroke::new(1.0, self.look.faint)) } else { b.stroke(Stroke::NONE).min_size(vec2(bw, 30.0)) });
             b.widget_info(|| WidgetInfo::labeled(Role::Button, enabled, format!("{name}: {n}")));
             let held = b.is_pointer_button_down_on() && ui.input(|i| i.pointer.press_start_time().is_some_and(|t| i.time - t > 0.4));
             if held {
@@ -993,13 +1012,13 @@ impl App {
             pressed += step_button(ui, G_MINUS, -1.0, "less");
         }
         Frame::NONE.fill(self.look.control).corner_radius(4).stroke(Stroke::new(1.0, if bad { self.look.error } else { self.look.edge })).show(ui, |ui| {
-            ui.set_width(if big_box { 78.0 } else if table { 114.0 } else { CTL - 2.0 });
+            ui.set_width(if big_box { 78.0 } else if table { tw } else { CTL - 2.0 });
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 0.0;
                 ui.spacing_mut().button_padding = vec2(4.0, 4.0);
                 ui.add_enabled_ui(enabled, |ui| {
                     let mut by = if big_box { 0.0 } else { step_button(ui, G_MINUS, -1.0, "less") };
-                    let r = ui.add(TextEdit::singleline(&mut text).id(id).text_color(ink).desired_width(if table { 50.0 } else { 54.0 }).align(if table { Align2::CENTER_CENTER } else { Align2::RIGHT_CENTER }).frame(Frame::NONE).margin(Margin::symmetric(4, 6)));
+                    let r = ui.add(TextEdit::singleline(&mut text).id(id).text_color(ink).desired_width(if table { tw - 2.0 * bw - 8.0 } else { 54.0 }).align(if table { Align2::CENTER_CENTER } else { Align2::RIGHT_CENTER }).frame(Frame::NONE).margin(Margin::symmetric(4, 6)));
                     r.widget_info(|| box_info(enabled, &text, name));
                     let big = if ui.input(|i| i.modifiers.shift) { 5.0 } else { 1.0 };
                     if r.has_focus() {
@@ -1084,7 +1103,12 @@ impl App {
     }
     fn combo(&self, ui: &mut Ui, id: &str, name: &str, cur: &str, items: &[String], width: f32) -> Option<usize> {
         let mut hit = None;
-        let r = ComboBox::from_id_salt(id).selected_text(cur).width(width).icon(|ui, r, v, open| {
+        // a long choice is shown as "GPU and board" (its full words are in the list) or in smaller letters, then with an
+        // ellipsis: a wider box would widen the whole page
+        let fits = |t: &str| ui.painter().layout_no_wrap(t.to_string(), TextStyle::Body.resolve(ui.style()), self.look.text).size().x <= width - 40.0;
+        let t = if fits(cur) { cur } else { cur.strip_prefix("Hotter of ").unwrap_or(cur) };
+        let say = if fits(t) { RichText::new(t) } else { RichText::new(t).size(12.0) };
+        let r = ComboBox::from_id_salt(id).selected_text(say).truncate().width(width).icon(|ui, r, v, open| {
             let (c, d) = (r.center(), if open { -2.0 } else { 2.0 });
             ui.painter().add(Shape::line(vec![c + vec2(-4.0, -d), c + vec2(0.0, d), c + vec2(4.0, -d)], Stroke::new(1.5, v.fg_stroke.color)));
         }).show_ui(ui, |ui| {
@@ -1171,6 +1195,17 @@ impl App {
     }
 
     // ---- the dashboard ----
+    /// the end of a card: two cards side by side get one height, that of the taller one
+    fn even(&self, ui: &mut Ui) {
+        let Some(k) = self.pair.get() else { return };
+        let (mut h, own) = (self.pair_h.get(), ui.min_rect().height());
+        if (h[k] - own).abs() > 0.5 {
+            h[k] = own;
+            self.pair_h.set(h);
+            ui.ctx().request_repaint();
+        }
+        ui.add_space(h[0].max(h[1]) - own);
+    }
     fn stat(&self, ui: &mut Ui, w: f32, h: f32, g: &str, name: &str, value: &str, unit: &str, frac: f64, b: Band, cue: &str, more: &[String], tip: &str) {
         let l = &self.look;
         let (r, resp) = ui.allocate_exact_size(vec2(w, h), Sense::hover());
@@ -1181,7 +1216,7 @@ impl App {
             p.rect(r, 4.0, c.gamma_multiply(if l.dark { 0.12 } else { 0.08 }), Stroke::new(1.0, c), StrokeKind::Inside);
         }
         let wide = w >= WIDE;
-        let ctr = if wide { pos2(r.left() + 52.0, r.center().y + 3.0) } else { pos2(r.center().x, r.top() + 46.0) };
+        let ctr = if wide { pos2(r.left() + if w < 260.0 { 44.0 } else { 52.0 }, r.center().y + 3.0) } else { pos2(r.center().x, r.top() + 46.0) };
         dial(&p, ctr, frac, l.text.gamma_multiply(0.12), c);
         // as large as fits inside the ring
         let mut sz = 18.0;
@@ -1195,15 +1230,20 @@ impl App {
         p.galley(ctr - ga.size() / 2.0, ga, c);
         let lines = 1 + more.len();
         let mut y = if wide { r.center().y - (20.0 + 17.0 * lines as f32) / 2.0 } else { r.top() + 84.0 };
-        let x = if wide { r.left() + 104.0 } else { r.center().x };
+        let x = if wide { ctr.x + if w < 260.0 { 44.0 } else { 52.0 } } else { r.center().x };
         let ga = p.layout_job(glyph_text(g, name, l.text, 14.0));
         p.galley(pos2(if wide { x } else { x - ga.size().x / 2.0 }, y), ga, l.text);
         y += 20.0;
         for (i, t) in std::iter::once(cue.to_string()).chain(more.iter().cloned()).enumerate() {
             let col = if i == 0 && b != Band::None { c } else { l.dim };
             // the line of the band is one colour, its limits included
-            let mut j = if col == c { job(&[(&t, FontId::proportional(12.0), col)]) } else { self.tint(&t, col, 12.0) };
-            j.wrap.max_width = if wide { r.right() - x - 8.0 } else { r.width() - 12.0 };
+            let line = |t: &str| if col == c { job(&[(t, FontId::proportional(12.0), col)]) } else { self.tint(t, col, 12.0) };
+            let room = if wide { r.right() - x - 8.0 } else { r.width() - 12.0 };
+            let mut j = line(&t);
+            if p.layout_job(j.clone()).size().x > room {
+                j = line(&shorter(&t));
+            }
+            j.wrap.max_width = room;
             j.wrap.max_rows = 1;
             j.halign = if wide { Align::Min } else { Align::Center };
             let ga = p.layout_job(j);
@@ -1285,7 +1325,15 @@ impl App {
             cols -= 1;
         }
         let w = (full - gap * (cols - 1) as f32) / cols as f32;
+        // one line less where the cards are narrow: the same number has its box in the Profile card right below
+        if w < WIDE {
+            for c in &mut v {
+                c.7.retain(|t| !t.starts_with("Keep under"));
+            }
+        }
         for r in v.chunks(cols) {
+            // a shorter last row fills the width too
+            let w = if w >= WIDE { (full - gap * (r.len() - 1) as f32) / r.len() as f32 } else { w };
             let more = r.iter().map(|c| c.7.len()).max().unwrap_or(0) as f32;
             let h = if w >= WIDE { 92.0 } else { 130.0 + 17.0 * more };
             ui.horizontal(|ui| {
@@ -1365,7 +1413,11 @@ impl App {
             ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new("Keep CPU under").font(semi(14.0)).color(look.text));
                 tch = this.number(ui, "target", "Keep CPU under, degrees", &mut tv, 40.0, 95.0, 1.0, true);
-                ui.label(RichText::new(format!("in the {active} profile")).color(look.text));
+                // the short words where the long ones would break in two
+                let long = format!("in the {active} profile");
+                let need = ui.painter().layout_no_wrap(long.clone(), TextStyle::Body.resolve(ui.style()), look.text).size().x;
+                let t = if need <= ui.available_size_before_wrap().x { long } else { format!("in {active}") };
+                ui.label(RichText::new(t).color(look.text));
                 save_now = ui.input(|i| i.key_pressed(Key::Enter));
             });
             ui.label(this.dim(if this.target_note.is_empty() { "A lower number is cooler and louder.".to_string() } else { this.target_note.clone() }));
@@ -1396,6 +1448,7 @@ impl App {
                 }
             });
             ui.add(Label::new(this.dim(this.learn_lines().join("\n"))).wrap());
+            this.even(ui);
         });
         ui.add_space(12.0);
         // saved a moment after the last change, so ten clicks are one write
@@ -1522,6 +1575,7 @@ impl App {
             if !st.fresh() {
                 ui.label(self.dim(format!("Last status at {}: the fan task is not running", st.j.get("at").text().get(11..19).unwrap_or("-"))));
             }
+            self.even(ui);
         });
     }
     fn plot(&mut self, ui: &mut Ui, s: Plot) -> Option<(usize, Option<(f64, f64)>)> {
@@ -1737,6 +1791,7 @@ impl App {
             if !w.is_empty() {
                 ui.add(Label::new(self.dim(format!("Why the fan is not on the curve: {w}."))).wrap());
             }
+            self.even(ui);
         });
         ui.add_space(12.0);
         match hit {
@@ -1821,9 +1876,29 @@ impl App {
         ui.add_space(4.0);
         self.health(ui);
         self.stats(ui);
-        self.profile_card(ui);
-        self.fans_card(ui);
-        self.curves_card(ui);
+        // a wide window: the profile beside the fans of a desktop, beside the one curve of a laptop
+        let desk = self.per_header();
+        if ui.available_width() >= PAIR {
+            ui.scope(|ui| {
+                ui.spacing_mut().item_spacing.x = 12.0;
+                ui.columns(2, |c| {
+                    let left = Layout::top_down(Align::LEFT);
+                    self.pair.set(Some(0));
+                    c[0].with_layout(left, |ui| self.profile_card(ui));
+                    self.pair.set(Some(1));
+                    c[1].with_layout(left, |ui| if desk { self.fans_card(ui) } else { self.curves_card(ui) });
+                    self.pair.set(None);
+                });
+            });
+            // the columns end with a gap of their own
+            ui.add_space(-ui.spacing().item_spacing.y);
+        } else {
+            self.profile_card(ui);
+            self.fans_card(ui);
+        }
+        if desk || ui.available_width() < PAIR {
+            self.curves_card(ui);
+        }
         self.temps_card(ui);
     }
 
@@ -2041,11 +2116,14 @@ impl App {
     }
     /// the heads of the two number columns of a curve
     fn point_head(&self, ui: &mut Ui, unit: &str) {
+        // the row: its number, two boxes, the button that removes it, three gaps
+        let w = ((ui.available_width() - 16.0 - 3.0 * 6.0 - 40.0) / 2.0).floor().clamp(90.0, 116.0);
+        self.point_w.set(w);
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
             ui.add_space(16.0 + 6.0);
             for t in ["Temp (°C)", unit] {
-                ui.add_sized(vec2(116.0, 16.0), Label::new(self.small(t)));
+                ui.add_sized(vec2(w, 16.0), Label::new(self.small(t)));
             }
         });
     }
@@ -3100,6 +3178,7 @@ mod tests {
         ctx: Context,
         dir: PathBuf,
         t: f64,
+        w: f32,
         nodes: Vec<(String, Rect, bool)>,
     }
     impl Page {
@@ -3122,7 +3201,7 @@ mod tests {
             ctx.set_fonts(fonts());
             set_look(&ctx, &app.look);
             ctx.enable_accesskit();
-            let mut p = Page { app, ctx, dir, t: 0.0, nodes: vec![] };
+            let mut p = Page { app, ctx, dir, t: 0.0, w: 1180.0, nodes: vec![] };
             p.frame(vec![]);
             p.frame(vec![]);
             p
@@ -3131,7 +3210,7 @@ mod tests {
             self.t += 0.1;
             // no 3 s refresh here: the files change only when a test says so
             self.app.read_at = win::awake_ms();
-            let i = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1180.0, 4000.0))), time: Some(self.t), events, focused: true, ..Default::default() };
+            let i = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(self.w, 4000.0))), time: Some(self.t), events, focused: true, ..Default::default() };
             let app = &mut self.app;
             let o = self.ctx.run_ui(i, |ui| app.ui(ui));
             if let Some(u) = o.platform_output.accesskit_update {
@@ -3581,22 +3660,66 @@ mod tests {
         assert!(say("1.0.0", true).1.starts_with("Up to date"));
     }
     #[test]
-    fn every_page_draws_in_both_themes_at_every_width() {
-        for w in [340.0, 480.0, 880.0, 1180.0, 2000.0] {
-            for dark in [true, false] {
+    fn a_line_too_long_for_its_card_says_less() {
+        assert_eq!(shorter("Low, 54% of max (idle 44%)"), "Low, 54% of max");
+        assert_eq!(shorter("629 MHz avg, 5050 max"), "629 of 5050 MHz");
+        assert_eq!(shorter("Warm, 60 to 75 °C"), "Warm, 60 to 75 °C");
+    }
+    #[test]
+    fn a_wide_window_has_two_cards_side_by_side() {
+        for (w, side) in [(800.0, false), (900.0, true), (1920.0, true)] {
+            let mut p = Page::new("pair", HDR, &[("fan-status.json", STATUS)]);
+            p.w = w;
+            p.frame(vec![]);
+            p.frame(vec![]);
+            let (a, b) = (p.at("Profile"), p.at("Fans"));
+            assert_eq!((a.y - b.y).abs() < 1.0 && b.x > w / 2.0, side, "{w}: {a} {b}");
+        }
+    }
+    // four tests, so they run side by side
+    #[test]
+    fn every_page_draws_narrow_dark() {
+        every_page_draws([340.0, 400.0, 480.0, 640.0], true);
+    }
+    #[test]
+    fn every_page_draws_narrow_light() {
+        every_page_draws([340.0, 400.0, 480.0, 640.0], false);
+    }
+    #[test]
+    fn every_page_draws_wide_dark() {
+        every_page_draws([880.0, 960.0, 1180.0, 2000.0], true);
+    }
+    #[test]
+    fn every_page_draws_wide_light() {
+        every_page_draws([880.0, 960.0, 1180.0, 2000.0], false);
+    }
+    fn every_page_draws(widths: [f32; 4], dark: bool) {
+        for w in widths {
+            {
                 for files in [&[("fan-status.json", STATUS)][..], &[]] {
-                    let mut p = Page::new("draw", if files.is_empty() { CFG } else { HDR }, files);
+                    let mut p = Page::new(&format!("draw{dark}{w}"), if files.is_empty() { CFG } else { HDR }, files);
                     p.app.look = Look::new(dark);
                     set_look(&p.ctx, &p.app.look);
-                    for t in TABS {
-                        p.app.open = true;
-                        p.app.tab = t.0;
+                    // the dashboard, then each settings page
+                    for t in [None].into_iter().chain(TABS.iter().map(|t| Some(t.0))) {
+                        p.app.open = t.is_some();
+                        if let Some(t) = t {
+                            p.app.tab = t;
+                        }
                         p.app.headless = true;
                         for _ in 0..3 {
                             let i = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(w, 900.0))), ..Default::default() };
                             let app = &mut p.app;
                             let o = p.ctx.run_ui(i, |ui| app.ui(ui));
                             assert!(!p.ctx.tessellate(o.shapes, 1.0).is_empty());
+                            // nothing runs into the margin at the right
+                            for (_, n) in o.platform_output.accesskit_update.iter().flat_map(|u| &u.nodes) {
+                                let x = n.bounds().map(|b| b.x1).unwrap_or(0.0);
+                                // a text or a button, not the areas around them
+                                if let Some(t) = n.label().or(n.value()) {
+                                    assert!(x <= w as f64 - 14.0, "{w}: {t} ends at {x}");
+                                }
+                            }
                         }
                     }
                 }

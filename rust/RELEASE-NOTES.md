@@ -3,6 +3,10 @@
 - Two programs of 1.2 and 4.7 MB; no .NET, no browser engine, no graphics driver. About 10 MB of private memory for all three processes with the window closed.
 - If the control loop crashes or hangs, a watcher hands the fans back to the board and starts it again. Helper programs end with it.
 
+**New in 2.0.5:** the window uses its space at every width from 340 up. The reading cards have their words beside the gauge from 212 points per card, a long line gets shorter words instead of being cut, and from about 900 points the Profile card stands beside the Fans card (on a laptop beside the fan curve).
+
+**Fixed in 2.0.5:** a page in Settings could run into the right edge of the window: with a long choice in a list ("Hotter of GPU and board") at any width, and with the table of curve points in the narrowest window.
+
 **New in 2.0.4:** the speeds beside a fan curve have colours too: each has the colour of the curve where it asks for that speed. The fan gauge of a laptop follows the same rule, so 2900 rpm is no longer orange while the curve is still blue there.
 
 **New in 2.0.4:** in a wide window the readings stand beside their gauges, not below them: the cards are 92 points high, not up to 164.
