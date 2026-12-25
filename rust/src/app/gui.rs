@@ -378,7 +378,7 @@ fn t1(v: f64) -> String {
 }
 /// every temperature written in a text: where it stands with its unit, what it is of, its value; a difference
 /// ("+ 4.0 °C", "rise 2.0C", "3 °C higher", "2 C over target") is none
-fn temps_in(s: &str) -> Vec<(std::ops::Range<usize>, &'static str, f64)> {
+fn temps_in(s: &str) -> Vec<(std::ops::Range<usize>, String, f64)> {
     let num = |s: &str| s.char_indices().find(|(i, c)| !(c.is_ascii_digit() || (*c == '.' && s[i + 1..].starts_with(|c: char| c.is_ascii_digit())))).map(|x| x.0).unwrap_or(s.len());
     let unit = |s: &str| {
         let t = s.strip_prefix(' ').unwrap_or(s);
@@ -416,8 +416,11 @@ fn temps_in(s: &str) -> Vec<(std::ops::Range<usize>, &'static str, f64)> {
         }
         let Ok(x) = s[d..e].parse::<f64>() else { continue };
         // the log's average is of the hotter one, whatever stands before it
-        let of = if low.ends_with("avg=") { "cpu" } else { [("cpu", "cpu"), ("gpu", "gpu"), ("board", "board"), ("room", "room"), ("door", "room")].iter().filter_map(|k| low.rfind(k.0).map(|at| (at, k.1))).max().map(|x| x.1).unwrap_or("cpu") };
-        v.push((pre.len()..end, of, if neg.is_some() { -x } else { x }));
+        // "(cpu+board 67.1 C)": the keys themselves, joined
+        let key = word.rsplit([' ', '(']).next().unwrap_or("");
+        let keys = key.split('+').all(|k| ["cpu", "gpu", "board"].contains(&k.split('.').next().unwrap_or("")) && k.chars().all(|c| c.is_alphanumeric() || c == '.'));
+        let of = if keys { key } else if low.ends_with("avg=") { "cpu" } else { [("cpu", "cpu"), ("gpu", "gpu"), ("board", "board"), ("room", "room"), ("door", "room")].iter().filter_map(|k| low.rfind(k.0).map(|at| (at, k.1))).max().map(|x| x.1).unwrap_or("cpu") };
+        v.push((pre.len()..end, of.to_string(), if neg.is_some() { -x } else { x }));
     }
     v
 }
@@ -740,7 +743,7 @@ impl App {
         };
         for (r, of, v) in temps_in(s) {
             add(&s[at..r.start], c);
-            let b = if keys.is_empty() { self.reading_band(of, v) } else { self.hottest(keys, v) };
+            let b = if keys.is_empty() { self.hottest(&of.split('+').map(String::from).collect::<Vec<_>>(), v) } else { self.hottest(keys, v) };
             add(&s[r.clone()], if b == Band::None { c } else { self.look.band(b) });
             at = r.end;
         }
@@ -1615,7 +1618,7 @@ impl App {
                         }
                         let s = format!("{n} {}{}. Source key: {k}", t1(v), if b == Band::None { String::new() } else { format!(", {b:?}") });
                         resp.widget_info(|| WidgetInfo::labeled(Role::Label, true, &s));
-                        resp.on_hover_text(self.tint(&s, l.text, 13.0));
+                        resp.on_hover_text(self.tint_of(&[k.to_string()], &s, l.text, 13.0));
                     }
                 });
             }
@@ -2877,6 +2880,7 @@ mod tests {
         assert_eq!(f("CPU 70 -> 75 C, 1400 rpm -> steady 71.2 C"), "cpu:70|cpu:75 C|cpu:71.2 C");
         assert_eq!(f("no GPU temp since 10:00, last read 81 C (limit 90 C): held until it reads under 85 C"), "gpu:81 C|gpu:90 C|gpu:85 C");
         assert_eq!(f("follows the smoothed temp 61.9 °C, curve says 75% at 62.8 °C"), "cpu:61.9 °C|cpu:62.8 °C");
+        assert_eq!(f("headers: System Fan #1 -> 69% (cpu+board 67.1 C), Fan 2 -> 40% (board.vrmmos 62 C)"), "cpu+board:67.1 C|board.vrmmos:62 C");
         assert_eq!(f("min(outdoor + 4 C, roomTempC 24 C)"), "room:24 C");
         assert_eq!(temps_in("outdoor -3.5 °C")[0].2, -3.5);
     }
