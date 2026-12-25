@@ -162,7 +162,8 @@ Owner 2026-12-11: see every fan and pump speed, set each header. Two dashboard c
   colors, everywhere"): numbers in texts, tooltips and boxes, the x ticks, the "now" label, the points and the line of a
   curve chart (cut at the band limits; it was the accent). A difference (hysteresis, shift, rise, "+ 4.0 °C") has none.
   The value stands beside each colour, so colour is never alone (C-20). Room: cool to 30 °C, warm over it. A sensor
-  without limits of its own: warm from 60 °C, hot from 80 °C.
+  without limits of its own: warm from 60 °C, hot from 80 °C. A fan of two sources takes the limits of the one that
+  is hotter now, so one reading never has two colours.
 - Temperatures card: every temp the script reads (temps.cell): CPU and GPU first (labelled "fan source"), then board,
   then every board, CPU and GPU sensor by its usual name (TempNames: VRM MOS, VSoC MOS, PCH, PCIe x16, ...; never a
   raw key); the tooltip names the source key a header can use.

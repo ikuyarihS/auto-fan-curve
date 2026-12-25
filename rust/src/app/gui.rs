@@ -961,8 +961,15 @@ impl App {
             if (1.0..=115.0).contains(&v) { band(v, 60.0, 80.0) } else { Band::None },
         )
     }
-    /// the hottest band of what a fan or a curve follows
+    /// the band of what a fan or a curve follows: by the limits of the source that is the hotter one now (its
+    /// temperature is the one shown); with no reading of them, the hottest band of all
     fn hottest(&self, keys: &[String], v: f64) -> Band {
+        if let (true, Some(s)) = (keys.len() > 1, &self.live.status) {
+            let of = |k: &String| s.j.get("temps").items().iter().find(|t| t.get("key").text() == *k).and_then(|t| t.get("value").num());
+            if let Some((k, _)) = keys.iter().filter_map(|k| Some((k, of(k)?))).max_by(|a, b| a.1.total_cmp(&b.1)) {
+                return self.reading_band(k, v);
+            }
+        }
         keys.iter().map(|k| self.reading_band(k, v)).max_by_key(|b| *b as u8).unwrap_or(Band::None)
     }
     /// what a fan of the status follows; none named = the hotter of CPU and GPU
@@ -2872,6 +2879,22 @@ mod tests {
         assert_eq!(f("follows the smoothed temp 61.9 °C, curve says 75% at 62.8 °C"), "cpu:61.9 °C|cpu:62.8 °C");
         assert_eq!(f("min(outdoor + 4 C, roomTempC 24 C)"), "room:24 C");
         assert_eq!(temps_in("outdoor -3.5 °C")[0].2, -3.5);
+    }
+    #[test]
+    fn a_fan_of_two_sources_takes_the_limits_of_the_hotter_one() {
+        let mut p = Page::new("two", CFG, &[]);
+        let k = ["cpu".to_string(), "board".to_string()];
+        let mut at = |cpu: f64, board: f64| {
+            let s = format!(r#"{{"version":1,"at":"2026-01-05T08:00:00","headers":[],"temps":[{{"key":"cpu","value":{cpu}}},{{"key":"board","value":{board}}}]}}"#);
+            std::fs::write(p.app.cfg.with_file_name("fan-status.json"), s).unwrap();
+            p.app.live = Live::read(&p.app.cfg);
+            assert!(p.app.live.status.is_some());
+            (p.app.hottest(&k, 60.0), p.app.reading_band("cpu", 60.0), p.app.reading_band("board", 60.0))
+        };
+        let (b, cpu, board) = at(60.0, 37.0);
+        assert!(b == cpu && b != board);
+        let (b, _, board) = at(40.0, 60.0);
+        assert!(b == board);
     }
     const STATUS: &str = r#"{"version":1,"at":"2026-01-05T08:00:00","backend":"lhm","headers":[{"name":"System Fan #1","role":"case","enabled":true,"rpm":900,"pct":40,"mode":"software","source":["gpu","board"],"sourceTemp":55,"curve":[[35,35],[55,40],[75,100]],"minPct":35,"maxPct":100},{"name":"System Fan #4 / Pump","role":"pump","roleWhy":"config","rpm":3100,"mode":"readonly"}],"temps":[{"key":"cpu","name":"CPU","value":60}],"health":[]}"#;
 
