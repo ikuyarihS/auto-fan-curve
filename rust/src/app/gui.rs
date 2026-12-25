@@ -253,6 +253,8 @@ impl Live {
         self.auto.active(&self.profiles, &self.ctl)
     }
 }
+type Switching = (String, bool, String, f64, f64);
+type Tried = (Form, J, String, Switching);
 /// everything being edited; `was` is what the file held
 #[derive(Clone, PartialEq, Default)]
 struct Form {
@@ -286,16 +288,15 @@ impl Form {
         }
         e.extend(header_errors(&J::Arr(self.headers.clone())).into_iter().map(|x| (99, x)));
         let (a, b) = self.limits();
-        if a >= b {
-            e.push((98, format!("Warm from {} °C must be under hot from {} °C", net::g(a), net::g(b))));
-        }
+        e.extend(store::limits_error(a, b).map(|x| (98, x)));
         e
     }
     /// warm from, hot from, in °C (standard: owner 2026-12-25, "Bellow 60 is cool, 60-75 is warm, 75+ = hot")
     fn limits(&self) -> (f64, f64) {
         (self.num("tempWarmC"), self.num("tempHotC"))
     }
-    fn edits(&self, was: &Form) -> Vec<store::Edit> {
+    /// only what was changed here; `on` = the file as it is now
+    fn edits(&self, was: &Form, on: &J) -> Vec<store::Edit> {
         let mut e = vec![];
         for (k, v) in &self.nums {
             if was.nums.iter().find(|x| x.0 == *k).map(|x| x.1) != Some(*v) {
@@ -311,7 +312,7 @@ impl Form {
             e.push(edit("curve", curve_json(&self.curve)));
         }
         if self.headers != was.headers {
-            e.push(edit("headers", J::Arr(self.headers.clone())));
+            e.push(edit("headers", store::patch_headers(on.get("headers"), &was.headers, &self.headers)));
         }
         if self.mode != was.mode {
             e.push(edit("locationMode", self.mode.as_str()));
@@ -346,7 +347,15 @@ pub struct App {
     was: Form,
     load_error: String,
     /// boxes with text that is no number: Save stays off
-    bad: Vec<Id>,
+    /// boxes that hold no number, with the page they are on
+    bad: Vec<(Id, Option<Tab>)>,
+    /// the boxes of this frame and the page drawn (None = the dashboard)
+    drawn: Vec<Id>,
+    page: Option<Tab>,
+    /// a box or a list was open when this frame began: Escape is for it
+    held: bool,
+    /// what the last failed save tried
+    failed: Option<Tried>,
     status: String,
     header: usize,
     // "Keep CPU under": (profile, value, save when)
@@ -637,6 +646,10 @@ impl App {
             was: Form::default(),
             load_error: String::new(),
             bad: vec![],
+            drawn: vec![],
+            page: None,
+            held: false,
+            failed: None,
             status: String::new(),
             header: 0,
             target: None,
@@ -692,6 +705,49 @@ impl App {
         self.load_switching();
         let n = self.live.active();
         self.pick_edit(&n);
+    }
+    /// what was typed into the boxes is gone: another fan, profile or curve stands in them now
+    fn fresh_boxes(&mut self, ctx: &Context) {
+        ctx.data_mut(|d| d.clear());
+        self.bad.clear();
+    }
+    /// the switching and the profile being edited follow the file; what was changed here and not saved stays
+    fn follow(&mut self) {
+        let (games, sw, was) = (self.games.clone(), self.sw.clone(), self.sw_was.clone());
+        self.load_switching();
+        let there = |n: &str| self.live.profiles.find(n).is_some();
+        if games != was.0 {
+            self.games = games;
+        }
+        // a name of a profile that is gone is no choice any more
+        if sw.0 != was.1 .0 && there(&sw.0) {
+            self.sw.0 = sw.0;
+        }
+        if sw.1 != was.1 .1 {
+            self.sw.1 = sw.1;
+        }
+        if sw.2 != was.1 .2 && there(&sw.2) {
+            self.sw.2 = sw.2;
+        }
+        if sw.3 != was.1 .3 {
+            self.sw.3 = sw.3;
+        }
+        if sw.4 != was.1 .4 {
+            self.sw.4 = sw.4;
+        }
+        match self.live.profiles.find(&self.edit_name).map(|e| e.body.clone()) {
+            Some(b) if b != self.body_was => {
+                let now = store::patch(&b, &self.body_was, &self.edit_body);
+                let n = self.edit_name.clone();
+                self.pick_edit(&n);
+                self.edit_body = now;
+            }
+            None if self.edit_body == self.body_was => {
+                let n = self.live.profiles.default.clone();
+                self.pick_edit(&n);
+            }
+            _ => {}
+        }
     }
     fn load_switching(&mut self) {
         let c = &self.live.cfg;
@@ -801,14 +857,15 @@ impl App {
             self.read_at = now;
             self.live = Live::read(&self.cfg);
             // the file changed elsewhere (the fan task, an editor): taken over unless something is being edited here
-            if self.form == self.was && self.load_error.is_empty() {
+            if self.load_error.is_empty() {
                 if let Ok(c) = store::load(&self.cfg) {
                     let f = Form::of(&c);
-                    if f != self.was {
+                    if self.form == self.was && f != self.was {
                         self.form = f;
                         self.was = self.form.clone();
                         self.header = self.header.min(self.form.headers.len().saturating_sub(1));
                     }
+                    self.follow();
                 }
             }
             if self.jobs.len() < 8 {
@@ -896,7 +953,8 @@ impl App {
         let id = ui.make_persistent_id(("num", key));
         let was = *v;
         let mut text = ui.data(|d| d.get_temp::<String>(id)).unwrap_or_else(|| net::g(*v));
-        let bad = self.bad.contains(&id);
+        let bad = is_bad(&self.bad, id);
+        self.drawn.push(id);
         let ink = self.look.band(self.box_of(key).map(|k| self.hottest(&k, *v)).unwrap_or(Band::None));
         // the one box of the dashboard has its buttons on both sides
         let big_box = key == "target";
@@ -933,12 +991,12 @@ impl App {
                     if r.changed() {
                         match store::parse_number(&text, hi) {
                             Some(n) => {
-                                self.bad.retain(|x| *x != id);
+                                self.bad.retain(|x| x.0 != id);
                                 *v = n.clamp(lo, hi);
                             }
                             None => {
-                                if !self.bad.contains(&id) {
-                                    self.bad.push(id);
+                                if !is_bad(&self.bad, id) {
+                                    self.bad.push((id, self.page));
                                 }
                             }
                         }
@@ -961,13 +1019,13 @@ impl App {
                         // onto the step grid, then on
                         let n = (((*v / step).round() + by * big) * step).clamp(lo, hi);
                         *v = net::rd(n, 4);
-                        self.bad.retain(|x| *x != id);
+                        self.bad.retain(|x| x.0 != id);
                         ui.data_mut(|d| d.remove_temp::<String>(id));
                     }
-                    if r.lost_focus() && !self.bad.contains(&id) {
+                    if r.lost_focus() && !is_bad(&self.bad, id) {
                         ui.data_mut(|d| d.remove_temp::<String>(id));
                     }
-                    if !r.has_focus() && !self.bad.contains(&id) && by == 0.0 && !r.changed() {
+                    if !r.has_focus() && !is_bad(&self.bad, id) && by == 0.0 && !r.changed() {
                         ui.data_mut(|d| d.remove_temp::<String>(id));
                     }
                 });
@@ -977,7 +1035,7 @@ impl App {
             pressed += step_button(ui, G_ADD, 1.0, "more");
             if pressed != 0.0 {
                 *v = (net::rint(*v / step) + pressed * if ui.input(|i| i.modifiers.shift) { 5.0 } else { 1.0 }).mul_add(step, 0.0).clamp(lo, hi);
-                self.bad.retain(|x| *x != id);
+                self.bad.retain(|x| x.0 != id);
                 ui.data_mut(|d| d.remove_temp::<String>(id));
             }
         }
@@ -1771,10 +1829,17 @@ impl App {
         if !self.bad.is_empty() {
             errs.insert(0, "A box holds no number".into());
         }
-        let (t, c) = if !dirty || self.status.starts_with("Not saved") {
-            (self.status.clone(), if dirty { l.error } else { l.dim })
+        // the reason of a save that failed goes with the next edit
+        if self.failed.as_ref().is_some_and(|f| *f != self.tried()) {
+            self.failed = None;
+            self.status.clear();
+        }
+        let (t, c) = if !dirty {
+            (self.status.clone(), l.dim)
         } else if let Some(e) = errs.first() {
             (e.clone(), l.error)
+        } else if self.failed.is_some() {
+            (self.status.clone(), l.error)
         } else {
             ("Not saved yet".into(), l.text)
         };
@@ -1797,9 +1862,13 @@ impl App {
             });
         });
     }
+    fn tried(&self) -> Tried {
+        (self.form.clone(), self.edit_body.clone(), self.games.clone(), self.sw.clone())
+    }
     fn revert(&mut self, ctx: &Context) {
         let (n, h) = (self.edit_name.clone(), self.header);
-        ctx.data_mut(|d| d.clear());
+        self.fresh_boxes(ctx);
+        self.failed = None;
         self.load();
         self.pick_edit(&n);
         self.header = h.min(self.form.headers.len().saturating_sub(1));
@@ -1808,7 +1877,7 @@ impl App {
     fn settings(&mut self, ui: &mut Ui) {
         let l = self.look;
         ui.horizontal(|ui| {
-            if self.button(ui, G_BACK, "Back", true).clicked() || ui.input(|i| i.key_pressed(Key::Escape)) && ui.memory(|m| m.focused().is_none()) {
+            if self.button(ui, G_BACK, "Back", true).clicked() || ui.input(|i| i.key_pressed(Key::Escape)) && !self.held {
                 self.open = false;
             }
             ui.label(RichText::new("Settings").font(semi(22.0)).color(l.text));
@@ -1853,6 +1922,8 @@ impl App {
                         ui.add(Label::new(RichText::new(&self.load_error).color(l.error)).wrap());
                     }
                     let errs = self.form.errors();
+                    // set here: a click in the list above has just picked it
+                    self.page = Some(self.tab);
                     match self.tab {
                         Tab::General => self.tab_general(ui),
                         Tab::Profiles => self.tab_profiles(ui),
@@ -1893,38 +1964,44 @@ impl App {
     }
     /// everything not saved yet, whichever page it is on; what fails stays in its boxes
     fn save(&mut self, ctx: &Context) {
-        let mut bad = vec![];
-        if self.edit_body != self.body_was {
-            let n = self.edit_name.clone();
-            match store::save_profile(&self.cfg, &n, self.edit_body.clone()) {
-                Ok(_) => {
-                    self.live = Live::read(&self.cfg);
-                    self.pick_edit(&n);
+        let mut restart = false;
+        // one write under one lock, onto the file as it is now
+        let r = store::save_with(&self.cfg, |c| {
+            let mut e = vec![];
+            if self.edit_body != self.body_was {
+                let set = store::Profiles::of(c);
+                let b = store::patch(set.find(&self.edit_name).map(|p| &p.body).unwrap_or(&self.body_was), &self.body_was, &self.edit_body);
+                let bad = store::profile_errors(&b);
+                if !bad.is_empty() {
+                    return Err(bad.join("; "));
                 }
-                Err(e) => bad.push(e),
+                e.push(store::profile_edit(c, &self.edit_name, b));
             }
+            e.extend(self.switching(c));
+            let f = self.form.edits(&self.was, c);
+            // the fan task reads headers again by itself and never reads the colours; the other keys only when it starts
+            restart = f.iter().any(|x| x.0[0] != "headers" && !FIELDS.iter().any(|f| f.group == store::COLOURS && f.key == x.0[0]));
+            e.extend(f);
+            Ok(e)
+        });
+        if let Err(e) = r {
+            self.status = format!("Not saved: {e}");
+            self.failed = Some(self.tried());
+            return;
         }
-        if (&self.games, &self.sw) != (&self.sw_was.0, &self.sw_was.1) {
-            if let Err(e) = self.save_switching() {
-                bad.push(e);
-            }
+        self.failed = None;
+        if let Ok(c) = store::load(&self.cfg) {
+            self.form = Form::of(&c);
         }
-        let e = self.form.edits(&self.was);
-        // the fan task reads headers again by itself and never reads the colours; the other keys only when it starts
-        let restart = e.iter().any(|x| x.0[0] != "headers" && !FIELDS.iter().any(|f| f.group == store::COLOURS && f.key == x.0[0]));
-        match store::save(&self.cfg, &e) {
-            Ok(_) => {
-                self.was = self.form.clone();
-                self.live = Live::read(&self.cfg);
-                self.status = "Saved.".into();
-                if restart && self.live_cfg && self.task.running() {
-                    self.act(ctx, "Saved, restarting the fan task", sys::restart_if_running);
-                }
-            }
-            Err(x) => bad.push(x),
-        }
-        if !bad.is_empty() {
-            self.status = format!("Not saved: {}", bad.join("; "));
+        self.was = self.form.clone();
+        self.header = self.header.min(self.form.headers.len().saturating_sub(1));
+        self.live = Live::read(&self.cfg);
+        self.load_switching();
+        let n = self.edit_name.clone();
+        self.pick_edit(&n);
+        self.status = "Saved.".into();
+        if restart && self.live_cfg && self.task.running() {
+            self.act(ctx, "Saved, restarting the fan task", sys::restart_if_running);
         }
     }
     fn tab_curve(&mut self, ui: &mut Ui, errs: &[(usize, String)]) {
@@ -1968,7 +2045,7 @@ impl App {
         }
         if let Some(i) = del {
             self.form.curve.remove(i);
-            ui.ctx().data_mut(|d| d.clear());
+            self.fresh_boxes(ui.ctx());
         }
         if self.button(ui, G_ADD, "Add point", self.form.curve.len() < 16).clicked() {
             let l = *self.form.curve.last().unwrap_or(&(50.0, lo));
@@ -1982,6 +2059,7 @@ impl App {
             for (k, s) in store::STARTS.iter().enumerate() {
                 if ui.button(s.0).clicked() {
                     self.form.curve = store::start_curve(k, lo, hi);
+                    self.fresh_boxes(ui.ctx());
                 }
             }
         });
@@ -1991,6 +2069,7 @@ impl App {
             ui.horizontal(|ui| {
                 ui.label(store::WORK);
                 if ui.button("Load").clicked() {
+                    self.fresh_boxes(ui.ctx());
                     for (p, v) in store::work_edits() {
                         match (p[0].as_str(), &v) {
                             ("curve", _) => self.form.curve = v.items().iter().map(|q| (q.arr()[0].num().unwrap(), q.arr()[1].num().unwrap())).collect(),
@@ -2015,6 +2094,7 @@ impl App {
                     ui.add(Label::new(&n).truncate());
                     if ui.button("Load").clicked() {
                         self.form.curve = c.clone();
+                        self.fresh_boxes(ui.ctx());
                         self.preset_note = format!("{n} loaded: Save writes it.");
                     }
                     if ui.button("Delete").clicked() {
@@ -2052,7 +2132,7 @@ impl App {
         self.header = self.header.min(names.len() - 1);
         if let Some(i) = self.combo(ui, "hdr", "Fan header", &names[self.header], &names, ui.available_width().min(420.0) - 8.0) {
             self.header = i;
-            ui.ctx().data_mut(|d| d.clear());
+            self.fresh_boxes(ui.ctx());
         }
         let i = self.header;
         let mut h = self.form.headers[i].clone();
@@ -2147,7 +2227,7 @@ impl App {
         }
         if let Some(k) = del {
             c.remove(k);
-            ui.ctx().data_mut(|d| d.clear());
+            self.fresh_boxes(ui.ctx());
         }
         if self.button(ui, G_ADD, "Add point", c.len() < 16).clicked() {
             let l = *c.last().unwrap_or(&(40.0, 35.0));
@@ -2231,7 +2311,7 @@ impl App {
         let held = self.edit_body != self.body_was;
         let to = line(&look, ui, "Profile", if held { "Save or revert first to pick another one." } else { "" }, |ui| ui.add_enabled_ui(!held, |ui| self.combo(ui, "ep", "Profile to edit", &cur, names, CTL)).inner);
         if let Some(i) = to {
-            ui.ctx().data_mut(|d| d.clear());
+            self.fresh_boxes(ui.ctx());
             self.pick_edit(&names[i]);
         }
         self.body_num(ui, "", "cpuTargetC", "CPU target (°C)", 40.0, 95.0, 75.0, "Learning keeps the CPU under this. Lower is cooler and louder.");
@@ -2284,10 +2364,11 @@ impl App {
                 self.live = Live::read(&self.cfg);
                 let next = if bi { n } else { self.live.profiles.default.clone() };
                 self.pick_edit(&next);
+                self.follow();
                 if let Err(e) = r {
                     self.edit_note = format!("Not removed: {e}");
                 }
-                ui.ctx().data_mut(|d| d.clear());
+                self.fresh_boxes(ui.ctx());
             }
         });
         ui.add(Label::new(self.small(self.edit_note.clone())).wrap());
@@ -2336,7 +2417,10 @@ impl App {
                 });
             }
         }
-        if fans.is_empty() {
+        if fans.is_empty() && self.own_curves() {
+            let off = self.live.status.is_none();
+            ui.add(Label::new(self.small(if off { "Fan control is off: turn it on in General to hold a fan." } else { "No fan here can be held." })).wrap());
+        } else if fans.is_empty() {
             let (mut on, mut v) = (self.live.ctl.pin_rpm.is_some(), self.live.ctl.pin_rpm.unwrap_or(3500) as f64);
             let mut ch = false;
             ch |= toggle_line(&look, ui, "Hold the fan", "", &mut on, true);
@@ -2352,29 +2436,42 @@ impl App {
             });
         }
     }
-    fn save_switching(&mut self) -> Result<(), String> {
-        let procs: Vec<J> = self.games.split([',', '\n', ';']).map(|p| win::bare(p.trim())).filter(|p| !p.is_empty()).map(J::from).collect();
-        let c = &self.live.cfg;
+    /// the switching keys that were changed here
+    fn switching(&self, c: &J) -> Vec<store::Edit> {
+        let (now, (games, was)) = (&self.sw, &self.sw_was);
+        let mut e = vec![];
+        if now.0 != was.0 {
+            e.push(edit("profile", now.0.as_str()));
+        }
+        if now.1 != was.1 {
+            e.push(edit("autoProfile.enabled", now.1));
+        }
+        if now.4 != was.4 {
+            e.push(edit("autoProfile.holdSec", now.4));
+        }
         // only the first rule is edited here; any further rule of the file stays
         let mut rules: Vec<J> = c.get("autoProfile").get("rules").items().into_iter().cloned().collect();
-        let mut r = rules.first().cloned().unwrap_or(J::Obj(vec![]));
-        r.set("profile", self.sw.2.as_str().into());
-        r.set("processes", J::Arr(procs));
-        if self.sw.3 > 0.0 {
-            r.set("gpuLoadPct", self.sw.3.into());
-        } else {
-            r.remove("gpuLoadPct");
+        let new = rules.is_empty();
+        let (g, p, l) = (self.games != *games, now.2 != was.2, now.3 != was.3);
+        if g || p || l || new && now.1 && !was.1 {
+            if new {
+                rules.push(J::Obj(vec![]));
+            }
+            let r = &mut rules[0];
+            if p || new {
+                r.set("profile", now.2.as_str().into());
+            }
+            if g || new {
+                r.set("processes", J::Arr(self.games.split([',', '\n', ';']).map(|p| win::bare(p.trim())).filter(|p| !p.is_empty()).map(J::from).collect()));
+            }
+            if (l || new) && now.3 > 0.0 {
+                r.set("gpuLoadPct", now.3.into());
+            } else if l {
+                r.remove("gpuLoadPct");
+            }
+            e.push(edit("autoProfile.rules", J::Arr(rules)));
         }
-        if rules.is_empty() {
-            rules.push(r);
-        } else {
-            rules[0] = r;
-        }
-        let e = [edit("profile", self.sw.0.as_str()), edit("autoProfile.enabled", self.sw.1), edit("autoProfile.rules", J::Arr(rules)), edit("autoProfile.holdSec", self.sw.4)];
-        store::save(&self.cfg, &e)?;
-        self.live = Live::read(&self.cfg);
-        self.load_switching();
-        Ok(())
+        e
     }
     fn tab_general(&mut self, ui: &mut Ui) {
         let l = self.look;
@@ -2625,6 +2722,8 @@ impl App {
                 self.job(&ctx, || Msg::Update(sys::check_update(), false));
             }
         }
+        self.drawn.clear();
+        self.page = None;
         let l = self.look;
         CentralPanel::default().frame(Frame::NONE.fill(l.page).inner_margin(Margin { left: 16, right: 10, top: 14, bottom: 0 })).show(ui, |ui| {
             if self.open {
@@ -2638,7 +2737,17 @@ impl App {
             });
             self.save_bar(ui);
         });
+        // a box that is gone from its page cannot be put right, so it blocks nothing
+        let n = self.bad.len();
+        self.bad.retain(|b| self.drawn.contains(&b.0) || b.1 != self.page && b.1.is_some());
+        if self.bad.len() != n {
+            ctx.request_repaint();
+        }
+        self.held = ctx.memory(|m| m.focused().is_some()) || Popup::is_any_open(&ctx);
     }
+}
+fn is_bad(bad: &[(Id, Option<Tab>)], id: Id) -> bool {
+    bad.iter().any(|b| b.0 == id)
 }
 fn d_is_poll(t: &Task) -> bool {
     t.detail == "poll"
@@ -3193,6 +3302,161 @@ mod tests {
         p.click("Revert");
         assert!(!p.app.dirty() && p.app.edit_name == to);
         assert_eq!((p.app.edit_body.get("gpuTargetC").num(), p.app.sw.4), (Some(71.0), 90.0));
+    }
+    /// a frame that reads the files again, as every 3 s
+    fn reread(p: &mut Page) {
+        p.app.read_at = 0;
+        p.app.refresh(&p.ctx.clone());
+        p.frame(vec![]);
+    }
+    fn write(p: &Page, f: impl FnOnce(&mut J)) {
+        let mut c = p.cfg();
+        f(&mut c);
+        std::fs::write(&p.app.cfg, c.compact()).unwrap();
+    }
+    #[test]
+    fn a_bad_box_that_is_gone_blocks_nothing() {
+        // the removed point of the one curve: the bad one, and the last one with the bad one before it
+        for (bad, gone) in [("Point 2 temp", "Remove point 2"), ("Point 3 temp", "Remove point 1"), ("Point 3 rpm", "Quiet")] {
+            let mut p = Page::new("gone", CFG, &[]);
+            p.click("Settings");
+            p.click("Fan curve");
+            p.type_in(bad, "abc");
+            assert_eq!(p.app.bad.len(), 1);
+            p.click(gone);
+            p.frame(vec![]);
+            assert!(p.app.bad.is_empty() && !p.has("A box holds no number"), "{bad} after {gone}");
+            let n = p.app.form.curve.clone();
+            p.click("Save");
+            assert_eq!(store::curve_of(&p.cfg()), n, "{bad} after {gone}");
+        }
+        // another fan stands in the boxes
+        let mut p = Page::new("gone2", HDR, &[("fan-status.json", STATUS)]);
+        p.click("Settings");
+        p.click("Fans");
+        p.type_in("Point 1 percent", "x");
+        p.app.header = 1;
+        p.frame(vec![]);
+        p.frame(vec![]);
+        assert!(p.app.bad.is_empty());
+        // on another page it still blocks: it is there when one goes back
+        let mut p = Page::new("gone3", CFG, &[]);
+        p.click("Settings");
+        p.click("Advanced");
+        p.type_in("Min fan (rpm)", "x");
+        p.click("General");
+        assert!(p.app.bad.len() == 1 && p.has("A box holds no number"));
+    }
+    #[test]
+    fn a_save_leaves_what_changed_elsewhere() {
+        for seen in [false, true] {
+            let mut p = Page::new("else", CFG, &[]);
+            p.click("Settings");
+            p.click("Profiles");
+            let to = p.app.edit_name.clone();
+            p.type_in("GPU target (°C)", "71");
+            p.type_in("Stay after the game (s)", "90");
+            write(&p, |c| {
+                let mut b = store::Profiles::of(c).find(&to).unwrap().body.clone();
+                b.set("cpuTargetC", 66.into());
+                let mut all = c.get("profiles").clone();
+                if !all.is_obj() {
+                    all = J::Obj(vec![]);
+                }
+                all.set(&to, b);
+                c.set("profiles", all);
+                c.set("profile", "Quiet".into());
+                c.set("intervalSec", 7.into());
+            });
+            if seen {
+                reread(&mut p);
+                assert_eq!((p.app.edit_body.get("cpuTargetC").num(), p.app.edit_body.get("gpuTargetC").num(), p.app.sw.0.as_str()), (Some(66.0), Some(71.0), "Quiet"));
+            }
+            p.click("Save");
+            let c = p.cfg();
+            let b = c.get("profiles").get(&to);
+            assert_eq!((b.get("cpuTargetC").num(), b.get("gpuTargetC").num()), (Some(66.0), Some(71.0)));
+            assert_eq!((c.get("profile").text().as_str(), c.get("autoProfile").get("holdSec").num(), c.get("intervalSec").num()), ("Quiet", Some(90.0), Some(7.0)));
+            assert!(!p.app.dirty() && p.app.form.num("intervalSec") == 7.0);
+        }
+        // one fan here, another one there
+        let two = HDR.replace(r#"{"match":"System Fan #4"#, r#"{"match":"CPU Fan","role":"radiator","enabled":true,"source":["cpu"],"minPct":30,"maxPct":100,"curve":[[35,35],[75,100]]},{"match":"System Fan #4"#);
+        let mut p = Page::new("else2", &two, &[("fan-status.json", STATUS)]);
+        p.app.header = 0;
+        p.click("Settings");
+        p.click("Fans");
+        p.type_in("Slowest (%)", "40");
+        let now = std::fs::read_to_string(&p.app.cfg).unwrap().replace(r#""minPct":30"#, r#""minPct":44"#).replace(r#""maxPct":100,"curve":[[35,35],[55"#, r#""maxPct":90,"curve":[[35,35],[55"#);
+        std::fs::write(&p.app.cfg, now).unwrap();
+        p.click("Save");
+        let h: Vec<_> = p.cfg().get("headers").arr().iter().map(|h| (h.get("minPct").num(), h.get("maxPct").num())).collect();
+        assert_eq!(h[..2], [(Some(40.0), Some(90.0)), (Some(44.0), Some(100.0))]);
+    }
+    #[test]
+    fn a_deleted_profile_never_comes_back() {
+        let mut p = Page::new("deldef", CFG, &[]);
+        store::save_profile(&p.app.cfg, "Mine", obj! { "cpuTargetC" => 70 }).unwrap();
+        store::save(&p.app.cfg, &[edit("profile", "Mine")]).unwrap();
+        reread(&mut p);
+        assert_eq!(p.app.sw.0, "Mine");
+        p.click("Settings");
+        p.click("Profiles");
+        p.app.pick_edit("Mine");
+        p.type_in("Stay after the game (s)", "90");
+        p.click("Delete profile");
+        assert!(p.app.sw.0 == "Balanced" && p.app.sw.4 == 90.0);
+        p.click("Save");
+        let c = p.cfg();
+        assert_eq!((c.get("profile").text().as_str(), c.get("autoProfile").get("holdSec").num(), c.get("profiles").has("Mine")), ("Balanced", Some(90.0), false));
+    }
+    #[test]
+    fn a_locked_file_is_waited_for_once_and_the_newest_reason_shows() {
+        let mut p = Page::new("lock", CFG, &[]);
+        p.click("Settings");
+        p.click("Profiles");
+        p.type_in("GPU target (°C)", "71");
+        p.type_in("Stay after the game (s)", "90");
+        p.click("Advanced");
+        p.type_in("Check every (s)", "5");
+        let l = crate::files::lock_config(&p.app.cfg, || {}).ok().unwrap();
+        let t = std::time::Instant::now();
+        p.click("Save");
+        assert!(t.elapsed().as_secs() < 9 && p.app.status.matches("busy").count() == 1, "{}", p.app.status);
+        assert!(p.app.dirty() && p.has("Not saved: "));
+        drop(l);
+        p.type_in("Min fan (rpm)", "x");
+        assert!(p.has("A box holds no number") && !p.has("Not saved: "));
+        p.type_in("Min fan (rpm)", "2500");
+        assert!(p.has("Not saved yet"));
+        p.click("Save");
+        assert!(!p.app.dirty() && p.cfg().get("minRpm").num() == Some(2500.0));
+    }
+    #[test]
+    fn escape_leaves_the_box_first() {
+        let esc = || Event::Key { key: Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE };
+        let mut p = Page::new("esc", CFG, &[]);
+        p.click("Settings");
+        p.click("Advanced");
+        p.click("Min fan (rpm)");
+        p.frame(vec![esc()]);
+        assert!(p.app.open);
+        p.frame(vec![]);
+        p.frame(vec![esc()]);
+        assert!(!p.app.open);
+        p.frame(vec![]);
+        p.click("Settings");
+        p.click("Profiles");
+        p.click("Profile to edit");
+        p.frame(vec![esc()]);
+        assert!(p.app.open);
+    }
+    #[test]
+    fn fans_of_their_own_are_no_one_fan_to_hold() {
+        let mut p = Page::new("holdoff", HDR, &[("fan-status.json", "{}")]);
+        p.app.live.status = None;
+        p.click("Settings");
+        p.click("Fans");
+        assert!(p.has("Fan control is off") && !p.has("Hold the fan"));
     }
     #[test]
     fn a_broken_config_is_never_saved_over() {

@@ -178,13 +178,21 @@ fn put(t: &str, path: &[String], v: &J) -> Result<String, String> {
 }
 /// all edits or none; true = the file changed. The old file is kept as .bak
 pub fn save(cfg: &Path, edits: &[Edit]) -> Result<bool, String> {
+    write(cfg, false, |_| Ok(edits.to_vec()))
+}
+/// the same with the edits made from the file as it is once the lock is held: what changed there meanwhile stays, and
+/// what does not go together with it is refused
+pub fn save_with(cfg: &Path, edits: impl FnOnce(&J) -> Result<Vec<Edit>, String>) -> Result<bool, String> {
+    write(cfg, true, edits)
+}
+fn write(cfg: &Path, check: bool, edits: impl FnOnce(&J) -> Result<Vec<Edit>, String>) -> Result<bool, String> {
     let _l = files::lock_config(cfg, || {})?;
     let raw = std::fs::read(cfg).map_err(|e| e.to_string())?;
     let raw = String::from_utf8(raw).map_err(|_| "the file is not UTF-8 text")?;
     let bom = raw.starts_with('\u{feff}');
     let mut t = raw.trim_start_matches('\u{feff}').to_string();
     let was = J::parse(&t)?;
-    for (p, v) in edits {
+    for (p, v) in &edits(&was)? {
         let mut cur = &was;
         for k in p {
             cur = cur.get(k);
@@ -195,7 +203,11 @@ pub fn save(cfg: &Path, edits: &[Edit]) -> Result<bool, String> {
         }
         t = put(&t, p, v)?;
     }
-    strict(&t)?;
+    let (old, new) = (validate(&was), strict(&t)?);
+    let bad: Vec<String> = validate(&new).into_iter().filter(|e| check && !old.contains(e)).collect();
+    if !bad.is_empty() {
+        return Err(bad.join("; "));
+    }
     let new = if bom { format!("\u{feff}{t}") } else { t };
     if new == raw {
         return Ok(false);
@@ -211,6 +223,41 @@ pub fn same(a: &J, b: &J) -> bool {
         (J::Obj(x), J::Obj(y)) => x.len() == y.len() && x.iter().all(|(k, v)| b.has(k) && same(v, b.get(k))),
         _ => a == b,
     }
+}
+/// what was changed from `was` to `now`, done to `on`: every key nobody touched here keeps the value it has there
+pub fn patch(on: &J, was: &J, now: &J) -> J {
+    if same(was, now) {
+        return on.clone();
+    }
+    if !(on.is_obj() && was.is_obj() && now.is_obj()) {
+        return now.clone();
+    }
+    let mut r = on.clone();
+    for (k, v) in now.entries() {
+        if !was.has(k) || !same(was.get(k), v) {
+            r.set(k, patch(on.get(k), was.get(k), v));
+        }
+    }
+    for (k, _) in was.entries().iter().filter(|x| !now.has(&x.0)) {
+        r.remove(k);
+    }
+    r
+}
+/// the edited header entries on those of the file, found by their name
+pub fn patch_headers(on: &J, was: &[J], now: &[J]) -> J {
+    let name = |h: &J| if h.get("match").truthy() { h.get("match").text() } else { h.get("name").text() };
+    let mut r: Vec<J> = on.items().into_iter().cloned().collect();
+    for (i, h) in now.iter().enumerate() {
+        let w = was.get(i).unwrap_or(&J::Null);
+        if same(w, h) {
+            continue;
+        }
+        match r.iter().position(|x| name(x).eq_ignore_ascii_case(&name(h))) {
+            Some(k) => r[k] = patch(&r[k], w, h),
+            None => r.push(h.clone()),
+        }
+    }
+    J::Arr(r)
 }
 pub fn load(cfg: &Path) -> Result<J, String> {
     let j = files::read(cfg).and_then(|t| strict(&t))?;
@@ -357,7 +404,11 @@ pub fn validate(c: &J) -> Vec<String> {
     }
     e.extend(curve_errors(&curve_of(c), min, max).into_iter().map(|x| x.1));
     e.extend(header_errors(c.get("headers")));
+    e.extend(limits_error(n("tempWarmC", 60.0), n("tempHotC", 75.0)));
     e
+}
+pub fn limits_error(warm: f64, hot: f64) -> Option<String> {
+    (warm >= hot).then(|| format!("Warm from {} °C must be under hot from {} °C", net::g(warm), net::g(hot)))
 }
 /// a typed number: 3000, 3,000 and 3 000 (boxes that reach 1000), 63.5 and 63,5; anything else is no number
 pub fn parse_number(t: &str, max: f64) -> Option<f64> {
@@ -569,10 +620,12 @@ pub fn save_cpu_target(cfg: &Path, name: &str, v: f64) -> Result<bool, String> {
         None => save(cfg, &[(vec!["profiles".into(), e.name.clone()], b)]),
     }
 }
-pub fn save_profile(cfg: &Path, name: &str, body: J) -> Result<bool, String> {
-    let j = load(cfg)?;
+pub fn profile_edit(j: &J, name: &str, body: J) -> Edit {
     let k = j.get("profiles").entries().iter().find(|x| x.0.trim().eq_ignore_ascii_case(name.trim())).map(|x| x.0.clone()).unwrap_or(name.trim().into());
-    save(cfg, &[(vec!["profiles".into(), k], body)])
+    (vec!["profiles".into(), k], body)
+}
+pub fn save_profile(cfg: &Path, name: &str, body: J) -> Result<bool, String> {
+    save_with(cfg, |j| Ok(vec![profile_edit(j, name, body)]))
 }
 pub fn remove_profile(cfg: &Path, name: &str) -> Result<bool, String> {
     let j = load(cfg)?;
@@ -634,6 +687,17 @@ mod tests {
         assert!(save(&p, &[(vec!["minRpm".into()], J::Null)]).unwrap());
         assert!(load(&p).unwrap().get("minRpm").is_null() && load(&p).unwrap().has("x"));
         let _ = std::fs::remove_dir_all(p.parent().unwrap());
+    }
+    #[test]
+    fn the_colour_limits_stay_in_order() {
+        let e = |t: &str| validate(&J::parse(t).unwrap()).iter().filter(|e| e.starts_with("Warm from")).count();
+        assert_eq!([r#"{"tempWarmC":90}"#, r#"{"tempHotC":60}"#, r#"{"tempWarmC":65,"tempHotC":80}"#, "{}"].map(e), [1, 1, 0, 0]);
+    }
+    #[test]
+    fn a_patch_is_only_what_changed() {
+        let j = |t: &str| J::parse(t).unwrap();
+        let r = patch(&j(r#"{"a":9,"b":{"x":1,"y":7},"n":5}"#), &j(r#"{"a":1,"b":{"x":1,"y":2},"d":1}"#), &j(r#"{"a":1,"b":{"x":3,"y":2}}"#));
+        assert!(same(&r, &j(r#"{"a":9,"b":{"x":3,"y":7},"n":5}"#)), "{}", r.compact());
     }
     #[test]
     fn strict_only() {
