@@ -3,6 +3,10 @@
 - Two programs of 1.2 and 4.7 MB; no .NET, no browser engine, no graphics driver. About 10 MB of private memory for all three processes with the window closed.
 - If the control loop crashes or hangs, a watcher hands the fans back to the board and starts it again. Helper programs end with it.
 
+**New in 2.0.4:** the speeds beside a fan curve have colours too: each has the colour of the curve where it asks for that speed. The fan gauge of a laptop follows the same rule, so 2900 rpm is no longer orange while the curve is still blue there.
+
+**New in 2.0.4:** in a wide window the readings stand beside their gauges, not below them: the cards are 92 points high, not up to 164.
+
 **Fixed in 2.0.3:** the scheduled task no longer leaves an empty black window open; closing that window ended the fan control. The list of the busiest programs in the window follows again (`cpu-watch.log` went to the program's own folder).
 
 **Fixed in 2.0.3:** the fan task runs ahead of ordinary programs. The scheduler starts it below them, and on a PC with a full CPU and disk the loop could wait longer than 10 s for one reading; the watcher then took it for hung, gave the fans back to the board and started it again.

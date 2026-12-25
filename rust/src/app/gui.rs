@@ -81,6 +81,14 @@ enum Band {
     Warm,
     Hot,
 }
+/// the lowest temperature (30 or more) at which a curve asks for this speed
+fn reached(pts: &[(f64, f64)], v: f64) -> Option<f64> {
+    let first = pts.first()?;
+    if v <= first.1 {
+        return Some(30.0);
+    }
+    pts.windows(2).find(|w| w[1].1 >= v).map(|w| if w[1].1 == v || w[1].1 <= w[0].1 { w[1].0 } else { w[0].0 + (w[1].0 - w[0].0) * (v - w[0].1) / (w[1].1 - w[0].1) })
+}
 fn band(v: f64, warm: f64, hot: f64) -> Band {
     if v >= hot {
         Band::Hot
@@ -113,6 +121,8 @@ const G_SAVE: &str = "\u{E74E}";
 const G_SYNC: &str = "\u{E895}";
 const G_UNDO: &str = "\u{E7A7}";
 
+/// a reading's card this wide has its words beside the gauge, a narrower one below it
+const WIDE: f32 = 260.0;
 const SEMI: &str = "semi";
 const ICONS: &str = "icons";
 fn semi(size: f32) -> FontId {
@@ -1110,6 +1120,11 @@ impl App {
         }
         keys.iter().map(|k| self.reading_band(k, v)).max_by_key(|b| *b as u8).unwrap_or(Band::None)
     }
+    /// the band of a speed: that of the lowest temperature at which the curve asks for it, so the numbers of the speed
+    /// axis, the line and the gauge agree; a speed over the whole curve is hot
+    fn speed_band(&self, keys: &[String], pts: &[(f64, f64)], v: f64) -> Band {
+        reached(pts, v).map(|t| self.hottest(keys, t)).unwrap_or(if pts.is_empty() { Band::None } else { Band::Hot })
+    }
     /// what a fan of the status follows; none named = the hotter of CPU and GPU
     fn follows(h: &J) -> Vec<String> {
         let src: Vec<String> = h.get("source").items().iter().map(|s| s.text()).collect();
@@ -1164,7 +1179,8 @@ impl App {
         if b != Band::None {
             p.rect(r, 4.0, c.gamma_multiply(if l.dark { 0.12 } else { 0.08 }), Stroke::new(1.0, c), StrokeKind::Inside);
         }
-        let ctr = pos2(r.center().x, r.top() + 46.0);
+        let wide = w >= WIDE;
+        let ctr = if wide { pos2(r.left() + 52.0, r.center().y + 3.0) } else { pos2(r.center().x, r.top() + 46.0) };
         dial(&p, ctr, frac, l.text.gamma_multiply(0.12), c);
         // as large as fits inside the ring
         let mut sz = 18.0;
@@ -1176,19 +1192,21 @@ impl App {
             sz -= 1.0;
         };
         p.galley(ctr - ga.size() / 2.0, ga, c);
-        let mut y = r.top() + 84.0;
+        let lines = 1 + more.len();
+        let mut y = if wide { r.center().y - (20.0 + 17.0 * lines as f32) / 2.0 } else { r.top() + 84.0 };
+        let x = if wide { r.left() + 104.0 } else { r.center().x };
         let ga = p.layout_job(glyph_text(g, name, l.text, 14.0));
-        p.galley(pos2(r.center().x - ga.size().x / 2.0, y), ga, l.text);
+        p.galley(pos2(if wide { x } else { x - ga.size().x / 2.0 }, y), ga, l.text);
         y += 20.0;
         for (i, t) in std::iter::once(cue.to_string()).chain(more.iter().cloned()).enumerate() {
             let col = if i == 0 && b != Band::None { c } else { l.dim };
             // the line of the band is one colour, its limits included
             let mut j = if col == c { job(&[(&t, FontId::proportional(12.0), col)]) } else { self.tint(&t, col, 12.0) };
-            j.wrap.max_width = r.width() - 12.0;
+            j.wrap.max_width = if wide { r.right() - x - 8.0 } else { r.width() - 12.0 };
             j.wrap.max_rows = 1;
-            j.halign = Align::Center;
+            j.halign = if wide { Align::Min } else { Align::Center };
             let ga = p.layout_job(j);
-            p.galley(pos2(r.center().x, y), ga, col);
+            p.galley(pos2(x, y), ga, col);
             y += 17.0;
         }
         let words = format!("{name} {value} {unit}, {cue}");
@@ -1242,11 +1260,11 @@ impl App {
         if !self.per_header() {
             let (_, _, rpm) = self.fan_now();
             let (max, p1) = (self.was.num("maxRpm"), self.was.curve.first().map(|p| p.1).unwrap_or(0.0));
-            let b = rpm.map(|r| if r >= max { Band::Hot } else if r <= p1 { Band::Cool } else { Band::Warm }).unwrap_or(Band::None);
+            let b = rpm.map(|r| self.speed_band(&["cpu".to_string()], &self.was.curve, r)).unwrap_or(Band::None);
             let pc = |r: f64| net::rint(r * 100.0 / max.max(1.0));
             let cue = match (rpm, b) {
-                (Some(_), Band::Hot) => "Max fan".into(),
-                (Some(r), b) => format!("{}, {}% of max (idle {}%)", if b == Band::Cool { "Low" } else { "Mid" }, pc(r), pc(p1)),
+                (Some(r), _) if r >= max => "Max fan".into(),
+                (Some(r), b) => format!("{}{}% of max (idle {}%)", match b { Band::Cool => "Low, ", Band::Warm => "Mid, ", Band::Hot => "High, ", Band::None => "" }, pc(r), pc(p1)),
                 _ => "No reading".to_string(),
             };
             v.push((G_FANS, "Fan", rpm.map(|r| net::rint(r).to_string()).unwrap_or("-".into()), if rpm.is_some() { "rpm" } else { "" }, rpm.unwrap_or(0.0) / max.max(1.0), b, cue, vec![], String::new()));
@@ -1266,8 +1284,9 @@ impl App {
             cols -= 1;
         }
         let w = (full - gap * (cols - 1) as f32) / cols as f32;
-        let h = 130.0 + 17.0 * v.iter().map(|c| c.7.len()).max().unwrap_or(0) as f32;
         for r in v.chunks(cols) {
+            let more = r.iter().map(|c| c.7.len()).max().unwrap_or(0) as f32;
+            let h = if w >= WIDE { 92.0 } else { 130.0 + 17.0 * more };
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = gap;
                 for c in r {
@@ -1515,11 +1534,13 @@ impl App {
         let px = |t: f64| a.left() + ((t.clamp(x0, x1) - x0) / (x1 - x0)) as f32 * a.width();
         let py = |v: f64| a.bottom() - ((v.clamp(s.lo, s.hi) - s.lo) / (s.hi - s.lo).max(1.0)) as f32 * a.height();
         let heat = |t: f64| l.band(self.hottest(&s.of, t));
+        // a speed in rpm has the colour of its gauge; a percent keeps the colour of the temperature, as its gauge does
+        let speed = |v: f64, t: f64| if s.unit == "rpm" { l.band(self.speed_band(&s.of, s.pts, v)) } else { heat(t) };
         let f = FontId::proportional(12.0);
         p.text(pos2(a.left() - 6.0, r.top() + 20.0), Align2::RIGHT_BOTTOM, s.unit, f.clone(), l.dim);
         for t in &s.ticks {
             p.line_segment([pos2(a.left(), py(*t)), pos2(a.right(), py(*t))], Stroke::new(1.0, l.text.gamma_multiply(0.10)));
-            p.text(pos2(a.left() - 8.0, py(*t)), Align2::RIGHT_CENTER, net::g(*t), f.clone(), l.dim);
+            p.text(pos2(a.left() - 8.0, py(*t)), Align2::RIGHT_CENTER, net::g(*t), f.clone(), if s.pts.is_empty() { l.dim } else { l.band(self.speed_band(&s.of, s.pts, *t)) });
         }
         let step = if a.width() < 260.0 { 20 } else { 10 };
         for t in (30..=100).step_by(step) {
@@ -1588,12 +1609,12 @@ impl App {
             if let Some((v, t)) = &s.curve_now {
                 let c = pos2(x, py(*v));
                 p.circle(c, 5.0, heat(x_now), Stroke::new(1.5, l.card));
-                place(&mut used, t.clone(), heat(x_now), &[(c + vec2(9.0, 0.0), Align2::LEFT_CENTER), (c - vec2(9.0, 0.0), Align2::RIGHT_CENTER), (c + vec2(9.0, 14.0), Align2::LEFT_CENTER)]);
+                place(&mut used, t.clone(), speed(*v, x_now), &[(c + vec2(9.0, 0.0), Align2::LEFT_CENTER), (c - vec2(9.0, 0.0), Align2::RIGHT_CENTER), (c + vec2(9.0, 14.0), Align2::LEFT_CENTER)]);
             }
             if let Some((v, t)) = &s.set {
                 let c = pos2(x, py(*v));
                 p.circle(c, 6.0, heat(x_now), Stroke::new(3.0, l.ring));
-                place(&mut used, t.clone(), heat(x_now), &[(c + vec2(11.0, 5.0), Align2::LEFT_TOP), (c + vec2(-11.0, -5.0), Align2::RIGHT_BOTTOM), (c + vec2(-11.0, 5.0), Align2::RIGHT_TOP), (c + vec2(11.0, -5.0), Align2::LEFT_BOTTOM)]);
+                place(&mut used, t.clone(), speed(*v, x_now), &[(c + vec2(11.0, 5.0), Align2::LEFT_TOP), (c + vec2(-11.0, -5.0), Align2::RIGHT_BOTTOM), (c + vec2(-11.0, 5.0), Align2::RIGHT_TOP), (c + vec2(11.0, -5.0), Align2::LEFT_BOTTOM)]);
             }
         }
         let words = format!("Fan curve, {} points: {}{}", s.pts.len(), s.pts.iter().map(|q| format!("{} °C {} {}", net::g(q.0), net::g(q.1), s.unit)).collect::<Vec<_>>().join(", "), s.set.as_ref().map(|x| format!("; now {}", x.1)).unwrap_or_default());
@@ -3269,6 +3290,18 @@ mod tests {
         p.type_in("Pump speed, percent", "20");
         p.click("Save");
         assert_eq!(p.cfg().get("headers").arr()[1].get("pumpFixedPct").num(), Some(60.0));
+    }
+    #[test]
+    fn a_speed_has_the_colour_of_the_curve_where_it_reaches_it() {
+        let c = [(50.0, 2200.0), (60.0, 3000.0), (68.0, 3500.0), (74.0, 4000.0), (80.0, 4600.0), (86.0, 5000.0)];
+        let at = |v| reached(&c, v);
+        assert_eq!((at(2000.0), at(2200.0), at(2600.0), at(3000.0), at(5000.0), at(5100.0)), (Some(30.0), Some(30.0), Some(55.0), Some(60.0), Some(86.0), None));
+        // a flat part is reached at its start; a point dragged below its neighbour breaks nothing
+        assert_eq!(reached(&[(40.0, 2000.0), (50.0, 3000.0), (70.0, 3000.0), (80.0, 4000.0)], 3000.0), Some(50.0));
+        assert_eq!(reached(&[(40.0, 3000.0), (50.0, 2500.0), (60.0, 4000.0)], 3250.0), Some(55.0));
+        assert_eq!((reached(&[], 3000.0), reached(&[(50.0, 2500.0)], 2600.0)), (None, None));
+        let b: Vec<Band> = [2500.0, 3000.0, 4000.0, 4500.0].iter().map(|v| band(at(*v).unwrap(), 60.0, 75.0)).collect();
+        assert_eq!(b, [Band::Cool, Band::Warm, Band::Warm, Band::Hot]);
     }
     #[test]
     fn colour_limits_are_yours_and_the_fan_task_goes_on() {
