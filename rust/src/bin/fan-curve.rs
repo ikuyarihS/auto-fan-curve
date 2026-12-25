@@ -123,6 +123,9 @@ fn run(opt: Opt, worker: &str) -> i32 {
     }
     let watch = !one_shot && worker.is_empty() && !opt.restore_auto && !opt.dry && !opt.shadow;
     if watch {
+        if !opt.calibrate {
+            win::drop_own_console();
+        }
         return watcher(&opt);
     }
     // under a watcher: signs of life go to its page, and its end is noticed

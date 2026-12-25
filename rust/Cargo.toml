@@ -1,6 +1,6 @@
 [package]
 name = "auto-fan-curve"
-version = "2.0.2"
+version = "2.0.3"
 edition = "2021"
 license = "MIT AND MPL-2.0"
 description = "Auto fan curve for Windows PCs and laptops: control loop, tray and window"

@@ -459,6 +459,24 @@ pub fn quiet_crashes() {
     unsafe { SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX) };
 }
 
+/// Lets go of a console window made for this program alone (the scheduled task, a double-click): an empty black window that
+/// ends the program when somebody closes it. A console shared with a shell stays
+pub fn drop_own_console() {
+    use windows_sys::Win32::System::Console::*;
+    unsafe {
+        let mut pids = [0u32; 2];
+        if GetConsoleProcessList(pids.as_mut_ptr(), 2) != 1 || FreeConsole() == 0 {
+            return;
+        }
+        // the console's handles are gone with it; output sent to a file or a pipe keeps its own
+        for h in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+            if windows_sys::Win32::Storage::FileSystem::GetFileType(GetStdHandle(h)) == 0 {
+                SetStdHandle(h, std::ptr::null_mut());
+            }
+        }
+    }
+}
+
 /// a program without a console writes to the one it was started from, unless its output goes somewhere already
 pub fn use_parent_console() {
     use windows_sys::Win32::Storage::FileSystem::*;

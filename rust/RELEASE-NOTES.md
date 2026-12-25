@@ -3,6 +3,8 @@
 - Two programs of 1.2 and 4.7 MB; no .NET, no browser engine, no graphics driver. About 10 MB of private memory for all three processes with the window closed.
 - If the control loop crashes or hangs, a watcher hands the fans back to the board and starts it again. Helper programs end with it.
 
+**Fixed in 2.0.3:** the scheduled task no longer leaves an empty black window open; closing that window ended the fan control. The list of the busiest programs in the window follows again (`cpu-watch.log` went to the program's own folder).
+
 **New in 2.0.2:** each fan and pump in the Fans card is a round gauge: the arc is the percent set, the rpm is inside it.
 
 **Fixed in 2.0.1:** after the PC's clock was set back (a time sync, a dual boot), `thermal-log.csv` got no new rows until the clock had caught up, and `fan-auto.json` was written only when something changed, not every 30 s. The time in "next try at" for a Razer laptop is right too.

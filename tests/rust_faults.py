@@ -264,6 +264,41 @@ def broken(mk, name, breaks, why):
 
 
 @test
+def own_console(mk):
+    """the scheduled task gives the program a console window of its own: it must be gone, the loop running, and still stoppable"""
+    u32 = ctypes.WinDLL('user32')
+    pc = mk()
+    si = subprocess.STARTUPINFO(dwFlags=subprocess.STARTF_USESHOWWINDOW, wShowWindow=0)
+    pc.p = subprocess.Popen([pc.exe, '-Config', pc.cfg], env=pc.env, startupinfo=si, creationflags=subprocess.CREATE_NEW_CONSOLE)
+    own(pc.p.pid)
+    pc.pids.add(pc.p.pid)
+    ok(pc.driven() is not None, 'own console: the loop drives the fans')
+    pc.loop()
+
+    def windows():
+        v = []
+
+        def each(h, _):
+            n, p = ctypes.create_unicode_buffer(64), W.DWORD()
+            u32.GetClassNameW(W.HWND(h), n, 64)
+            u32.GetWindowThreadProcessId(W.HWND(h), ctypes.byref(p))
+            if n.value == 'ConsoleWindowClass':
+                v.append(p.value)
+            return True
+        u32.EnumWindows(ctypes.WINFUNCTYPE(W.BOOL, W.HWND, W.LPARAM)(each), 0)
+        return v
+    ok(pc.until(lambda: pc.p.pid not in windows(), 3) is not None, 'own console: no console window is left')
+    ok(running(pc.p.pid), 'own console: the watcher runs on without it')
+    a = pc.loop()
+    kill(a)
+    ok(pc.until(lambda: 'watcher: started again in' in pc.log(), 6) is not None, 'own console: the watcher still logs and starts the loop again')
+    ok(pc.driven() is not None, 'own console: driven again')
+    pc.loop()
+    open(os.path.join(pc.dir, 'fan-curve.stop'), 'w').close()
+    ok(pc.until(lambda: not pc.left(), 6) is not None, 'own console: Turn off ends it')
+
+
+@test
 def loop_killed(mk):
     broken(mk, 'loop killed', lambda pc, a: kill(a), 'watcher: the control loop ended with code 9')
 
@@ -1158,6 +1193,18 @@ def second_instance(mk):
     r = pc.run()
     ok(r.returncode == 0 and 'another instance runs' in r.stdout, 'a second start leaves the first alone')
     ok(pc.run('-RestoreAuto').returncode == 4 and pc.ctl()[0].startswith('soft'), '-RestoreAuto while the loop runs: exit 4, nothing changed')
+
+
+@test
+def busiest_programs(mk):
+    pc = mk({'cpuWatch': {'tempC': 1, 'loadPct': 1, 'cooldownSec': 1, 'top': 3}})
+    pc.start()
+    f = os.path.join(pc.dir, 'cpu-watch.log')
+    ok(pc.until(lambda: os.path.exists(f) and ' top: ' in open(f).read(), 8) is not None, 'busiest programs: cpu-watch.log is next to the config, where the window reads it')
+    ok(not os.path.exists(os.path.join(os.path.dirname(os.path.abspath(pc.exe)), 'cpu-watch.log')), 'busiest programs: none next to the program')
+    pc.loop()
+    open(os.path.join(pc.dir, 'fan-curve.stop'), 'w').close()
+    ok(pc.until(lambda: not pc.left(), 6) is not None, 'busiest programs: stopped, nothing left')
 
 
 @test

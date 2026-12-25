@@ -866,7 +866,8 @@ impl Engine {
             top.iter().map(|t| format!("{}({}) {}%", t.0, t.1, net::n(t.2, 1))).collect::<Vec<_>>().join(", ")
         );
         let name = w.get("log").text();
-        let p = if self.opt.shadow { &self.out_dir } else { &self.here }.join(if name.is_empty() { "cpu-watch.log" } else { &name });
+        // next to the config, where the window reads it
+        let p = self.out_dir.join(if name.is_empty() { "cpu-watch.log" } else { &name });
         if files::len(&p) > 1 << 20 {
             let _ = files::move_over(&p, &files::with_ext(&p, ".1"));
         }
