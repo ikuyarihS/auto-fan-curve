@@ -530,7 +530,7 @@ if ($l -match '0x0d81') { "Response Packet { status: 2, args: [0, 1, $($r / 100)
 
 @test
 def razer(mk):
-    pc = mk({'backend': 'razer', 'perHeader': False}, {'FANCURVE_TEST_RAZERMS': '3000', 'FANCURVE_TEST_HANGMS': '9000'})
+    pc = mk({'backend': 'razer', 'perHeader': False, 'hysteresisC': 3, 'rampDownEverySec': 2, 'curve': [[50, 2600], [60, 3000], [68, 3500], [86, 5000]]}, {'FANCURVE_TEST_RAZERMS': '3000', 'FANCURVE_TEST_HANGMS': '9000'})
     cli = os.path.join(pc.dir, 'razer-cli.ps1')
     open(cli, 'w').write(RAZER)
     c = json.load(open(pc.cfg))
@@ -541,10 +541,19 @@ def razer(mk):
     ok(pc.until(lambda: 'fan rpm' in calls() and os.path.exists(os.path.join(pc.dir, 'rpm')), 40) is not None, 'razer: the loop sets an rpm')
     # the window reads this: a steady fan writes no line in the log, so the file must follow the sensors by itself
     now = lambda: (rd(os.path.join(pc.dir, 'fan-auto.json')) or {}).get('now') or {}
-    pc.until(lambda: now().get('cpu') == 60.5, 30)
-    was = pc.log().count(' cpu ')
-    pc.set(cpu={'name': 'Fake CPU', 'temps': {'Core (Tctl/Tdie)': 60.8}})
-    ok(pc.until(lambda: now().get('cpu') == 60.8 and (now().get('rpm') or 0) > 0, 15) is not None and pc.log().count(' cpu ') - was <= 1, 'razer: fan-auto.json has the reading of now, with no new line in the log')
+    cpu = lambda t: pc.set(cpu={'name': 'Fake CPU', 'temps': {'Core (Tctl/Tdie)': t}})
+    polls = lambda: [x for x in pc.log().splitlines() if x[20:].startswith('cpu=')]
+    pc.until(lambda: now().get('cpu') == 60.5 and now().get('rpm') == 3000 and now().get('why') == '', 40)
+    was = len(polls())
+    cpu(60.8)
+    ok(was > 0 and pc.until(lambda: now().get('cpu') == 60.8 and now().get('rpm') == 3000, 15) is not None and len(polls()) == was, 'razer: fan-auto.json has the reading of now, with no new line in the log')
+    # cools one step under the curve point and comes back to it: the log's last line still says why the fan was over the curve
+    cpu(64)
+    pc.until(lambda: (now().get('rpm') or 0) > 3000 and now().get('avg') == 64, 20)
+    cpu(57.5)
+    ok(pc.until(lambda: 'hysteresis' in (now().get('why') or '') and now().get('rpm') == 3000, 30) is not None and 'why="hysteresis' in polls()[-1], 'razer: fan-auto.json says why the fan is over the curve')
+    cpu(60)
+    ok(pc.until(lambda: now().get('cpu') == 60 and now().get('avg') == 60 and now().get('why') == '', 20) is not None and 'why="hysteresis' in polls()[-1], 'razer: back on the curve, no reason any more, though the log still ends with one')
     kill(pc.loop())
     ok(pc.until(lambda: 'auto fan auto' in calls() and not os.path.exists(os.path.join(pc.dir, 'rpm')), 12) is not None, 'razer, loop killed: the watcher puts the fan back in auto')
     ok(pc.ctl() == Pc.AUTO, 'razer: no board header is written on a laptop')
@@ -557,6 +566,15 @@ def razer(mk):
     pc.loop()
     open(os.path.join(pc.dir, 'fan-curve.stop'), 'w').close()
     ok(pc.until(lambda: not pc.left(), 20) is not None and not os.path.exists(os.path.join(pc.dir, 'rpm')), 'razer: stopped, the fan in auto, nothing left')
+
+
+@test
+def no_tach(mk):
+    pc = mk({'perHeader': False}, {'FANCURVE_TEST_BATTERY': '1'})
+    pc.set(headers=[dict(h, rpm=0) for h in pc.pc['headers']])
+    pc.start()
+    f = lambda: rd(os.path.join(pc.dir, 'fan-auto.json')).get('now') or {}
+    ok(pc.until(lambda: f().get('cpu') == 60.5, 20) is not None and 'fan=-' in pc.log() and f().get('rpm') is None, 'no fan gives a speed: fan-auto.json has none, not the one that was set')
 
 
 # ---- an unread sensor, a hung helper: never a slower fan ----

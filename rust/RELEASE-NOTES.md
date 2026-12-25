@@ -3,7 +3,7 @@
 - Two programs of 1.2 and 4.7 MB; no .NET, no browser engine, no graphics driver. About 10 MB of private memory for all three processes with the window closed.
 - If the control loop crashes or hangs, a watcher hands the fans back to the board and starts it again. Helper programs end with it.
 
-**Fixed in 2.0.6:** on a laptop the window could show an old temperature for minutes: it took the last line of the log, and the log gets a line only when the fan changes. After a short peak of 82 °C it kept showing 82 while the CPU was back at 50. It now shows the fan task's own last reading, at most a few seconds old, and Paceline gets the same one.
+**Fixed in 2.0.6:** on a laptop the window could show an old temperature for minutes: it took the last line of the log, and the log gets a line only when the fan changes. After a short peak of 82 °C it kept showing 82 while the CPU was back at 50. It now shows the fan task's own last reading, at most a few seconds old while the task runs, and Paceline gets the same one. The line "Why the fan is not on the curve" follows it too.
 
 **Changed in 2.0.6:** the CPU card names the clock of the fastest core ("Top core 3600 MHz"). The average of all cores looked broken, as sleeping cores count as almost 0; it is in the tooltip now.
 

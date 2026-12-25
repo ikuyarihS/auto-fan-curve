@@ -1801,7 +1801,7 @@ impl App {
                 pts: &curve, of: vec!["cpu".into()], lo: a, hi: b, ticks: (0..=((b - a) / st) as usize).map(|i| a + st * i as f64).collect(), unit: "rpm", x_title: "Hotter of CPU and GPU, averaged (°C)".into(), now,
                 set: rpm.map(|r| (r, format!("fan {} rpm", net::rint(r)))), curve_now: cn.filter(|c| Some(*c) != rpm).map(|c| (c, format!("curve {} rpm", net::g(c)))), edit: true, height: 300.0,
             });
-            let mut w = self.live.log.why.clone();
+            let mut w = state::why(&self.live.auto, &self.live.log);
             // the curve in the file, not one still being drawn
             let c = now.filter(|_| self.form.curve == self.was.curve && self.was.curve.len() > 1).map(|t| (net::rint(on_curve(&self.was.curve, t) / 100.0) * 100.0).clamp(lo, hi));
             if let (true, Some(r), Some(c)) = (w.is_empty(), rpm, c.filter(|c| rpm.is_some_and(|r| (r - c).abs() >= 50.0))) {
@@ -3687,13 +3687,14 @@ mod tests {
     }
     #[test]
     fn a_laptop_shows_the_reading_of_now_not_the_logs_last_line() {
-        let log = "2026-01-05 08:00:00 cpu=82 gpu=47 avg=55.8 -> 2200 rpm (re-assert) | curve=2200 final=2200 profile=Balanced\n";
-        let auto = format!(r#"{{"at":"{}","cpuMHz":248,"cpuMaxMHz":3600,"now":{{"cpu":51,"gpu":48,"avg":49,"rpm":2300}}}}"#, win::now().iso());
+        let log = "2026-01-05 08:00:00 cpu=82 gpu=47 avg=55.8 -> 2200 rpm (re-assert) | curve=2200 final=2200 why=\"hysteresis: 53 s more\" profile=Balanced\n";
+        let auto = format!(r#"{{"at":"{}","cpuMHz":248,"cpuMaxMHz":3600,"now":{{"cpu":51,"gpu":48,"avg":49,"rpm":2300,"why":""}}}}"#, win::now().iso());
         let mut p = Page::new("now", CFG, &[("fan-curve.log", log), ("fan-auto.json", &auto)]);
         p.frame(vec![]);
         p.frame(vec![]);
         assert_eq!(p.app.live.now(), [Some(51.0), Some(48.0), Some(49.0), Some(2300.0)]);
         assert!(p.has("CPU 51.0 °C, Cool") && p.has("Fan 2300 rpm") && !p.has("82"));
+        assert_eq!((p.app.live.log.why.as_str(), state::why(&p.app.live.auto, &p.app.live.log).as_str()), ("hysteresis: 53 s more", ""), "the old line's reason is gone too");
     }
     #[test]
     fn a_line_too_long_for_its_card_says_less() {

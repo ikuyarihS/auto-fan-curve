@@ -55,7 +55,7 @@ The code reads every token below from one place: `MainWindow.Tokens` in `app/Mai
 | color.health.icon dark / light | #FCE100 / #9D5D00 (the warning glyph on the fill, 3:1 or more; light measures 4.77:1; `HealthIconBrush`); the texts on the fill use color.text primary and secondary (light: 15.8:1 and 6.1:1) | C-8, C-10, C-20 |
 | glyph.warn | Segoe Fluent Icons U+E7BA at text.icon (the health banner; the same warning glyph as the hard ceiling: both are cautions) | G-4 |
 | health.banner | radius.md, border.hairline, padding 16 / 12px, 16px under it, title text.body semibold, each warning text.body with its since line at text.dense (secondary), 8px between warnings | E-1, G-1, Y-1 |
-| clock.line | text.cue, secondary, tabular figures, centred under the CPU card's band word: "Top core 5050 MHz" (since 2.0.6; the average, low with sleeping cores, only in the tooltip); collapsed (no gap) while no clock has shown, its space kept once one has | Y-8, C-8 |
+| clock.line | text.cue, secondary, tabular figures, centred under the CPU card's band word: "4850 MHz avg, 5050 max"; the Rust app since 2.0.6: "Top core 5050 MHz" (the average, low with sleeping cores, only in the tooltip); collapsed (no gap) while no clock has shown, its space kept once one has | Y-8, C-8 |
 | motion.banner | 250ms (motion.entrance) fade with an 8px drop when the banner appears, ease-out; static with motion.reduced | K-1, K-4, K-22 |
 | target.box | 88px (the number between - and + in "Keep CPU under", its unit inside the box; both steppers target.min, 32px, with a ControlStrongStrokeColorDefaultBrush edge, 3:1) | I-1, C-9 |
 | target.save | 700ms after the last click, 1500ms after the last typed digit (a number still out of range waits for Enter or leaving the box) | L-8 |
@@ -281,7 +281,7 @@ the tray); the shown ids sit in fan-health-toasted.json beside the config, an id
 marked shown only once a toast could be shown (the tray exists), so a warning raised while the app was closed toasts
 once at start.
 
-The CPU clock sits under the CPU temp on its stat card, in the cue style, tabular: "Top core 5050 MHz". A null
+The CPU clock sits under the CPU temp on its stat card, in the cue style, tabular: "4850 MHz avg, 5050 max" (Rust app: "Top core 5050 MHz"). A null
 clock (no sensor, the razer path) shows no line and no gap. Once a clock has shown, a missing one (an old report, one
 poll without it) keeps the line's space empty, so the stat card row never jumps.
 

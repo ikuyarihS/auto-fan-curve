@@ -3,7 +3,8 @@
 The fan task, the tray and the window as two small programs. No .NET, no browser engine, no graphics driver.
 They read and write the same files as 1.x (`fan-curve.json`, `fan-control.json`, `fan-status.json`, `fan-auto.json`,
 `fan-learn.json`, `fan-health.json`, `hardware.json`, the logs), so settings and everything learned carry over, and you
-can go back at any time.
+can go back at any time. Since 2.0.6 `fan-auto.json` has one key more, `now`: `cpu`, `gpu`, `avg` (what the curve goes
+by), `rpm` and `why` (the reason why the fan is not on the curve, or "") of the last poll. The window of a laptop shows it.
 
 **A preview.** The normal releases still hold `fan-curve.ps1` and the WPF app; this one is a pre-release of its own
 (tag `rust-v2.0.6`), and 1.x does not offer it as an update. The part that talks to real hardware (`src/board.rs`) has

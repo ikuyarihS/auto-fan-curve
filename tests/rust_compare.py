@@ -54,6 +54,10 @@ def near(a, b, p=''):
         if p == 'fan-auto.json':
             kb.pop('last', None)
             kb.pop('lost', None)
+            # since 2.0.6 the reading of the last poll too, so it is written at more polls than the script writes it
+            kb.pop('now', None)
+            if 'at' in ka and 'at' in kb and str(b[kb['at']]) >= str(a[ka['at']]):
+                ka.pop('at'), kb.pop('at')
         return ka.keys() == kb.keys() and all(k in ('pid', 'note') or near(a[ka[k]], b[kb[k]]) for k in ka)
     if isinstance(a, list) and isinstance(b, list):
         return len(a) == len(b) and all(near(x, y) for x, y in zip(a, b))

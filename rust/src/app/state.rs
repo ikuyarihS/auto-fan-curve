@@ -93,11 +93,19 @@ impl Status {
     }
 }
 
-/// CPU, GPU, their average that the curve goes by, and the fan's rpm: of the fan task's last poll. The log is only for a task
-/// that has stopped or fallen back, or one before 2.0.6: a steady fan writes no line for minutes, so its last one is old.
-pub fn now(a: &Auto, l: &Log) -> [Option<f64>; 4] {
+/// the fan task's last poll. None = it has stopped or fallen back, or is one before 2.0.6: then the log is all there is.
+/// While it runs the log is not used: a steady fan writes no line for minutes, so its last one is old.
+fn polled<'a>(a: &'a Auto, l: &Log) -> Option<&'a J> {
     let n = a.j.get("now");
-    if a.fresh && n.is_obj() && !matches!(l.state.as_str(), "exit" | "fallback") {
+    (a.fresh && n.is_obj() && !matches!(l.state.as_str(), "exit" | "fallback")).then_some(n)
+}
+/// why the fan is not on the curve, as the fan task says it; "" = it says nothing
+pub fn why(a: &Auto, l: &Log) -> String {
+    polled(a, l).map_or_else(|| l.why.clone(), |n| n.get("why").text())
+}
+/// CPU, GPU, their average that the curve goes by, and the fan's rpm
+pub fn now(a: &Auto, l: &Log) -> [Option<f64>; 4] {
+    if let Some(n) = polled(a, l) {
         return ["cpu", "gpu", "avg", "rpm"].map(|k| n.get(k).num());
     }
     [&l.cpu, &l.gpu, &l.avg, &l.rpm].map(|t| t.replace(',', "").parse().ok())

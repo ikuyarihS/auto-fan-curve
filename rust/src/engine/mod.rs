@@ -258,6 +258,8 @@ pub struct Engine {
     boost_until: T,
     /// this poll's average, the one the curve goes by
     avg_now: Option<f64>,
+    /// this poll's reason why the fan is not on the curve; "" = it is
+    why_now: String,
     boost_from: T,
     prev_boost: i32,
     boost_drop: i32,
@@ -675,6 +677,7 @@ impl Engine {
             prev_raw2: None,
             boost_until: net::T_MIN,
             avg_now: None,
+            why_now: String::new(),
             boost_from: net::T_MIN,
             prev_boost: 0,
             boost_drop: 0,
@@ -1437,6 +1440,7 @@ impl Engine {
             net::n(rise, 1),
             if boost > 0 { format!(" until {}", self.clock(self.boost_until).hms()) } else { String::new() }
         );
+        self.why_now.clear();
         let sig = format!("{}|{boost}|{floor}|{want}|{target}{}", self.curve_t, if lost { "|not-read" } else { "" });
         if target != up {
             let mut extra = vec![];
@@ -1458,6 +1462,7 @@ impl Engine {
             if !pw.is_empty() {
                 why += &format!(" why=\"{pw}\"");
             }
+            self.why_now = pw;
             why += &format!(
                 " whyv=\"held={} left={} hfloor={hold_floor} settle={settle} up={up} step={} every={} next={} poll={} ramp={} boost={boost} hc={}\"",
                 self.curve_t, net::g(net::rd(left, 1)), self.ramp_step, net::g(self.ramp_every), net::g(net::rd(next, 1)), net::g(poll), if self.ramp_on { "on" } else { "off" }, hs.trim()
@@ -1521,9 +1526,10 @@ impl Engine {
         let (txt, rows) = self.fan_rows(fr, tmax);
         self.thermal_row(now, cpu, gpu, &txt);
         // what the window shows as the reading of now: the log has a line only when something changes
-        let rpm = if self.fan == "none" || self.per_header { fr.map(f64::from) } else { Some(fr.map_or(self.current as f64, f64::from)) };
+        // razer: no reading of the fan, the speed set is all there is. A board fan that gives none has none, as in the log
+        let rpm = if self.fan == "none" || self.fan == "lhm" { fr.map(f64::from) } else { Some(self.current as f64) };
         let n = |v: Option<f64>| -> J { v.map(|v| net::rd(v, 1)).into() };
-        self.auto_status(now, rows, obj! { "cpu" => n(cpu), "gpu" => n(gpu), "avg" => n(self.avg_now), "rpm" => n(rpm) });
+        self.auto_status(now, rows, obj! { "cpu" => n(cpu), "gpu" => n(gpu), "avg" => n(self.avg_now), "rpm" => n(rpm), "why" => self.why_now.clone() });
         if self.learn_dirty && self.steady().since(self.learn_saved) >= 300.0 {
             self.save_learn_file();
         }
@@ -1559,6 +1565,7 @@ impl Engine {
         self.current = target;
         self.last_sig = sig;
         self.avg_now = None;
+        self.why_now.clear();
         self.poll_files(wall, None, None, fr, None);
         Ok(())
     }
