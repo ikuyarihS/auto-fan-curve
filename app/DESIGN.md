@@ -128,9 +128,11 @@ table: in the column header), never beside the box, so every row stays 40px and 
   carry the state ("Fan task: on - click to turn off" / "Fan task: off - click to turn on", else the task state, e.g. not
   installed, with the toggle disabled). No pill and no state sentence (owner steer 2026-12-10; SLEEK-PLAYBOOK SL-1, SL-5).
   Every other control is in the panel.
-- Rust app (owner 2026-12-25): a stat card 260px wide or more has its words at the right of the dial and is 92px high;
+- Rust app (owner 2026-12-25): a stat card 272px wide or more has its words at the right of the dial and is 92px high;
   a narrower one keeps them below. A speed (axis label, rpm of the chart, laptop fan gauge) has the band of the lowest
   temperature at which the curve asks for it; words Low, Mid, High, Max fan.
+  The curve is the one the chart draws (the file's own, without a profile's shift or a learned trim), so gauge and chart
+  always agree; a curve that asks for the max speed while cool shows "Max fan" in the cool colour.
 - Stat cards, even grid: columns = min(5, floor(width / card.min)), rows = ceil(5 / columns), then columns =
   ceil(5 / rows); every card has the same width and height (Room too, same dial.stat), and a short last row is centred.
   Result: 5 in one row at about 900px and up, 3+2 at middle widths, 2+2+1 at the narrowest; never one card on a row

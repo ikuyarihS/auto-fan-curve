@@ -81,7 +81,8 @@ enum Band {
     Warm,
     Hot,
 }
-/// the lowest temperature (30 or more) at which a curve asks for this speed
+/// the lowest temperature at which a curve asks for this speed; one under its first point is asked for at 30, the
+/// left end of the chart
 fn reached(pts: &[(f64, f64)], v: f64) -> Option<f64> {
     let first = pts.first()?;
     if v <= first.1 {
@@ -122,7 +123,7 @@ const G_SYNC: &str = "\u{E895}";
 const G_UNDO: &str = "\u{E7A7}";
 
 /// a reading's card this wide has its words beside the gauge, a narrower one below it
-const WIDE: f32 = 260.0;
+const WIDE: f32 = 272.0;
 const SEMI: &str = "semi";
 const ICONS: &str = "icons";
 fn semi(size: f32) -> FontId {
