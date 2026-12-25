@@ -628,25 +628,27 @@ pub fn save_profile(cfg: &Path, name: &str, body: J) -> Result<bool, String> {
     save_with(cfg, |j| Ok(vec![profile_edit(j, name, body)]))
 }
 pub fn remove_profile(cfg: &Path, name: &str) -> Result<bool, String> {
-    let j = load(cfg)?;
-    let k = j.get("profiles").entries().iter().find(|x| x.0.trim().eq_ignore_ascii_case(name.trim())).map(|x| x.0.clone()).ok_or("the config has no entry for it")?;
-    let mut e = vec![(vec!["profiles".into(), k], J::Null)];
-    if j.get("profile").text().eq_ignore_ascii_case(name.trim()) && !builtins().iter().any(|b| b.0.eq_ignore_ascii_case(name.trim())) {
-        e.push(edit("profile", "Balanced"));
-    }
-    // a game rule that names it would switch to nothing
-    if !builtins().iter().any(|b| b.0.eq_ignore_ascii_case(name.trim())) {
-        let mut rules: Vec<J> = j.get("autoProfile").get("rules").items().into_iter().cloned().collect();
-        let mut hit = false;
-        for r in rules.iter_mut().filter(|r| r.get("profile").text().trim().eq_ignore_ascii_case(name.trim())) {
-            r.set("profile", "Game".into());
-            hit = true;
+    // from the file as it is once the lock is held
+    write(cfg, false, |j| {
+        let k = j.get("profiles").entries().iter().find(|x| x.0.trim().eq_ignore_ascii_case(name.trim())).map(|x| x.0.clone()).ok_or("the config has no entry for it")?;
+        let mut e = vec![(vec!["profiles".into(), k], J::Null)];
+        if j.get("profile").text().eq_ignore_ascii_case(name.trim()) && !builtins().iter().any(|b| b.0.eq_ignore_ascii_case(name.trim())) {
+            e.push(edit("profile", "Balanced"));
         }
-        if hit {
-            e.push(edit("autoProfile.rules", J::Arr(rules)));
+        // a game rule that names it would switch to nothing
+        if !builtins().iter().any(|b| b.0.eq_ignore_ascii_case(name.trim())) {
+            let mut rules: Vec<J> = j.get("autoProfile").get("rules").items().into_iter().cloned().collect();
+            let mut hit = false;
+            for r in rules.iter_mut().filter(|r| r.get("profile").text().trim().eq_ignore_ascii_case(name.trim())) {
+                r.set("profile", "Game".into());
+                hit = true;
+            }
+            if hit {
+                e.push(edit("autoProfile.rules", J::Arr(rules)));
+            }
         }
-    }
-    save(cfg, &e)
+        Ok(e)
+    })
 }
 
 // ---- the room ----
