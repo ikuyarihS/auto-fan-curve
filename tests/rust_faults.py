@@ -299,6 +299,43 @@ def own_console(mk):
 
 
 @test
+def goes_first(mk):
+    """the task scheduler starts its programs below normal, with slow disk access: the watcher and the loop put that right"""
+    nt = ctypes.WinDLL('ntdll')
+    k = ctypes.WinDLL('kernel32', use_last_error=True)
+    k.GetCurrentProcess.restype = k.OpenProcess.restype = W.HANDLE
+    me = W.HANDLE(k.GetCurrentProcess())
+
+    def put(what, v):
+        nt.NtSetInformationProcess(me, what, ctypes.byref(ctypes.c_ulong(v)), 4)
+
+    def has(pid):
+        h, v = W.HANDLE(k.OpenProcess(0x1000, False, pid)), []
+        for what in (33, 39):
+            x = ctypes.c_ulong()
+            nt.NtQueryInformationProcess(h, what, ctypes.byref(x), 4, None)
+            v.append(x.value)
+        v.append(k.GetPriorityClass(h))
+        k.CloseHandle(h)
+        return v
+    pc = mk()
+    # a child takes these over
+    put(33, 1), put(39, 2)
+    try:
+        slow = has(os.getpid())[:2]
+        pc.p = subprocess.Popen([pc.exe, '-Config', pc.cfg], env=pc.env, creationflags=0x4000 | subprocess.CREATE_NO_WINDOW)
+    finally:
+        put(33, 2), put(39, 5)
+    own(pc.p.pid)
+    pc.pids.add(pc.p.pid)
+    ok(slow == [1, 2], f'goes first: the test starts it slow {slow}')
+    ok(pc.driven() is not None, 'goes first: the loop drives the fans')
+    a = pc.loop()
+    ok(has(pc.p.pid) == [2, 5, 0x8000], f'goes first: the watcher {has(pc.p.pid)}')
+    ok(has(a) == [2, 5, 0x8000], f'goes first: the loop {has(a)}')
+
+
+@test
 def loop_killed(mk):
     broken(mk, 'loop killed', lambda pc, a: kill(a), 'watcher: the control loop ended with code 9')
 

@@ -126,6 +126,22 @@ pub fn beat() {
 }
 
 // ---- processes ----
+/// Ahead of ordinary programs. The task scheduler starts its programs under them, with slow disk access and memory that is
+/// taken first: on a PC with nothing to spare the control loop then waited over 10 s for one poll (2026-12-25, three times)
+pub fn go_first() {
+    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+    type Set = unsafe extern "system" fn(HANDLE, i32, *const u32, u32) -> i32;
+    unsafe {
+        let me = GetCurrentProcess();
+        SetPriorityClass(me, ABOVE_NORMAL_PRIORITY_CLASS);
+        if let Some(f) = GetProcAddress(GetModuleHandleW(wide("ntdll.dll").as_ptr()), c"NtSetInformationProcess".as_ptr() as *const u8) {
+            let f: Set = std::mem::transmute(f);
+            // disk (33) and memory (39) as an ordinary program has them
+            f(me, 33, &2, 4);
+            f(me, 39, &5, 4);
+        }
+    }
+}
 /// ends every program in it, with all they started, when dropped or when this process ends in any way
 pub struct Job(HANDLE);
 unsafe impl Send for Job {}

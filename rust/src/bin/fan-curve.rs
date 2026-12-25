@@ -121,6 +121,10 @@ fn run(opt: Opt, worker: &str) -> i32 {
         }
         lock = l;
     }
+    // whoever holds real fans; what these start (nvidia-smi, razer-cli) runs as an ordinary program
+    if !one_shot && !opt.dry && !opt.shadow {
+        win::go_first();
+    }
     let watch = !one_shot && worker.is_empty() && !opt.restore_auto && !opt.dry && !opt.shadow;
     if watch {
         if !opt.calibrate {

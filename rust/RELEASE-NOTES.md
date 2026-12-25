@@ -5,6 +5,8 @@
 
 **Fixed in 2.0.3:** the scheduled task no longer leaves an empty black window open; closing that window ended the fan control. The list of the busiest programs in the window follows again (`cpu-watch.log` went to the program's own folder).
 
+**Fixed in 2.0.3:** the fan task runs ahead of ordinary programs. The scheduler starts it below them, and on a PC with a full CPU and disk the loop could wait longer than 10 s for one reading; the watcher then took it for hung, gave the fans back to the board and started it again.
+
 **New in 2.0.3:** every temperature in the window has the colour of its band: cool, warm or hot. That is the numbers in texts and boxes, the temperature scale and the line of a fan curve, and the gauge, the rpm and the percent of each fan, which follow the temperature that fan follows. Warm starts at 60 °C and hot at 75 °C; you can move both in Settings, General.
 
 **New in 2.0.3:** Settings is a full page with a list at the left, a plain sentence at every setting and one Save for everything. It shows the pages your PC uses: Fans on a desktop board, Fan curve on a laptop.
