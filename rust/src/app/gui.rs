@@ -2885,7 +2885,8 @@ mod tests {
         let mut p = Page::new("two", CFG, &[]);
         let k = ["cpu".to_string(), "board".to_string()];
         let mut at = |cpu: f64, board: f64| {
-            let s = format!(r#"{{"version":1,"at":"2026-01-05T08:00:00","headers":[],"temps":[{{"key":"cpu","value":{cpu}}},{{"key":"board","value":{board}}}]}}"#);
+            let now = win::now().iso();
+            let s = format!(r#"{{"version":1,"at":"{now}","headers":[{{"name":"A"}}],"temps":[{{"key":"cpu","value":{cpu}}},{{"key":"board","value":{board}}}]}}"#);
             std::fs::write(p.app.cfg.with_file_name("fan-status.json"), s).unwrap();
             p.app.live = Live::read(&p.app.cfg);
             assert!(p.app.live.status.is_some());
