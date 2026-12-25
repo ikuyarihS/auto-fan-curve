@@ -237,7 +237,7 @@ The app's design rules (tokens, type, spacing, colours, motion, the health banne
   is trimmed; hover it for the whole line. CPU power has its own watt bands, the same three colours: Light (blue) under
   45 W, Busy (orange) 45 to 100 W, Heavy (red) 100 W or more. Since v1.2.2 its tooltip also gives the CPU clock of the
   last poll (fan-status.json `cpuMHz` average, `cpuMaxMHz` fastest core) when the fan task reports it; the CPU card also shows it
-  under the temp as one line, "4850 MHz avg, 5050 max" (one of the two alone when only one reads; no line and no gap while no
+  under the temp as one line, the fastest core, "Top core 5050 MHz", with the average in the tooltip (the average alone when only that reads; no line and no gap while no
   clock has shown; once one has, a null clock or a report older than 30 s leaves the line's space empty, so the cards
   never jump; fan-auto.json's copy on the laptop).
   Room (est.) is neutral
@@ -458,7 +458,7 @@ Run these from the repo root (any drive):
    one too). Undo: same command with `-Remove`.
 3. Run "Fan Curve" from the Start Menu. No admin prompt.
 
-The fan task and the app also exist in Rust (`rust/`, 2.0.5, a preview: a pre-release of its own, tag `rust-v2.0.5`): the same settings and files, a
+The fan task and the app also exist in Rust (`rust/`, 2.0.6, a preview: a pre-release of its own, tag `rust-v2.0.6`): the same settings and files, a
 fraction of the memory. Build, shadow mode, switching and what it supports: `rust/README.md` in the repo.
 
 ## Driving it from Claude Code / scripts

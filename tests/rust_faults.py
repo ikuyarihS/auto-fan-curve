@@ -539,6 +539,12 @@ def razer(mk):
     pc.start()
     # the stand-in razer-cli is a PowerShell script: slow to start on a busy PC
     ok(pc.until(lambda: 'fan rpm' in calls() and os.path.exists(os.path.join(pc.dir, 'rpm')), 40) is not None, 'razer: the loop sets an rpm')
+    # the window reads this: a steady fan writes no line in the log, so the file must follow the sensors by itself
+    now = lambda: (rd(os.path.join(pc.dir, 'fan-auto.json')) or {}).get('now') or {}
+    pc.until(lambda: now().get('cpu') == 60.5, 30)
+    was = pc.log().count(' cpu ')
+    pc.set(cpu={'name': 'Fake CPU', 'temps': {'Core (Tctl/Tdie)': 60.8}})
+    ok(pc.until(lambda: now().get('cpu') == 60.8 and (now().get('rpm') or 0) > 0, 15) is not None and pc.log().count(' cpu ') - was <= 1, 'razer: fan-auto.json has the reading of now, with no new line in the log')
     kill(pc.loop())
     ok(pc.until(lambda: 'auto fan auto' in calls() and not os.path.exists(os.path.join(pc.dir, 'rpm')), 12) is not None, 'razer, loop killed: the watcher puts the fan back in auto')
     ok(pc.ctl() == Pc.AUTO, 'razer: no board header is written on a laptop')

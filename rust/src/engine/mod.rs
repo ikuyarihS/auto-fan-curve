@@ -256,6 +256,8 @@ pub struct Engine {
     prev_raw: Option<f64>,
     prev_raw2: Option<f64>,
     boost_until: T,
+    /// this poll's average, the one the curve goes by
+    avg_now: Option<f64>,
     boost_from: T,
     prev_boost: i32,
     boost_drop: i32,
@@ -672,6 +674,7 @@ impl Engine {
             prev_raw: None,
             prev_raw2: None,
             boost_until: net::T_MIN,
+            avg_now: None,
             boost_from: net::T_MIN,
             prev_boost: 0,
             boost_drop: 0,
@@ -1177,7 +1180,7 @@ impl Engine {
             _ => {}
         }
     }
-    fn auto_status(&mut self, now: T, fans: Vec<J>) {
+    fn auto_status(&mut self, now: T, fans: Vec<J>, reading: J) {
         if self.sim && !self.opt.has_config {
             return;
         }
@@ -1186,7 +1189,7 @@ impl Engine {
             "profiles" => self.pc.profiles.iter().map(|p| J::from(&p.name)).collect::<Vec<_>>(), "auto" => obj!{ "enabled" => self.pc.auto_on, "rules" => profile::rules_json(&self.pc) },
             "ceiling" => obj!{ "active" => self.ceil, "why" => if self.ceil { self.ceil_why.clone() } else { String::new() }, "cpuC" => self.pc.ceil_c, "gpuC" => self.pc.gpu_ceil_c },
             "learning" => obj!{ "on" => self.learn_on(), "why" => self.learn_off_why() }, "targets" => obj!{ "cpuC" => p.cpu, "gpuC" => p.gpu, "boardC" => p.board },
-            "fans" => fans, "lost" => self.lost_rows().into_iter().map(|r| obj! { "name" => r.name, "since" => r.since.iso(), "last" => net::rd(r.last, 1), "text" => r.text }).collect::<Vec<_>>(), "thermalLog" => "thermal-log.csv", "health" => self.health.items.clone() };
+            "fans" => fans, "lost" => self.lost_rows().into_iter().map(|r| obj! { "name" => r.name, "since" => r.since.iso(), "last" => net::rd(r.last, 1), "text" => r.text }).collect::<Vec<_>>(), "thermalLog" => "thermal-log.csv", "health" => self.health.items.clone(), "now" => reading };
         let sig = o.compact();
         if sig == self.auto_sig && self.steady().since(self.auto_wrote) < 30.0 {
             return;
@@ -1503,6 +1506,7 @@ impl Engine {
         if !self.per_header {
             self.update_health(cpu, Some(health::Lap { cmd: self.current as f64, read: fr.map(|r| r as f64), min: self.min_rpm as f64, max: self.max_rpm as f64 }));
         }
+        self.avg_now = Some(tavg);
         self.poll_files(wall, cpu, gpu, fr, Some(tmax));
         Ok(())
     }
@@ -1516,7 +1520,10 @@ impl Engine {
     fn poll_files(&mut self, now: T, cpu: Option<f64>, gpu: Option<f64>, fr: Option<i32>, tmax: Option<f64>) {
         let (txt, rows) = self.fan_rows(fr, tmax);
         self.thermal_row(now, cpu, gpu, &txt);
-        self.auto_status(now, rows);
+        // what the window shows as the reading of now: the log has a line only when something changes
+        let rpm = if self.fan == "none" || self.per_header { fr.map(f64::from) } else { Some(fr.map_or(self.current as f64, f64::from)) };
+        let n = |v: Option<f64>| -> J { v.map(|v| net::rd(v, 1)).into() };
+        self.auto_status(now, rows, obj! { "cpu" => n(cpu), "gpu" => n(gpu), "avg" => n(self.avg_now), "rpm" => n(rpm) });
         if self.learn_dirty && self.steady().since(self.learn_saved) >= 300.0 {
             self.save_learn_file();
         }
@@ -1551,6 +1558,7 @@ impl Engine {
         }
         self.current = target;
         self.last_sig = sig;
+        self.avg_now = None;
         self.poll_files(wall, None, None, fr, None);
         Ok(())
     }

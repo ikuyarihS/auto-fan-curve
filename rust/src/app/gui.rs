@@ -130,8 +130,6 @@ const PAIR: f32 = 860.0;
 fn shorter(t: &str) -> String {
     if let Some((a, _)) = t.split_once(" (idle") {
         a.into()
-    } else if let Some((a, b)) = t.split_once(" MHz avg, ") {
-        format!("{a} of {} MHz", b.trim_end_matches(" max"))
     } else {
         t.into()
     }
@@ -274,6 +272,9 @@ impl Live {
     }
     fn active(&self) -> String {
         self.auto.active(&self.profiles, &self.ctl)
+    }
+    fn now(&self) -> [Option<f64>; 4] {
+        state::now(&self.auto, &self.log)
     }
 }
 type Switching = (String, bool, String, f64, f64);
@@ -1180,10 +1181,8 @@ impl App {
         self.per_header() || !self.form.headers.is_empty() && self.cfg.with_file_name("fan-status.json").exists()
     }
     fn fan_now(&self) -> (Option<f64>, Option<f64>, Option<f64>) {
-        // the fan task's own files first, the log's last poll line else
-        let l = &self.live.log;
-        let p = |s: &str| s.parse::<f64>().ok();
-        (p(&l.cpu), p(&l.gpu), p(&l.rpm))
+        let n = self.live.now();
+        (n[0], n[1], n[3])
     }
     fn temps_now(&self) -> (Option<f64>, Option<f64>) {
         if let Some(s) = &self.live.status {
@@ -1263,9 +1262,13 @@ impl App {
         let fresh = st.as_ref().map(|s| s.fresh()).unwrap_or(self.live.auto.fresh);
         let (mhz, max) = (src.get("cpuMHz").num().filter(|_| fresh), src.get("cpuMaxMHz").num().filter(|_| fresh));
         let clock = match (mhz, max) {
-            (Some(a), Some(b)) => format!("{} MHz avg, {} max", net::rint(a), net::rint(b)),
+            (_, Some(b)) => format!("Top core {} MHz", net::rint(b)),
             (Some(a), None) => format!("{} MHz avg", net::rint(a)),
-            (None, Some(b)) => format!("{} MHz max", net::rint(b)),
+            _ => String::new(),
+        };
+        // the average looks broken without its reason, so it is only told here
+        let clock_tip = match (mhz, max) {
+            (Some(a), Some(_)) => format!("All cores on average: {} MHz. A sleeping core counts as almost 0.", net::rint(a)),
             _ => String::new(),
         };
         let target = self.target.as_ref().map(|t| t.1).unwrap_or_else(|| self.live.profiles.prof(&self.live.active()).cpu);
@@ -1287,7 +1290,7 @@ impl App {
                     more.push(clock.clone());
                 }
             }
-            v.push((g, n, t.map(net::f1).unwrap_or("-".into()), if t.is_some() { "°C" } else { "" }, (t.unwrap_or(30.0) - 30.0) / 70.0, b, cue, more, String::new()));
+            v.push((g, n, t.map(net::f1).unwrap_or("-".into()), if t.is_some() { "°C" } else { "" }, (t.unwrap_or(30.0) - 30.0) / 70.0, b, cue, more, if is_gpu { String::new() } else { clock_tip.clone() }));
         }
         if let Some(w) = src.get("cpuPowerW").num() {
             let b = band(w, 45.0, 100.0);
@@ -1776,7 +1779,7 @@ impl App {
     fn curve_card(&mut self, ui: &mut Ui) {
         let look = self.look;
         let (c, g, rpm) = self.fan_now();
-        let now = self.live.log.avg.replace(',', "").parse::<f64>().ok().or(match (c, g) {
+        let now = self.live.now()[2].or(match (c, g) {
             (Some(a), Some(b)) => Some(a.max(b)),
             (a, b) => a.or(b),
         });
@@ -3683,9 +3686,18 @@ mod tests {
         assert!(say("1.0.0", true).1.starts_with("Up to date"));
     }
     #[test]
+    fn a_laptop_shows_the_reading_of_now_not_the_logs_last_line() {
+        let log = "2026-01-05 08:00:00 cpu=82 gpu=47 avg=55.8 -> 2200 rpm (re-assert) | curve=2200 final=2200 profile=Balanced\n";
+        let auto = format!(r#"{{"at":"{}","cpuMHz":248,"cpuMaxMHz":3600,"now":{{"cpu":51,"gpu":48,"avg":49,"rpm":2300}}}}"#, win::now().iso());
+        let mut p = Page::new("now", CFG, &[("fan-curve.log", log), ("fan-auto.json", &auto)]);
+        p.frame(vec![]);
+        p.frame(vec![]);
+        assert_eq!(p.app.live.now(), [Some(51.0), Some(48.0), Some(49.0), Some(2300.0)]);
+        assert!(p.has("CPU 51.0 °C, Cool") && p.has("Fan 2300 rpm") && !p.has("82"));
+    }
+    #[test]
     fn a_line_too_long_for_its_card_says_less() {
         assert_eq!(shorter("Low, 54% of max (idle 44%)"), "Low, 54% of max");
-        assert_eq!(shorter("629 MHz avg, 5050 max"), "629 of 5050 MHz");
         assert_eq!(shorter("Warm, 60 to 75 °C"), "Warm, 60 to 75 °C");
     }
     #[test]

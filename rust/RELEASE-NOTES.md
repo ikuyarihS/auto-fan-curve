@@ -3,6 +3,10 @@
 - Two programs of 1.2 and 4.7 MB; no .NET, no browser engine, no graphics driver. About 10 MB of private memory for all three processes with the window closed.
 - If the control loop crashes or hangs, a watcher hands the fans back to the board and starts it again. Helper programs end with it.
 
+**Fixed in 2.0.6:** on a laptop the window could show an old temperature for minutes: it took the last line of the log, and the log gets a line only when the fan changes. After a short peak of 82 °C it kept showing 82 while the CPU was back at 50. It now shows the fan task's own last reading, at most a few seconds old, and Paceline gets the same one.
+
+**Changed in 2.0.6:** the CPU card names the clock of the fastest core ("Top core 3600 MHz"). The average of all cores looked broken, as sleeping cores count as almost 0; it is in the tooltip now.
+
 **New in 2.0.5:** the window uses its space at every width from 340 up. The reading cards have their words beside the gauge from 212 points per card, a long line gets shorter words instead of being cut, and from about 900 points the Profile card stands beside the Fans card (on a laptop beside the fan curve).
 
 **Fixed in 2.0.5:** a page in Settings could run into the right edge of the window: with a long choice in a list ("Hotter of GPU and board") at any width, and with the table of curve points in the narrowest window. The dashboard at 340 to 420 is whole too: no cut line under a fan, and the - and + of "Keep CPU under" stay beside their box. In the Temperatures card a long sensor name ("GPU memory junction") is no longer cut.

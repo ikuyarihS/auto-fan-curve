@@ -24,25 +24,27 @@ pub fn signals(cfg: &Path) -> J {
     let auto = Auto::read(cfg);
     let log = Log::read(cfg);
     let log_file = cfg.with_file_name("fan-curve.log");
-    let log_fresh = age(&log_file) < 120.0;
+    // a steady fan writes no line in the log for minutes: the fan task's own file is as good a sign of life
+    let log_fresh = age(&log_file) < 120.0 || auto.fresh;
+    let now = crate::app::state::now(&auto, &log);
     let r1 = |v: f64| net::rd(v, 1);
-    let temp = |k: &str, l: &str| match &st {
+    let temp = |k: &str, l: Option<f64>| match &st {
         Some(s) => s.j.get("temps").items().iter().find(|t| t.get("key").text() == k).and_then(|t| t.get("value").num()),
-        None => l.parse().ok().filter(|_| log_fresh),
+        None => l.filter(|_| log_fresh),
     };
     let speeds = st.as_ref().map(|s| s.j.get("headers").items().iter().filter(|h| h.get("role").text() != "empty").filter_map(|h| Some((h.get("name").text(), net::rint(h.get("rpm").num()?).into()))).collect()).unwrap_or_default();
     let health = st.as_ref().map(|s| s.j.get("health")).unwrap_or(auto.j.get("health"));
     let warnings: Vec<J> = health.items().iter().filter(|h| h.is_obj() && (st.is_some() || auto.fresh)).map(|h| obj! { "level" => "warn", "message" => h.get("message").text() }).chain(auto.lost().into_iter().map(|t| obj! { "level" => "warn", "message" => t })).collect();
-    let control = match (Control::read(cfg).pin_rpm, log.rpm.parse::<f64>()) {
+    let control = match (Control::read(cfg).pin_rpm, now[3]) {
         _ if !log_file.exists() && st.is_none() => J::Null,
         (Some(r), _) if log_fresh || st.is_some() => obj! { "by" => "app", "rpm" => r, "pinned" => true },
-        (_, Ok(r)) if log_fresh && log.state.is_empty() => obj! { "by" => "app", "rpm" => net::rint(r) },
+        (_, Some(r)) if log_fresh && log.state.is_empty() => obj! { "by" => "app", "rpm" => net::rint(r) },
         _ if st.as_ref().is_some_and(|s| s.j.get("headers").items().iter().any(|h| h.get("mode").text() == "software")) => obj! { "by" => "app" },
         _ => obj! { "by" => "firmware" },
     };
     let profile = if auto.fresh { auto.j.get("profile").clone() } else { J::Null };
     obj! {
-        "temps.cpu" => temp("cpu", &log.cpu).map(r1), "temps.gpu" => temp("gpu", &log.gpu).map(r1), "fans.speeds" => J::Obj(speeds), "fans.profile" => profile,
+        "temps.cpu" => temp("cpu", now[0]).map(r1), "temps.gpu" => temp("gpu", now[1]).map(r1), "fans.speeds" => J::Obj(speeds), "fans.profile" => profile,
         "fans.warnings" => warnings, "fans.app_running" => st.is_some() || (log_fresh && log.state != "exit"), "fans.control" => control
     }
 }
@@ -116,6 +118,14 @@ mod tests {
         std::fs::write(d.join("fan-curve.log"), l).unwrap();
         let s = signals(&c);
         assert_eq!((s.get("temps.cpu").num(), s.get("fans.control").get("rpm").num()), (Some(70.0), Some(3500.0)));
+        // a steady fan: the log's line is old, the fan task's file has the reading of now
+        let auto = d.join("fan-auto.json");
+        std::fs::write(&auto, format!(r#"{{"at":"{}","now":{{"cpu":51.2,"gpu":48,"avg":50.1,"rpm":2200}}}}"#, win::now().iso())).unwrap();
+        let s = signals(&c);
+        assert_eq!((s.get("temps.cpu").num(), s.get("fans.control").get("rpm").num()), (Some(51.2), Some(2200.0)));
+        std::fs::write(&auto, r#"{"at":"2026-01-05T08:00:00","now":{"cpu":51.2,"gpu":48,"avg":50.1,"rpm":2200}}"#).unwrap();
+        assert_eq!(signals(&c).get("temps.cpu").num(), Some(70.0), "a file that is no longer written does not count");
+        std::fs::write(&auto, format!(r#"{{"at":"{}","now":{{"cpu":51.2,"rpm":2200}}}}"#, win::now().iso())).unwrap();
         std::fs::write(d.join("fan-curve.log"), format!("{l}2026-01-05 08:00:03 exit: fan back to auto (razer)\n")).unwrap();
         let s = signals(&c);
         assert_eq!((s.get("fans.control").get("by").text().as_str(), s.get("fans.app_running").bool()), ("firmware", Some(false)));

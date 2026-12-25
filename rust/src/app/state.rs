@@ -93,6 +93,16 @@ impl Status {
     }
 }
 
+/// CPU, GPU, their average that the curve goes by, and the fan's rpm: of the fan task's last poll. The log is only for a task
+/// that has stopped or fallen back, or one before 2.0.6: a steady fan writes no line for minutes, so its last one is old.
+pub fn now(a: &Auto, l: &Log) -> [Option<f64>; 4] {
+    let n = a.j.get("now");
+    if a.fresh && n.is_obj() && !matches!(l.state.as_str(), "exit" | "fallback") {
+        return ["cpu", "gpu", "avg", "rpm"].map(|k| n.get(k).num());
+    }
+    [&l.cpu, &l.gpu, &l.avg, &l.rpm].map(|t| t.replace(',', "").parse().ok())
+}
+
 /// the last poll line and the source lines of fan-curve.log
 #[derive(Clone, Default, Debug)]
 pub struct Log {
