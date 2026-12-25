@@ -158,6 +158,11 @@ Owner 2026-12-11: see every fan and pump speed, set each header. Two dashboard c
   "cool", "warm" or "hot" stands in the row, C-20), a pump and a fan without a known band stay neutral. Empty headers are one secondary line under the rows. A
   status older than 30 s adds one line above the rows: "Last status at HH:mm:ss: the fan task is not running, these
   numbers are old." (announced politely, L-8). No accent anywhere on the card (C-2: Save keeps the one accent).
+- Every temperature in the Rust app has its band colour (owner 2026-12-25: "every number related to temperature to have
+  colors, everywhere"): numbers in texts, tooltips and boxes, the x ticks, the "now" label, the points and the line of a
+  curve chart (cut at the band limits; it was the accent). A difference (hysteresis, shift, rise, "+ 4.0 °C") has none.
+  The value stands beside each colour, so colour is never alone (C-20). Room: cool to 30 °C, warm over it. A sensor
+  without limits of its own: warm from 60 °C, hot from 80 °C.
 - Temperatures card: every temp the script reads (temps.cell): CPU and GPU first (labelled "fan source"), then board,
   then every board, CPU and GPU sensor by its usual name (TempNames: VRM MOS, VSoC MOS, PCH, PCIe x16, ...; never a
   raw key); the tooltip names the source key a header can use.

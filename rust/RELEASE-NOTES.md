@@ -5,13 +5,13 @@
 
 **Fixed in 2.0.3:** the scheduled task no longer leaves an empty black window open; closing that window ended the fan control. The list of the busiest programs in the window follows again (`cpu-watch.log` went to the program's own folder).
 
-**New in 2.0.3:** the gauge, the rpm and the percent of each fan take the colour of the temperature that fan follows: cool, warm or hot.
+**New in 2.0.3:** every temperature in the window has the colour of its band: cool, warm or hot. That is the numbers in texts and boxes, the temperature scale and the line of a fan curve, and the gauge, the rpm and the percent of each fan, which follow the temperature that fan follows.
 
 **New in 2.0.2:** each fan and pump in the Fans card is a round gauge: the arc is the percent set, the rpm is inside it.
 
 **Fixed in 2.0.1:** after the PC's clock was set back (a time sync, a dual boot), `thermal-log.csv` got no new rows until the clock had caught up, and `fan-auto.json` was written only when something changed, not every 30 s. The time in "next try at" for a Razer laptop is right too.
 
-**New on real hardware.** Every decision was compared with 1.x on recorded and made-up readings. It has driven real fans on one PC only, since 25 December 2026 (Gigabyte, ITE IT8689E, Ryzen 7 7800X3D, RTX 5070: a case fan, a CPU fan and a pump). Before that, in the shadow mode there, it found the same fan headers and read the same temperatures as 1.x within normal noise. It has not run on a Razer laptop yet. Start with the read-only shadow mode yourself: it reads, decides and logs next to your running 1.x and never writes a fan. The steps are in the README, "Try it beside 1.x".
+**New on real hardware.** Every decision was compared with 1.x on recorded and made-up readings. It has driven real fans on two machines, since 25 December 2026: a PC (Gigabyte, ITE IT8689E, Ryzen 7 7800X3D, RTX 5070: a case fan, a CPU fan and a pump) and a Razer Blade laptop through razer-cli. Before that, in the shadow mode on the PC, it found the same fan headers and read the same temperatures as 1.x within normal noise. Start with the read-only shadow mode yourself: it reads, decides and logs next to your running 1.x and never writes a fan. The steps are in the README, "Try it beside 1.x".
 
 - Works with boards that have an ITE Super I/O chip (most Gigabyte boards, some ASRock, MSI and Biostar) and with Razer laptops through razer-cli. On other boards stay on 1.x.
 - Needs the PawnIO driver, as 1.x does, and an installed 1.x for its settings file.

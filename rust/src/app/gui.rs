@@ -376,6 +376,43 @@ pub struct App {
 fn t1(v: f64) -> String {
     format!("{} °C", net::f1(v))
 }
+/// every temperature written in a text: where it stands with its unit, what it is of, its value; a difference
+/// ("+ 4.0 °C", "rise 2.0C", "3 °C higher") is none
+fn temps_in(s: &str) -> Vec<(std::ops::Range<usize>, &'static str, f64)> {
+    let num = |s: &str| s.char_indices().find(|(i, c)| !(c.is_ascii_digit() || (*c == '.' && s[i + 1..].starts_with(|c: char| c.is_ascii_digit())))).map(|x| x.0).unwrap_or(s.len());
+    let unit = |s: &str| {
+        let t = s.strip_prefix(' ').unwrap_or(s);
+        let u = t.strip_prefix("°C").or(t.strip_prefix('C').filter(|x| !x.starts_with(|c: char| c.is_alphanumeric())))?;
+        Some(s.len() - u.len())
+    };
+    let (mut v, mut i) = (vec![], 0);
+    while let Some(d) = s[i..].find(|c: char| c.is_ascii_digit()).map(|d| i + d) {
+        let e = d + num(&s[d..]);
+        i = e;
+        let mut pre = &s[..d];
+        if pre.ends_with(|c: char| c.is_alphanumeric() || c == '.') {
+            continue;
+        }
+        let neg = pre.strip_suffix('-').filter(|x| !x.ends_with(|c: char| c.is_alphanumeric()));
+        pre = neg.unwrap_or(pre);
+        let low = pre.to_lowercase();
+        let end = if let Some(u) = unit(&s[e..]) {
+            e + u
+        } else if ["cpu=", "gpu=", "avg=", "outdoor=", "room="].iter().any(|k| low.ends_with(k)) || s[e..].strip_prefix(" to ").is_some_and(|x| num(x) > 0 && unit(&x[num(x)..]).is_some()) {
+            e
+        } else {
+            continue;
+        };
+        let word = low.trim_end();
+        if word.ends_with('+') || word.ends_with("rise") || word.ends_with("hysteresis") || s[end..].starts_with(" higher") {
+            continue;
+        }
+        let Ok(x) = s[d..e].parse::<f64>() else { continue };
+        let of = [("cpu", "cpu"), ("gpu", "gpu"), ("board", "board"), ("room", "room"), ("door", "room")].iter().filter_map(|k| low.rfind(k.0).map(|at| (at, k.1))).max().map(|x| x.1).unwrap_or("cpu");
+        v.push((pre.len()..end, of, if neg.is_some() { -x } else { x }));
+    }
+    v
+}
 fn role_word(r: &str) -> String {
     match r {
         "radiator" => "Radiator".into(),
@@ -453,6 +490,8 @@ fn glyph_text(g: &str, t: &str, c: Color32, size: f32) -> LayoutJob {
 }
 struct Plot<'a> {
     pts: &'a Curve,
+    /// what the temperature axis is of
+    of: Vec<String>,
     /// value axis
     lo: f64,
     hi: f64,
@@ -679,11 +718,45 @@ impl App {
     }
 
     // ---- small parts ----
-    fn dim(&self, s: impl Into<String>) -> RichText {
-        RichText::new(s).color(self.look.dim).size(13.0)
+    /// a text in which every temperature has the colour of its band (owner 2026-12-25)
+    fn tint(&self, s: &str, c: Color32, size: f32) -> LayoutJob {
+        let (mut j, mut at) = (LayoutJob::default(), 0);
+        let mut add = |t: &str, c: Color32| {
+            if !t.is_empty() {
+                j.append(t, 0.0, TextFormat { font_id: FontId::proportional(size), color: c, ..Default::default() });
+            }
+        };
+        for (r, of, v) in temps_in(s) {
+            add(&s[at..r.start], c);
+            let b = self.reading_band(of, v);
+            add(&s[r.clone()], if b == Band::None { c } else { self.look.band(b) });
+            at = r.end;
+        }
+        add(&s[at..], c);
+        j
     }
-    fn small(&self, s: impl Into<String>) -> RichText {
-        RichText::new(s).color(self.look.dim).size(12.0)
+    fn dim(&self, s: impl Into<String>) -> LayoutJob {
+        self.tint(&s.into(), self.look.dim, 13.0)
+    }
+    fn small(&self, s: impl Into<String>) -> LayoutJob {
+        self.tint(&s.into(), self.look.dim, 12.0)
+    }
+    /// what the temperature in a number box is of; None = the box holds no temperature (a difference is none)
+    fn box_of(&self, key: &str) -> Option<Vec<String>> {
+        let of = |k: &str| Some(vec![k.to_string()]);
+        match key.strip_prefix('p').unwrap_or(key) {
+            "target" | "cpuTargetC" | "boostMinTempC" | "cpuWatch.tempC" => of("cpu"),
+            "gpuTargetC" => of("gpu"),
+            "boardTargetC" => of("board"),
+            "roomTempC" | "ambientBaseC" => of("room"),
+            k if k.strip_prefix("ct").is_some_and(|n| n.parse::<usize>().is_ok()) => of("cpu"),
+            k => {
+                let (h, n) = k.strip_prefix('h')?.split_once('t')?;
+                n.parse::<usize>().ok()?;
+                let src = self.form.headers.get(h.parse::<usize>().ok()?)?.get("source").items().iter().map(|s| s.text()).collect::<Vec<_>>();
+                Some(if src.is_empty() { vec!["cpu".into(), "gpu".into()] } else { src })
+            }
+        }
     }
     fn button(&self, ui: &mut Ui, g: &str, t: &str, on: bool) -> Response {
         let c = if on { self.look.text } else { self.look.faint.gamma_multiply(0.6) };
@@ -710,6 +783,7 @@ impl App {
         let was = *v;
         let mut text = ui.data(|d| d.get_temp::<String>(id)).unwrap_or_else(|| net::g(*v));
         let bad = self.bad.contains(&id);
+        let ink = self.look.band(self.box_of(key).map(|k| self.hottest(&k, *v)).unwrap_or(Band::None));
         // the one box of the dashboard has its buttons on both sides
         let big_box = key == "target";
         let step_button = |ui: &mut Ui, g: &str, d: f64, n: &str| {
@@ -732,7 +806,7 @@ impl App {
                 ui.spacing_mut().item_spacing.x = 0.0;
                 ui.spacing_mut().button_padding = vec2(4.0, 4.0);
                 ui.add_enabled_ui(enabled, |ui| {
-                    let r = ui.add(TextEdit::singleline(&mut text).id(id).desired_width(54.0).align(Align2::RIGHT_CENTER).frame(Frame::NONE).margin(Margin::symmetric(4, 6)));
+                    let r = ui.add(TextEdit::singleline(&mut text).id(id).text_color(ink).desired_width(54.0).align(Align2::RIGHT_CENTER).frame(Frame::NONE).margin(Margin::symmetric(4, 6)));
                     r.widget_info(|| box_info(enabled, &text, name));
                     let big = if ui.input(|i| i.modifiers.shift) { 5.0 } else { 1.0 };
                     let mut by = 0.0;
@@ -756,7 +830,7 @@ impl App {
                     }
                     if big_box {
                         ui.add_space(4.0);
-                        ui.label(RichText::new("°C").color(self.look.dim));
+                        ui.label(RichText::new("°C").color(ink));
                     } else {
                         for (g, d, n) in [(G_MINUS, -1.0, "less"), (G_ADD, 1.0, "more")] {
                             by += step_button(ui, g, d, n);
@@ -866,8 +940,18 @@ impl App {
         if k == "cpu" || k.starts_with("cpu.") || k == "board.cpu" || k == "gpu" || k == "gpu.gpucore" {
             return self.scale(k.starts_with("gpu")).map(|(w, h)| band(v, w, h)).unwrap_or(Band::None);
         }
+        if k == "room" {
+            return if v > 30.0 { Band::Warm } else { Band::Cool };
+        }
         const T: [(&str, f64, f64); 9] = [("board.vrm", 70.0, 90.0), ("board.vsocmos", 70.0, 90.0), ("board.pch", 60.0, 75.0), ("board.chipset", 60.0, 75.0), ("board.pciex", 50.0, 70.0), ("board.m2", 50.0, 70.0), ("board", 45.0, 55.0), ("gpu.gpumemory", 80.0, 95.0), ("gpu.gpuhotspot", 80.0, 95.0)];
-        T.iter().find(|t| k == t.0 || (t.0 != "board" && k.starts_with(t.0)) || (t.0 == "board" && (k.starts_with("board.system") || k.starts_with("board.temperature")))).map(|t| band(v, t.1, t.2)).unwrap_or(Band::None)
+        T.iter().find(|t| k == t.0 || (t.0 != "board" && k.starts_with(t.0)) || (t.0 == "board" && (k.starts_with("board.system") || k.starts_with("board.temperature")))).map(|t| band(v, t.1, t.2)).unwrap_or(
+            // a sensor without limits of its own; far out = no real reading
+            if (1.0..=115.0).contains(&v) { band(v, 60.0, 80.0) } else { Band::None },
+        )
+    }
+    /// the hottest band of what a fan or a curve follows
+    fn hottest(&self, keys: &[String], v: f64) -> Band {
+        keys.iter().map(|k| self.reading_band(k, v)).max_by_key(|b| *b as u8).unwrap_or(Band::None)
     }
     fn source_word(&self, src: &[String]) -> String {
         let one = |k: &String| match k.as_str() {
@@ -931,7 +1015,9 @@ impl App {
         y += 20.0;
         for (i, t) in std::iter::once(cue.to_string()).chain(more.iter().cloned()).enumerate() {
             let col = if i == 0 && b != Band::None { c } else { l.dim };
-            let mut j = LayoutJob::simple(t, FontId::proportional(12.0), col, r.width() - 12.0);
+            // the line of the band is one colour, its limits included
+            let mut j = if col == c { job(&[(&t, FontId::proportional(12.0), col)]) } else { self.tint(&t, col, 12.0) };
+            j.wrap.max_width = r.width() - 12.0;
             j.wrap.max_rows = 1;
             j.halign = Align::Center;
             let ga = p.layout_job(j);
@@ -940,7 +1026,8 @@ impl App {
         }
         let words = format!("{name} {value} {unit}, {cue}");
         resp.widget_info(|| WidgetInfo::labeled(Role::Label, true, &words));
-        resp.on_hover_text(if tip.is_empty() { words } else { format!("{words}\n{tip}") });
+        let tip = if tip.is_empty() { words } else { format!("{words}\n{tip}") };
+        resp.on_hover_text(self.tint(&tip, l.text, 13.0));
     }
     fn stats(&mut self, ui: &mut Ui) {
         let (cpu, gpu) = self.temps_now();
@@ -1000,7 +1087,7 @@ impl App {
             v.push((G_FANS, "Fan", rpm.map(|r| net::rint(r).to_string()).unwrap_or("-".into()), if rpm.is_some() { "rpm" } else { "" }, rpm.unwrap_or(0.0) / max.max(1.0), b, cue, vec![], String::new()));
         }
         if let Some((r, cap)) = self.live.room.clone() {
-            let b = if r > 30.0 { Band::Warm } else { Band::None };
+            let b = self.reading_band("room", r);
             v.push((G_HOME, "Room (est.)", net::f1(r), "°C", (r - 10.0) / 30.0, b, if r > 30.0 { "Warm, over 30.0 °C" } else { "Normal, 30.0 °C or less" }.into(), vec![], cap));
         }
         let full = ui.available_width();
@@ -1038,7 +1125,7 @@ impl App {
                 ui.label(RichText::new(format!("Cooling check: {} warning{}", items.len(), if items.len() == 1 { "" } else { "s" })).font(semi(14.0)).color(self.look.text));
             });
             for i in &items {
-                ui.add(Label::new(RichText::new(i.get("message").text()).color(self.look.text)).wrap());
+                ui.add(Label::new(self.tint(&i.get("message").text(), self.look.text, 14.0)).wrap());
                 if let Some(t) = net::T::parse(&i.get("since").text()) {
                     let p = t.parts();
                     let m = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"][(p.1 as usize - 1).min(11)];
@@ -1103,13 +1190,13 @@ impl App {
             if let Some(w) = a.ceiling() {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(RichText::new(G_WARN).font(icon(16.0)).color(look.warm));
-                    ui.add(Label::new(RichText::new(format!("Hard ceiling: {w}. Every fan runs at full speed until it cools down.")).color(look.text)).wrap());
+                    ui.add(Label::new(this.tint(&format!("Hard ceiling: {w}. Every fan runs at full speed until it cools down."), look.text, 14.0)).wrap());
                 });
             }
             for w in a.lost() {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(RichText::new(G_WARN).font(icon(16.0)).color(look.warm));
-                    ui.add(Label::new(RichText::new(format!("{w}.")).color(look.text)).wrap());
+                    ui.add(Label::new(this.tint(&format!("{w}."), look.text, 14.0)).wrap());
                 });
             }
             if !a.fresh {
@@ -1220,7 +1307,7 @@ impl App {
                 } else {
                     let s = format!("{}{}, {}", role_word(&role), if mode == "dry-run" { ", dry run" } else { "" }, self.source_word(&src));
                     let t = h.get("sourceTemp").num();
-                    b = t.map(|t| src.iter().map(|k| self.reading_band(k, t)).fold(Band::None, |a, b| if (b as u8) > (a as u8) { b } else { a })).unwrap_or(Band::None);
+                    b = t.map(|t| self.hottest(&src, t)).unwrap_or(Band::None);
                     let tt = t.map(|t| format!(" {}{}", t1(t), if b == Band::None { String::new() } else { format!(", {b:?}").to_lowercase() })).unwrap_or_default();
                     words = format!("{s}{tt}");
                     line(job(&[(&s, f.clone(), l.dim), (&tt, f, if b == Band::None { l.dim } else { l.band(b) })]), left.top() + 21.0);
@@ -1261,6 +1348,7 @@ impl App {
         let (x0, x1) = (30.0, 100.0);
         let px = |t: f64| a.left() + ((t.clamp(x0, x1) - x0) / (x1 - x0)) as f32 * a.width();
         let py = |v: f64| a.bottom() - ((v.clamp(s.lo, s.hi) - s.lo) / (s.hi - s.lo).max(1.0)) as f32 * a.height();
+        let heat = |t: f64| l.band(self.hottest(&s.of, t));
         let f = FontId::proportional(12.0);
         p.text(pos2(a.left() - 6.0, r.top() + 20.0), Align2::RIGHT_BOTTOM, s.unit, f.clone(), l.dim);
         for t in &s.ticks {
@@ -1269,7 +1357,7 @@ impl App {
         }
         let step = if a.width() < 260.0 { 20 } else { 10 };
         for t in (30..=100).step_by(step) {
-            p.text(pos2(px(t as f64), a.bottom() + 8.0), Align2::CENTER_TOP, t.to_string(), f.clone(), l.dim);
+            p.text(pos2(px(t as f64), a.bottom() + 8.0), Align2::CENTER_TOP, t.to_string(), f.clone(), heat(t as f64));
         }
         p.text(pos2(a.center().x, r.bottom()), Align2::CENTER_BOTTOM, &s.x_title, f.clone(), l.dim);
         let mut used: Vec<Rect> = vec![];
@@ -1284,7 +1372,20 @@ impl App {
                     used.push(Rect::from_center_size(w[0].lerp(w[1], k as f32 / 12.0), vec2(6.0, 6.0)));
                 }
             }
-            p.add(Shape::line(v, Stroke::new(2.5, l.accent)));
+            // the curve in the colours of the temperatures it passes: cut in half-degree steps, one line per colour
+            let mut ts: Vec<f64> = (0..=140).map(|k| x0 + k as f64 * 0.5).chain(s.pts.iter().map(|q| q.0).filter(|t| (x0..=x1).contains(t))).collect();
+            ts.sort_by(f64::total_cmp);
+            let at = |t: f64| pos2(px(t), py(on_curve(s.pts, t)));
+            let mut run = (heat(x0), vec![at(x0)]);
+            for w in ts.windows(2) {
+                let c = heat(w[0]);
+                if c != run.0 {
+                    let done = std::mem::replace(&mut run, (c, vec![at(w[0])]));
+                    p.add(Shape::line(done.1, Stroke::new(2.5, done.0)));
+                }
+                run.1.push(at(w[1]));
+            }
+            p.add(Shape::line(run.1, Stroke::new(2.5, run.0)));
         }
         let place = |used: &mut Vec<Rect>, t: String, c: Color32, spots: &[(Pos2, Align2)]| {
             let g = p.layout_no_wrap(t, FontId::proportional(12.0), c);
@@ -1300,16 +1401,16 @@ impl App {
         };
         for (i, q) in s.pts.iter().enumerate().filter(|q| (x0..=x1).contains(&q.1 .0)) {
             let c = pos2(px(q.0), py(q.1));
-            p.circle(c, 4.5, l.accent, Stroke::new(1.5, l.card));
+            p.circle(c, 4.5, heat(q.0), Stroke::new(1.5, l.card));
             place(&mut used, (i + 1).to_string(), l.dim, &[(c - vec2(0.0, 8.0), Align2::CENTER_BOTTOM), (c + vec2(8.0, 4.0), Align2::LEFT_TOP)]);
         }
         if let Some(t) = s.now {
-            let x = px(t);
+            let (x, x_now) = (px(t), t);
             for k in 0..((a.height() / 7.0) as i32) {
                 let y = a.top() + k as f32 * 7.0;
                 p.line_segment([pos2(x, y), pos2(x, (y + 4.0).min(a.bottom()))], Stroke::new(1.0, l.dim));
             }
-            place(&mut used, format!("now {}", t1(t)), l.dim, &[(pos2(x + 4.0, a.top() - 4.0), Align2::LEFT_BOTTOM), (pos2(x - 4.0, a.top() - 4.0), Align2::RIGHT_BOTTOM)]);
+            place(&mut used, format!("now {}", t1(t)), heat(t), &[(pos2(x + 4.0, a.top() - 4.0), Align2::LEFT_BOTTOM), (pos2(x - 4.0, a.top() - 4.0), Align2::RIGHT_BOTTOM)]);
             // the line of the speed set lies under every label
             if let Some((v, _)) = &s.set {
                 let y = py(*v);
@@ -1320,13 +1421,13 @@ impl App {
             }
             if let Some((v, t)) = &s.curve_now {
                 let c = pos2(x, py(*v));
-                p.circle(c, 5.0, l.faint, Stroke::new(1.5, l.card));
-                place(&mut used, t.clone(), l.dim, &[(c + vec2(9.0, 0.0), Align2::LEFT_CENTER), (c - vec2(9.0, 0.0), Align2::RIGHT_CENTER), (c + vec2(9.0, 14.0), Align2::LEFT_CENTER)]);
+                p.circle(c, 5.0, heat(x_now), Stroke::new(1.5, l.card));
+                place(&mut used, t.clone(), heat(x_now), &[(c + vec2(9.0, 0.0), Align2::LEFT_CENTER), (c - vec2(9.0, 0.0), Align2::RIGHT_CENTER), (c + vec2(9.0, 14.0), Align2::LEFT_CENTER)]);
             }
             if let Some((v, t)) = &s.set {
                 let c = pos2(x, py(*v));
-                p.circle(c, 6.0, l.faint, Stroke::new(3.0, l.ring));
-                place(&mut used, t.clone(), l.text, &[(c + vec2(11.0, 5.0), Align2::LEFT_TOP), (c + vec2(-11.0, -5.0), Align2::RIGHT_BOTTOM), (c + vec2(-11.0, 5.0), Align2::RIGHT_TOP), (c + vec2(11.0, -5.0), Align2::LEFT_BOTTOM)]);
+                p.circle(c, 6.0, heat(x_now), Stroke::new(3.0, l.ring));
+                place(&mut used, t.clone(), heat(x_now), &[(c + vec2(11.0, 5.0), Align2::LEFT_TOP), (c + vec2(-11.0, -5.0), Align2::RIGHT_BOTTOM), (c + vec2(-11.0, 5.0), Align2::RIGHT_TOP), (c + vec2(11.0, -5.0), Align2::LEFT_BOTTOM)]);
             }
         }
         let words = format!("Fan curve, {} points: {}{}", s.pts.len(), s.pts.iter().map(|q| format!("{} °C {} {}", net::g(q.0), net::g(q.1), s.unit)).collect::<Vec<_>>().join(", "), s.set.as_ref().map(|x| format!("; now {}", x.1)).unwrap_or_default());
@@ -1405,7 +1506,8 @@ impl App {
         let cap = |s: &str| s.chars().next().map(|c| c.to_uppercase().collect::<String>() + &s[c.len_utf8()..]).unwrap_or_default();
         let set = pct.map(|p| (p, format!("{}% set{}", net::rint(p), rpm.map(|r| format!(" ({} rpm actual)", net::rint(r))).unwrap_or_default())));
         let cn = h.get("curvePct").num().filter(|c| same && Some(*c) != pct).map(|c| (c, format!("curve {}%", net::rint(c))));
-        self.plot(ui, Plot { pts, lo: 0.0, hi: 100.0, ticks: vec![0.0, 25.0, 50.0, 75.0, 100.0], unit: "%", x_title: format!("{} (°C)", cap(&sw)), now: t, set, curve_now: cn, edit: false, height: if title { 220.0 } else { 210.0 } });
+        let of = if src.is_empty() { vec!["cpu".into(), "gpu".into()] } else { src };
+        self.plot(ui, Plot { pts, of, lo: 0.0, hi: 100.0, ticks: vec![0.0, 25.0, 50.0, 75.0, 100.0], unit: "%", x_title: format!("{} (°C)", cap(&sw)), now: t, set, curve_now: cn, edit: false, height: if title { 220.0 } else { 210.0 } });
         let why = h.get("heldWhy").text();
         if same && !why.is_empty() {
             ui.add(Label::new(self.dim(format!("{}.", cap(&why)))).wrap());
@@ -1434,7 +1536,7 @@ impl App {
             let st = if n > 8 { 1000.0 } else { 500.0 };
             let cn = now.map(|t| net::rint(on_curve(&curve, t) / 100.0) * 100.0).map(|v| v.clamp(lo, hi));
             hit = self.plot(ui, Plot {
-                pts: &curve, lo: a, hi: b, ticks: (0..=((b - a) / st) as usize).map(|i| a + st * i as f64).collect(), unit: "rpm", x_title: "Hotter of CPU and GPU, averaged (°C)".into(), now,
+                pts: &curve, of: vec!["cpu".into()], lo: a, hi: b, ticks: (0..=((b - a) / st) as usize).map(|i| a + st * i as f64).collect(), unit: "rpm", x_title: "Hotter of CPU and GPU, averaged (°C)".into(), now,
                 set: rpm.map(|r| (r, format!("fan {} rpm", net::rint(r)))), curve_now: cn.filter(|c| Some(*c) != rpm).map(|c| (c, format!("curve {} rpm", net::g(c)))), edit: true, height: 300.0,
             });
             let mut w = self.live.log.why.clone();
@@ -1489,7 +1591,7 @@ impl App {
                         }
                         let s = format!("{n} {}{}. Source key: {k}", t1(v), if b == Band::None { String::new() } else { format!(", {b:?}") });
                         resp.widget_info(|| WidgetInfo::labeled(Role::Label, true, &s));
-                        resp.on_hover_text(s);
+                        resp.on_hover_text(self.tint(&s, l.text, 13.0));
                     }
                 });
             }
@@ -1525,7 +1627,7 @@ impl App {
         });
         for t in [self.load_error.clone(), if self.open { String::new() } else { self.status.clone() }] {
             if !t.is_empty() {
-                ui.add(Label::new(RichText::new(t).color(l.dim)).wrap());
+                ui.add(Label::new(self.tint(&t, l.dim, 14.0)).wrap());
             }
         }
         ui.add_space(4.0);
@@ -2727,6 +2829,17 @@ mod tests {
     }
     const CFG: &str = include_str!("../../../fan-curve.example.json");
     const HDR: &str = r#"{"intervalSec":3,"minRpm":2600,"maxRpm":5000,"curve":[[50,2600],[86,5000]],"headers":[{"match":"System Fan #1","role":"case","enabled":true,"source":["gpu","board"],"minPct":35,"maxPct":100,"curve":[[35,35],[55,40],[75,100]]},{"match":"System Fan #4 / Pump","role":"pump","enabled":false}]}"#;
+    #[test]
+    fn every_temperature_of_a_text_is_found_and_no_difference() {
+        let f = |s: &str| temps_in(s).into_iter().map(|(r, of, _)| format!("{of}:{}", &s[r])).collect::<Vec<_>>().join("|");
+        assert_eq!(f("Warm, 50.0 to 85.3 °C"), "cpu:50.0|cpu:85.3 °C");
+        assert_eq!(f("Case fans, follows hotter of GPU and board, now 45.4 °C (smoothed 45.1 °C), set 40%"), "board:45.4 °C|board:45.1 °C");
+        assert_eq!(f("held at 70%: hysteresis, curve says 68% (on the way down the curve is read 3 °C higher)"), "");
+        assert_eq!(f("Room (est.): outdoor + 4.0 °C (no heating), under your AC temp 24.0 °C (outdoor -3.5 °C, Hanoi)"), "room:24.0 °C|room:-3.5 °C");
+        assert_eq!(f("2026-12-25 11:52:42 cpu=67.1 gpu=45.4 avg=67.3 -> 3500 rpm fan=1442 | boost=+0 (rise 0.9C) ambient=indoor 21.3C (outdoor 17.3C +4.0C unheated) <= 25C +0"), "cpu:67.1|gpu:45.4|gpu:67.3|room:21.3C|room:17.3C|room:25C");
+        assert_eq!(f("cpu average 96.0 C at or over 95 C, 12 Cores, 30 to 40 rpm"), "cpu:96.0 C|cpu:95 C");
+        assert_eq!(temps_in("outdoor -3.5 °C")[0].2, -3.5);
+    }
     const STATUS: &str = r#"{"version":1,"at":"2026-01-05T08:00:00","backend":"lhm","headers":[{"name":"System Fan #1","role":"case","enabled":true,"rpm":900,"pct":40,"mode":"software","source":["gpu","board"],"sourceTemp":55,"curve":[[35,35],[55,40],[75,100]],"minPct":35,"maxPct":100},{"name":"System Fan #4 / Pump","role":"pump","roleWhy":"config","rpm":3100,"mode":"readonly"}],"temps":[{"key":"cpu","name":"CPU","value":60}],"health":[]}"#;
 
     #[test]
