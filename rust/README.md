@@ -7,7 +7,7 @@ can go back at any time. Since 2.0.6 `fan-auto.json` has one key more, `now`: `c
 by), `rpm` and `why` (the reason why the fan is not on the curve, or "") of the last poll. The window of a laptop shows it.
 
 **A preview.** The normal releases still hold `fan-curve.ps1` and the WPF app; this one is a pre-release of its own
-(tag `rust-v2.1.0`), and 1.x does not offer it as an update. The part that talks to real hardware (`src/board.rs`) has
+(tag `rust-v2.1.1`), and 1.x does not offer it as an update. The part that talks to real hardware (`src/board.rs`) has
 driven the fans of one real PC only (Gigabyte, ITE IT8689E, Ryzen 7 7800X3D, RTX 5070): start with the shadow mode below.
 
 | Program | Replaces | What runs |
@@ -116,7 +116,9 @@ On a ThinkPad it writes one fan register only, with a step from 1 to 7 or the va
 | another tool or a sleep takes a header | noticed at the next check, written again |
 | the firmware of a ThinkPad takes its fan back | noticed at the next poll, set again; at the 5th time in 10 minutes it keeps it |
 | a ThinkPad goes to sleep, signs out or shuts down, or the program is asked to close | the fan goes back to the firmware before Windows goes on, also while the control loop is busy; after a sleep it is driven again |
-| the embedded controller of a ThinkPad is busy or holds an answer for Windows | every wait ends after about 50 ms, a few tries, then again at the next poll; an answer for Windows is not taken. After three failed polls the fan goes back to the firmware as soon as the chip lets it |
+| the embedded controller of a ThinkPad is busy or holds an answer for Windows | every wait ends after about 50 ms, a few tries, then again at the next poll; one that stood there before we asked is not taken, and one that comes in place of ours is not believed. After three failed polls the fan goes back to the firmware as soon as the chip lets it |
+| the embedded controller gives no answer to a read (on a real one nearly always to the first after a rest) | asked again at once, in the same poll; the first answer after that is thrown away, as it could be an old one. Every value is read twice, as an answer Windows asked for can come in that moment |
+| it answers no read at all | the hand-back is written all the same, for 3 s; the record stays, as nobody can tell that it worked |
 | the embedded controller answers late, or a program was ended in the middle of a read and its answer stands there | a late answer of our own is fetched and thrown away; one that nobody has fetched for 2 s as well (Windows fetches its own within milliseconds) |
 
 ## Every program it starts

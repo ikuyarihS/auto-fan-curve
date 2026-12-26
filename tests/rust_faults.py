@@ -1630,13 +1630,65 @@ def thinkpad_answer_left(mk):
     r = d.pc.run('-RestoreAuto')
     ok(r.returncode == 0 and d.reg() == '80' and d.record() is None and gone(d), 'thinkpad, both ended in a read: -RestoreAuto hands back (exit %d, %s)' % (r.returncode, d.reg()))
     # the chip stalls once, its answer comes after every try is over
-    e.pc.set(ec=dict(THINK['ec'], late=300))
+    e.pc.set(ec=dict(THINK['ec'], late=1200))
     time.sleep(4)
-    e.pc.set(cpu=dict(THINK['cpu'], temps={'CPU Package': 99}), ec=dict(THINK['ec'], late=300))
+    e.pc.set(cpu=dict(THINK['cpu'], temps={'CPU Package': 99}), ec=dict(THINK['ec'], late=1200))
     e.auto(16, 'thinkpad, late answer, 99 C')
     ok(e.stop() and e.reg() == '80' and e.record() is None, 'thinkpad, late answer, 99 C: stopped')
     for t, w in ((a, 'answer left, 99 C'), (b, 'answer left, turned off'), (c, 'loop ended in a read'), (d, 'both ended in a read'), (e, 'late answer')):
         t.clean('thinkpad, ' + w)
+
+
+@test
+def thinkpad_answers_lost(mk):
+    """the first answer after a rest is lost, as on a real one, and every 7th besides: driven on, every poll with its speed"""
+    t = Think(mk, ec=dict(THINK['ec'], lost=7, rests=100, windows=128))
+    t.pc.start()
+    ok(t.driven(16) is not None, 'thinkpad, answers lost: driven')
+    got = []
+    for _ in range(40):
+        got.append(t.now().get('rpm'))
+        time.sleep(0.5)
+    log = t.pc.log()
+    ok(None not in got, 'thinkpad, answers lost: the speed is there at every look (%d of %d without)' % (got.count(None), len(got)))
+    bad = [x for x in log.splitlines() if ' error: ' in x or 'fallback: ' in x or 'back with the firmware' in x or 'driven again' in x or 'set again' in x]
+    ok(not bad and t.reg() not in ('80', ''), 'thinkpad, answers lost: no error, still driven (%d lost)%s' % (t.file('ec.log').count('lost'), ''.join(' ' + x[:120] for x in bad[:2])))
+    t.temp(99)
+    t.auto(12, 'thinkpad, answers lost, 99 C')
+    ok(t.stop() and t.reg() == '80' and t.record() is None, 'thinkpad, answers lost: stopped')
+    t.clean('thinkpad, answers lost')
+
+
+@test
+def thinkpad_answers_nothing(mk):
+    """the chip takes writes and answers no read any more: the firmware still gets the fan, whoever hands it back"""
+    ts = [Think(mk) for _ in range(4)]
+    for t in ts:
+        t.pc.start()
+    for t in ts:
+        ok(t.driven(16) is not None, 'thinkpad, no answers: driven')
+        t.pc.set(ec=dict(THINK['ec'], mute=True))
+    a, b, c, d = ts
+    a.pc.set(cpu=dict(THINK['cpu'], temps={'CPU Package': 99}), ec=dict(THINK['ec'], mute=True))
+    a.auto(20, 'thinkpad, no answers, 99 C')
+    b.stop()
+    ok(b.reg() == '80' and b.record() == '80', 'thinkpad, no answers, turned off: written, and on record still')
+    kill(c.pc.loop())
+    c.auto(20, 'thinkpad, no answers, the loop ended')
+    lp = d.pc.loop()
+    kill(d.pc.p.pid)
+    kill(lp)
+    d.pc.until(lambda: not d.pc.left(), 5)
+    r = d.pc.run('-RestoreAuto')
+    ok(r.returncode == 1 and d.reg() == '80', 'thinkpad, no answers, both ended: -RestoreAuto writes it and says that it cannot tell (exit %d, %s)' % (r.returncode, d.reg()))
+    for t in (a, c):
+        t.pc.set(ec=THINK['ec'])
+    d.pc.set(ec=THINK['ec'])
+    ok(d.pc.run('-RestoreAuto').returncode == 0 and d.record() is None, 'thinkpad, no answers, then some again: off the record')
+    for t in (a, c):
+        ok(t.stop() and t.reg() == '80', 'thinkpad, no answers, then some again: stopped')
+    for t in ts:
+        t.clean('thinkpad, no answers')
 
 
 @test

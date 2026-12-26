@@ -1,8 +1,10 @@
 //! A ThinkPad's embedded controller (EC): the small chip that runs the fan. It is read and written one byte at a time over
 //! two ports it shares with Windows itself, so every step waits for the chip, every wait has an end, and an answer that is
 //! there before we asked belongs to Windows: it is left alone. Two are not Windows': our own that came late, and one that
-//! nobody fetched for seconds (a program ended in the middle of a read). Left there, they would block every hand-back. Reading is open to everyone (the read command and a register
-//! number are all it sends); writing knows one register and needs a `Permit`, which only `fanwrite` can make.
+//! nobody fetched for seconds (a program ended in the middle of a read). Left there, they would block every hand-back. A
+//! write waits for no answer, so a chip that takes writes but answers no read still gets the hand-back.
+//! Reading is open to everyone (the read command and a register number are all it sends); writing knows one register and needs
+//! a `Permit`, which only `fanwrite` can make.
 
 use crate::fanwrite::Permit;
 use crate::{hw, win};
@@ -29,10 +31,18 @@ const TACH: u8 = 0x84;
 const CPU: u8 = 0x78;
 
 const WAIT_MS: u64 = 50;
+/// The first tries wait this long for an answer: a real chip gives it within 4 ms or not at all, so asking again soon is
+/// quicker, and meanwhile one for Windows can come. After them WAIT_MS, for a chip that is slower
+const SOON_MS: u64 = 10;
+const SOON_TRIES: u32 = 8;
 const TRIES: u32 = 4;
-/// an answer of ours that did not come by then does not come any more
-const OWN_MS: u64 = 500;
-/// Windows fetches its answers within milliseconds: one that still stands after this long is nobody's
+/// Windows fetches its answers within milliseconds: one that stands this long while one of ours is owed is ours
+const STANDS_MS: u64 = 5;
+/// the chip answers within 4 ms: this long with no answer there, none is on its way
+const QUIET_MS: u64 = 5;
+/// the tries go on this long while an answer of ours is owed
+const LOST_MS: u64 = 600;
+/// one that still stands after this long is nobody's
 const LEFT_MS: u64 = 2000;
 
 /// the two ports; a test stands in for them
@@ -44,8 +54,11 @@ pub struct Ec {
     ports: Box<dyn Ports>,
     /// shared with every other program that talks to the chip
     lock: win::Mutex,
-    /// a read was given up after the chip got the register: when. Its answer may still come, and it is ours
-    own: Cell<Option<Instant>>,
+    /// A read was given up after the chip got the register: its answer may still come, and it is ours. A real chip loses the
+    /// answer of nearly every first read after some 0.4 s of rest and answers the next one at once, so asking again must not wait
+    own: Cell<bool>,
+    /// how long this try waits for an answer, in ms
+    patience: Cell<u64>,
     /// an answer that is not ours was there at every look since then
     left: Cell<Option<Instant>>,
 }
@@ -63,7 +76,8 @@ pub fn is_thinkpad(maker: &str, version: &str) -> bool {
     maker.trim().eq_ignore_ascii_case("LENOVO") && version.trim().starts_with("ThinkPad")
 }
 /// ThinkPads whose fan register is another one, or that have no fan (the start of the BIOS version, from the quirk list of
-/// Linux' thinkpad_acpi): L13 Yoga, X13 Yoga, L380, L390, 11e Gen 5, E330, L440 and L540, X1 Tablet Gen 2, X9 Gen 1; the L480 counts its rpm in another way
+/// Linux' thinkpad_acpi): L13 Yoga, X13 Yoga, L380, L390, 11e Gen 5, E330, L440 and L540, X1 Tablet Gen 2, X9 Gen 1; the L480
+/// counts its rpm in another way
 pub fn other_fan(bios: &str) -> bool {
     ["R1F", "N2U", "R0R", "R15", "R10", "N2L", "R0T", "R1D", "R0V", "H3", "J4", "N1O", "N4D", "N4C", "R0Q"].iter().any(|m| bios.trim().starts_with(m))
 }
@@ -79,7 +93,7 @@ pub fn open(here: &Path) -> Option<Result<Ec, String>> {
 
 impl Ec {
     pub fn new(ports: Box<dyn Ports>, lock: &str) -> Result<Ec, String> {
-        Ok(Ec { ports, lock: win::Mutex::shared(lock).ok_or(format!("the lock {lock} did not open"))?, own: Cell::new(None), left: Cell::new(None) })
+        Ok(Ec { ports, lock: win::Mutex::shared(lock).ok_or(format!("the lock {lock} did not open"))?, own: Cell::new(false), patience: Cell::new(WAIT_MS), left: Cell::new(None) })
     }
     fn status(&self) -> Result<u8, String> {
         self.ports.inb(CMD).ok_or("the embedded controller's port did not read".into())
@@ -87,12 +101,12 @@ impl Ec {
     fn out(&self, port: u16, v: u8) -> Result<(), String> {
         if self.ports.outb(port, v) { Ok(()) } else { Err("the embedded controller's port did not take a byte".into()) }
     }
-    /// waits until `ok` holds for the status, about 50 ms at most. Looked at once more after the time is up: this thread may
+    /// waits until `ok` holds for the status, about `ms` at most. Looked at once more after the time is up: this thread may
     /// have been the slow one
-    fn wait(&self, ok: impl Fn(u8) -> bool, what: &str) -> Result<(), String> {
+    fn wait(&self, ms: u64, ok: impl Fn(u8) -> bool, what: &str) -> Result<(), String> {
         let t0 = Instant::now();
         loop {
-            let late = t0.elapsed() > Duration::from_millis(WAIT_MS);
+            let late = t0.elapsed() > Duration::from_millis(ms);
             if ok(self.status()?) {
                 return Ok(());
             }
@@ -104,7 +118,7 @@ impl Ec {
         }
     }
     fn taken(&self) -> Result<(), String> {
-        self.wait(|s| s & IBF == 0, "is busy")
+        self.wait(WAIT_MS, |s| s & IBF == 0, "is busy")
     }
     fn fetch(&self) -> Result<u8, String> {
         self.ports.inb(DATA).ok_or("the embedded controller's port did not read".into())
@@ -120,16 +134,10 @@ impl Ec {
             if s & OBF == 0 {
                 self.left.set(None);
                 if s & IBF == 0 {
-                    // a new question now could get the answer of the old one
-                    if self.own.get().is_none_or(|t| t.elapsed() > Duration::from_millis(OWN_MS)) {
-                        self.own.set(None);
-                        return Ok(());
-                    }
-                    why = "gave no answer";
+                    return if self.own.get() { self.settle() } else { Ok(()) };
                 }
-            } else if self.own.take().is_some() {
-                self.fetch()?;
-                continue;
+            } else if self.own.get() {
+                return self.settle();
             } else {
                 why = "holds an answer for Windows";
                 let since = self.left.get().unwrap_or_else(Instant::now);
@@ -146,19 +154,78 @@ impl Ec {
             if t0.elapsed() < Duration::from_millis(5) { std::thread::yield_now() } else { std::thread::sleep(Duration::from_millis(1)) }
         }
     }
-    fn get(&self, reg: u8) -> Result<u8, String> {
-        self.free()?;
+    /// An answer of ours is owed, and the next question could get it. So one more is asked whose answer does not count: the chip
+    /// answers in order, so after that one and a moment with nothing more there, no old one is left
+    fn settle(&self) -> Result<(), String> {
+        self.collect()?;
+        self.ask(FAN)?;
+        self.collect()?;
+        self.own.set(false);
+        Ok(())
+    }
+    /// throws away what stands there as ours, until nothing comes for a moment
+    fn collect(&self) -> Result<(), String> {
+        let t0 = Instant::now();
+        let (mut quiet, mut stands) = (t0, None);
+        loop {
+            let s = self.status()?;
+            let now = Instant::now();
+            if s & OBF == 0 {
+                stands = None;
+                if s & IBF == 0 && now - quiet > Duration::from_millis(QUIET_MS) {
+                    return Ok(());
+                }
+            } else if now - *stands.get_or_insert(now) > Duration::from_millis(STANDS_MS) {
+                self.fetch()?;
+                (stands, quiet) = (None, now);
+            } else {
+                quiet = now;
+            }
+            if now - t0 > Duration::from_millis(WAIT_MS) {
+                return Err("the embedded controller is busy".into());
+            }
+            std::thread::yield_now();
+        }
+    }
+    fn ask(&self, reg: u8) -> Result<u8, String> {
         self.out(CMD, READ)?;
         self.taken()?;
-        self.own.set(Some(Instant::now()));
+        self.own.set(true);
         self.out(DATA, reg)?;
         self.taken()?;
-        self.wait(|s| s & OBF != 0, "gave no answer")?;
-        self.own.set(None);
+        self.wait(self.patience.get(), |s| s & OBF != 0, "gave no answer")?;
         self.fetch()
     }
-    fn put(&self, reg: u8, v: u8) -> Result<(), String> {
+    fn get(&self, reg: u8) -> Result<u8, String> {
         self.free()?;
+        let v = self.ask(reg)?;
+        self.own.set(false);
+        Ok(v)
+    }
+    /// A register's value, read twice: Windows can ask in the moment our answer is lost, and then the first one to come is not
+    /// ours. Two in a row are the same only when both are the register's
+    fn sure(&self, reg: u8) -> Result<u8, String> {
+        self.agree(|| self.get(reg), |a, b| a == b)
+    }
+    fn agree<R>(&self, f: impl Fn() -> Result<R, String>, same: impl Fn(&R, &R) -> bool) -> Result<R, String> {
+        let mut a = f()?;
+        for _ in 0..4 {
+            let b = f()?;
+            if same(&a, &b) {
+                return Ok(b);
+            }
+            a = b;
+        }
+        Err("the embedded controller answers otherwise every time".into())
+    }
+    fn put(&self, reg: u8, v: u8) -> Result<(), String> {
+        if self.own.get() {
+            // an answer still owed is no reason not to write: a chip that answers nothing has to get the hand-back too
+            let _ = self.collect();
+        } else {
+            self.free()?;
+        }
+        self.taken()?;
         self.out(CMD, WRITE)?;
         self.taken()?;
         self.out(DATA, reg)?;
@@ -166,13 +233,17 @@ impl Ec {
         self.out(DATA, v)?;
         self.taken()
     }
-    /// a few tries, the lock held for each one alone, so others get their turn in between
+    /// a few tries, the lock held for each one alone, so others get their turn in between; more of them after a lost answer
     fn locked<R>(&self, f: impl Fn() -> Result<R, String>) -> Result<R, String> {
         let mut e = String::new();
-        for i in 0..TRIES {
+        let t0 = Instant::now();
+        let mut i = 0;
+        while i < TRIES || self.own.get() && t0.elapsed() < Duration::from_millis(LOST_MS) {
             if i > 0 {
-                std::thread::sleep(Duration::from_millis(5 * i as u64));
+                std::thread::sleep(Duration::from_millis(5 * i.min(TRIES) as u64));
             }
+            i += 1;
+            self.patience.set(if i <= SOON_TRIES { SOON_MS } else { WAIT_MS });
             if !self.lock.wait(300) {
                 return Err("another program holds the embedded controller".into());
             }
@@ -187,19 +258,22 @@ impl Ec {
     }
     /// the fan register
     pub fn fan(&self) -> Result<u8, String> {
-        self.locked(|| self.get(FAN))
+        self.locked(|| self.sure(FAN))
     }
     /// the fan's real speed; 0 = it stands still
     pub fn rpm(&self) -> Result<i32, String> {
-        self.locked(|| {
+        let both = || {
             let lo = self.get(TACH)?;
-            let r = (self.get(TACH + 1)? as i32) << 8 | lo as i32;
+            Ok((self.get(TACH + 1)? as i32) << 8 | lo as i32)
+        };
+        self.locked(|| {
+            let r = self.agree(both, |a, b| (a - b).abs() < 100)?;
             if r > 0x1fff { Err(format!("the fan speed reads {r} rpm, which is none")) } else { Ok(r) }
         })
     }
     /// the CPU temp of the firmware; 0 and 128 = no sensor
     pub fn cpu(&self) -> Option<f64> {
-        self.locked(|| self.get(CPU)).ok().filter(|v| (1..120).contains(v)).map(|v| v as f64)
+        self.locked(|| self.sure(CPU)).ok().filter(|v| (1..120).contains(v)).map(|v| v as f64)
     }
     /// the one write there is: level 1 to 7, or back to the firmware
     pub fn set_fan(&self, v: u8, _permit: Permit) -> Result<(), String> {
@@ -272,7 +346,8 @@ mod tests {
         assert!(d.writes().is_empty());
         // the read command, a register number, nothing else, and each byte only when the chip had taken the last one
         let sent: Vec<String> = d.log().lines().map(|l| l.split_once(' ').unwrap().1.to_string()).collect();
-        assert_eq!(sent, ["out 66 80", "out 62 2f", "out 66 80", "out 62 84", "out 66 80", "out 62 85", "out 66 80", "out 62 78"]);
+        let regs = ["2f", "2f", "84", "85", "84", "85", "78", "78"];
+        assert_eq!(sent, regs.map(|r| ["out 66 80".to_string(), format!("out 62 {r}")]).concat());
         for v in [0, 128, 200] {
             d.set(&format!(r#"{{"regs":{{"78":{v}}}}}"#));
             assert_eq!(e.cpu(), None, "{v} is no temperature");
@@ -300,19 +375,100 @@ mod tests {
     }
     #[test]
     fn a_late_answer_of_ours_blocks_nothing() {
-        // busy for 300 ms after it got the register: every try of the first read is over by then
-        let d = Dir::new("late", r#"{"late":300}"#);
+        // busy for 1.2 s after it got the register: every try of the first read is over by then
+        let d = Dir::new("late", r#"{"late":1200}"#);
         let e = d.ec();
         assert!(e.lock().unwrap().fan().is_err());
-        std::thread::sleep(Duration::from_millis(200));
+        std::thread::sleep(Duration::from_millis(1000));
         assert_eq!(e.lock().unwrap().fan(), Ok(0x80), "{}", d.log());
         assert_eq!(e.lock().unwrap().rpm(), Ok(5373), "no answer of another question");
         let mut r = d.record();
         assert_eq!(think(&e, Think::Level(3), &mut r), Ok(crate::fanwrite::Took::Yes));
-        d.set(r#"{"late":300,"again":true}"#);
+        // a shorter one costs only time
+        d.set(r#"{"late":300}"#);
+        assert_eq!(e.lock().unwrap().fan(), Ok(3));
+        d.set(r#"{"late":1200,"again":true}"#);
         assert!(e.lock().unwrap().fan().is_err());
         think_back(&e, Some(&mut r), || {}).unwrap();
         assert!(d.reg() == "80" && r.is_empty() && !d.log().contains("drained"), "{}", d.log());
+    }
+    #[test]
+    fn a_chip_that_rests_loses_the_first_answer() {
+        // as measured on an X1 Carbon Gen 11: the first read after a rest gets no answer, the next one does at once
+        let d = Dir::new("rests", r#"{"rests":100}"#);
+        let e = d.ec();
+        for i in 0..8 {
+            let t = Instant::now();
+            assert_eq!(e.lock().unwrap().rpm(), Ok(5373), "read {i}");
+            assert_eq!(e.lock().unwrap().fan(), Ok(0x80), "read {i}");
+            assert!(t.elapsed().as_millis() < 300, "{:?}", t.elapsed());
+            std::thread::sleep(Duration::from_millis(250));
+        }
+        assert!(d.log().matches("lost").count() >= 8 && !d.log().contains("drained"), "{}", d.log());
+        let mut r = d.record();
+        for v in 1..=7 {
+            std::thread::sleep(Duration::from_millis(150));
+            assert_eq!(think(&e, Think::Level(v), &mut r), Ok(crate::fanwrite::Took::Yes));
+        }
+        std::thread::sleep(Duration::from_millis(150));
+        think_back(&e, Some(&mut r), || {}).unwrap();
+        assert!(d.reg() == "80" && r.is_empty());
+    }
+    #[test]
+    fn an_answer_for_windows_in_that_moment_is_not_believed() {
+        // our answer is lost, and the next one to come, 0x80, is one Windows asked for
+        let d = Dir::new("asks", r#"{"rests":60,"windows":128}"#);
+        let e = d.ec();
+        let mut r = d.record();
+        think(&e, Think::Level(3), &mut r).unwrap();
+        for i in 0..12 {
+            std::thread::sleep(Duration::from_millis(80));
+            assert_eq!(e.lock().unwrap().fan(), Ok(3), "read {i}");
+            std::thread::sleep(Duration::from_millis(80));
+            assert_eq!(e.lock().unwrap().rpm(), Ok(3100), "read {i}");
+        }
+        assert!(d.log().matches("took one for Windows").count() >= 12, "{}", d.log());
+        std::thread::sleep(Duration::from_millis(80));
+        think_back(&e, Some(&mut r), || {}).unwrap();
+        assert!(d.reg() == "80" && r.is_empty(), "no hand-back is believed that was none");
+    }
+    #[test]
+    fn a_chip_that_answers_nothing_still_gets_the_hand_back() {
+        let d = Dir::new("deaf", "{}");
+        let e = d.ec();
+        let mut r = d.record();
+        think(&e, Think::Level(3), &mut r).unwrap();
+        d.set(r#"{"mute":true}"#);
+        let t = Instant::now();
+        assert!(think_back(&e, Some(&mut r), || {}).is_err(), "nobody can tell that it worked");
+        assert!(d.reg() == "80" && !r.is_empty() && t.elapsed().as_millis() < 4500, "{} {:?}", d.reg(), t.elapsed());
+        // a program of its own that finds it so
+        d.set("{}");
+        think(&e, Think::Level(3), &mut r).unwrap();
+        d.set(r#"{"mute":true}"#);
+        assert!(think_back(&d.ec(), Some(&mut r), || {}).is_err() && d.reg() == "80");
+        d.set("{}");
+        think_back(&e, Some(&mut r), || {}).unwrap();
+        assert!(r.is_empty());
+    }
+    #[test]
+    fn a_lost_answer_costs_time_not_the_reading() {
+        // Windows takes every 7th answer of ours
+        let d = Dir::new("lost", r#"{"lost":7}"#);
+        let e = d.ec();
+        for i in 0..12 {
+            let t = Instant::now();
+            assert_eq!(e.lock().unwrap().fan(), Ok(0x80), "read {i}");
+            assert_eq!(e.lock().unwrap().rpm(), Ok(5373), "read {i}");
+            assert!(t.elapsed().as_millis() < 500, "{:?}", t.elapsed());
+        }
+        assert!(d.log().matches("lost").count() >= 4 && !d.log().contains("drained"), "{}", d.log());
+        let mut r = d.record();
+        for v in 1..=7 {
+            assert_eq!(think(&e, Think::Level(v), &mut r), Ok(crate::fanwrite::Took::Yes));
+        }
+        think_back(&e, Some(&mut r), || {}).unwrap();
+        assert!(d.reg() == "80" && r.is_empty());
     }
     #[test]
     fn an_answer_nobody_fetches_does_not_keep_the_fan() {

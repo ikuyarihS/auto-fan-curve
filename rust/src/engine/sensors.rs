@@ -369,7 +369,11 @@ impl Engine {
         }
         if mode != "fallback" {
             if self.fan == "razer" {
-                self.razer_back()?;
+                // nobody comes after this one: a razer-cli that was only slow gets another try
+                if let Err(e) = self.razer_back() {
+                    self.log(&format!("exit: {e}; once more"));
+                    self.razer_back()?;
+                }
             } else {
                 let m = self.machine.as_deref_mut().ok_or("no hardware")?;
                 let (_, bad) = fanwrite::restore_all(m, &mut self.defaults);

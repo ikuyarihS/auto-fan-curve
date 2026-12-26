@@ -276,6 +276,13 @@ struct EcState {
     /// `late`: the answer and when it comes; once, or again for a changed spec
     late: Option<(u8, std::time::Instant)>,
     was_late: String,
+    /// `lost`: answers so far; every so many is taken by Windows
+    answers: u32,
+    /// `rests`: the last command; after so many ms without one the first answer is lost
+    last: Option<std::time::Instant>,
+    /// `windows`: where an answer of ours is lost, one with this value that Windows asked for comes instead, for so many looks
+    win: Option<(u8, u32)>,
+    rested: bool,
     speed: i32,
 }
 impl FakeEc {
@@ -320,6 +327,10 @@ impl ec::Ports for FakeEc {
     fn inb(&self, port: u16) -> Option<u8> {
         let s = &mut *self.s.borrow_mut();
         if port == ec::DATA {
+            if let Some((v, _)) = s.win.take() {
+                self.log("took one for Windows");
+                return Some(v);
+            }
             if s.answer.is_none() && s.step == 0 && std::fs::remove_file(self.dir.join("ec.obf")).is_ok() {
                 self.log("took a left answer");
                 self.flush();
@@ -331,7 +342,7 @@ impl ec::Ports for FakeEc {
             }
             return Some(s.answer.take().unwrap_or(0x5a));
         }
-        if s.step == 0 && s.answer.is_none() {
+        if [0, 9].contains(&s.step) && s.answer.is_none() {
             if let Some(j) = std::fs::read_to_string(self.dir.join("pc.json")).ok().and_then(|t| J::parse(&t).ok()) {
                 s.spec = j.get("ec").clone();
             }
@@ -341,6 +352,10 @@ impl ec::Ports for FakeEc {
         }
         if s.late.is_some() {
             return Some(ec::IBF);
+        }
+        if let Some((v, n)) = s.win {
+            s.win = (n > 0).then(|| (v, n - 1));
+            return Some(if n > 40 { 0 } else { ec::OBF });
         }
         let on = |k: &str| s.spec.get(k).bool() == Some(true);
         let mut v = 0;
@@ -371,6 +386,8 @@ impl ec::Ports for FakeEc {
         }
         s.busy = s.spec.get("busy").num().unwrap_or(0.0);
         if port == ec::CMD {
+            let gap = s.last.replace(std::time::Instant::now()).map_or(f64::MAX, |t| t.elapsed().as_secs_f64() * 1000.0);
+            s.rested = s.spec.get("rests").num().is_some_and(|ms| gap > ms);
             s.answer = None;
             s.step = match v {
                 ec::READ => 1,
@@ -400,6 +417,14 @@ impl ec::Ports for FakeEc {
                     s.late = Some((a, std::time::Instant::now() + std::time::Duration::from_millis(ms as u64)));
                     (s.answer, s.step) = (None, 0);
                     return true;
+                }
+                if s.answer.is_some() {
+                    s.answers += 1;
+                    if s.rested || s.spec.get("lost").num().is_some_and(|n| s.answers % (n as u32).max(1) == 0) {
+                        self.log("lost");
+                        s.answer = None;
+                        s.win = s.spec.get("windows").num().map(|v| (v as u8, 60));
+                    }
                 }
                 // one that never answers waits for the next command
                 s.step = if s.answer.is_none() { 9 } else { 0 };
