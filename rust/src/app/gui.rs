@@ -305,6 +305,11 @@ impl Form {
     fn num(&self, k: &str) -> f64 {
         self.nums.iter().find(|x| x.0 == k).map(|x| x.1).or(FIELDS.iter().find(|f| f.key == k).and_then(|f| f.def)).unwrap_or(0.0)
     }
+    /// the slowest and the fastest speed; typed one after the other they can be the wrong way round for a while
+    fn span(&self) -> (f64, f64) {
+        let (a, b) = (self.num("minRpm"), self.num("maxRpm"));
+        (a.min(b), a.max(b))
+    }
     fn errors(&self) -> Vec<(usize, String)> {
         let (a, b) = (self.num("minRpm"), self.num("maxRpm"));
         let mut e = store::curve_errors(&self.curve, a, b);
@@ -658,6 +663,13 @@ struct Plot<'a> {
     height: f32,
 }
 
+/// the scale of the rpm curve: from, to, the step of its lines. The speed the fan really has is always on it
+fn rpm_axis(lo: f64, hi: f64, rpm: Option<f64>) -> (f64, f64, f64) {
+    let a = (lo.min(rpm.unwrap_or(lo)) / 500.0).floor() * 500.0;
+    let n = ((hi.max(rpm.unwrap_or(hi)) / 500.0).ceil() * 500.0 - a) / 500.0;
+    let st = if n > 8.0 { 1000.0 } else { 500.0 };
+    (a, a + (n * 500.0 / st).ceil() * st, st)
+}
 impl App {
     fn new(cfg: PathBuf, startup: Startup, headless: bool, dark: Option<bool>) -> App {
         let live = Live::read(&cfg);
@@ -1333,6 +1345,8 @@ impl App {
             let pc = |r: f64| net::rint(r * 100.0 / max.max(1.0));
             let more: Vec<String> = self.step().map(|l| if l == 0 { "Set by the firmware".into() } else { format!("Step {l} of 7") }).into_iter().collect();
             let cue = match (rpm, b) {
+                // the scale of the settings is not the fan's own
+                (Some(r), _) if r > max * 1.05 => "Over the set max".into(),
                 (Some(r), _) if r >= max => "Max fan".into(),
                 (Some(r), b) => format!("{}{}% of max (idle {}%)", match b { Band::Cool => "Low, ", Band::Warm => "Mid, ", Band::Hot => "High, ", Band::None => "" }, pc(r), pc(p1)),
                 _ => "No reading".to_string(),
@@ -1814,7 +1828,7 @@ impl App {
             (Some(a), Some(b)) => Some(a.max(b)),
             (a, b) => a.or(b),
         });
-        let (lo, hi) = (self.form.num("minRpm"), self.form.num("maxRpm"));
+        let (lo, hi) = self.form.span();
         let curve = self.form.curve.clone();
         let mut hit = None;
         Frame::NONE.fill(look.card).corner_radius(8).inner_margin(Margin::symmetric(16, 14)).show(ui, |ui| {
@@ -1824,9 +1838,7 @@ impl App {
                 ui.label(RichText::new("Fan curve").font(semi(18.0)).color(look.text));
             });
             ui.add(Label::new(self.dim("Drag a point to move it, double-click to add one, right-click to remove one. Settings, Fan curve has the numbers.")).wrap());
-            let (a, b) = ((lo / 500.0).floor() * 500.0, (hi / 500.0).ceil() * 500.0);
-            let n = ((b - a) / 500.0) as usize;
-            let st = if n > 8 { 1000.0 } else { 500.0 };
+            let (a, b, st) = rpm_axis(lo, hi, rpm);
             let cn = now.map(|t| net::rint(on_curve(&curve, t) / 100.0) * 100.0).map(|v| v.clamp(lo, hi));
             hit = self.plot(ui, Plot {
                 pts: &curve, of: vec!["cpu".into()], lo: a, hi: b, ticks: (0..=((b - a) / st) as usize).map(|i| a + st * i as f64).collect(), unit: "rpm", x_title: "Hotter of CPU and GPU, averaged (°C)".into(), now,
@@ -2190,7 +2202,7 @@ impl App {
     fn curve_points(&mut self, ui: &mut Ui, errs: &[(usize, String)]) {
         let look = self.look;
         self.point_head(ui, "Speed (rpm)");
-        let (lo, hi) = (self.form.num("minRpm"), self.form.num("maxRpm"));
+        let (lo, hi) = self.form.span();
         let mut del = None;
         for i in 0..self.form.curve.len() {
             let mut p = self.form.curve[i];
@@ -2591,7 +2603,7 @@ impl App {
             let (mut on, mut v) = (self.live.ctl.pin_rpm.is_some(), self.live.ctl.pin_rpm.unwrap_or(3500) as f64);
             let mut ch = false;
             ch |= toggle_line(&look, ui, "Hold the fan", "", &mut on, true);
-            ch |= self.num_line(ui, "pinrpm", "Speed (rpm)", "", &mut v, 2000.0, 5000.0, 100.0, on);
+            ch |= self.num_line(ui, "pinrpm", "Speed (rpm)", "", &mut v, 2000.0, self.was.num("maxRpm").max(5000.0), 100.0, on);
             if ch {
                 self.set_control(move |c| c.pin_rpm = on.then_some(v as i32));
             }
@@ -3412,6 +3424,8 @@ mod tests {
         p.type_in("Min fan (rpm)", "6000");
         p.type_in("Max fan (rpm)", "5000");
         p.click("Save");
+        p.click("Fan curve");
+        p.type_in("Point 1 rpm", "5500");
         assert_eq!(p.cfg().get("minRpm").num(), Some(2500.0));
         p.click("Back");
         assert!(!p.app.open);
@@ -3434,6 +3448,20 @@ mod tests {
         p.type_in("Pump speed, percent", "20");
         p.click("Save");
         assert_eq!(p.cfg().get("headers").arr()[1].get("pumpFixedPct").num(), Some(60.0));
+    }
+    #[test]
+    fn the_speed_the_fan_has_is_always_on_the_chart() {
+        assert_eq!(rpm_axis(2600.0, 5000.0, None), (2500.0, 5000.0, 500.0));
+        assert_eq!(rpm_axis(2600.0, 5000.0, Some(4000.0)), (2500.0, 5000.0, 500.0));
+        assert_eq!(rpm_axis(2600.0, 5000.0, Some(7579.0)), (2500.0, 8500.0, 1000.0));
+        assert_eq!(rpm_axis(3300.0, 7600.0, Some(2300.0)), (2000.0, 8000.0, 1000.0));
+        assert_eq!(rpm_axis(3300.0, 7600.0, Some(0.0)), (0.0, 8000.0, 1000.0));
+        for (lo, hi) in [(2000.0, 5000.0), (2600.0, 5000.0), (3300.0, 7600.0), (2000.0, 8000.0), (3000.0, 3000.0)] {
+            for r in (0..=9000).step_by(50) {
+                let (a, b, st) = rpm_axis(lo, hi, Some(r as f64));
+                assert!(a <= lo && a <= r as f64 && b >= hi && b >= r as f64 && ((b - a) / st).fract() == 0.0 && (b - a) / st <= 10.0, "{lo}..{hi} at {r}: {a}..{b} by {st}");
+            }
+        }
     }
     #[test]
     fn a_speed_has_the_colour_of_the_curve_where_it_reaches_it() {

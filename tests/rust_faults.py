@@ -1411,6 +1411,22 @@ def thinkpad(mk):
 
 
 @test
+def thinkpad_measured_steps(mk):
+    """thinkpadRpm: a speed asked for is a real one, up to 8000 rpm, and the slowest step that is fast enough is set"""
+    real = {'minRpm': 3300, 'maxRpm': 7600, 'thinkpadRpm': [3300, 3850, 4660, 4970, 5370, 5870, 7600], 'curve': [[50, 3300], [60, 3800], [70, 4900], [80, 5300], [90, 7600]], 'boostEnabled': False}
+    for name, cfg, want in (('measured', real, {50: '01', 60: '02', 70: '04', 80: '05'}), ('not measured', dict(real, thinkpadRpm=None), {50: '01', 60: '02', 70: '04', 80: '04'}), ('6 speeds only', dict(real, thinkpadRpm=[3300, 3850, 4660, 4970, 5370, 7600]), {80: '04'})):
+        t = Think(mk, cfg)
+        t.temp(50)
+        t.pc.start()
+        ok(t.driven() is not None, 'thinkpad, speeds %s: driven' % name)
+        for c, lv in want.items():
+            t.temp(c)
+            ok(t.pc.until(lambda: t.reg() == lv, 15) is not None, 'thinkpad, speeds %s, %d C: step %s (%s)' % (name, c, lv, t.reg()))
+        ok(('thinkpadRpm is not used' in t.pc.log()) == (name[0] == '6'), 'thinkpad, speeds %s: the log says when the list is not used' % name)
+        ok(t.stop() and t.reg() == '80', 'thinkpad, speeds %s: stopped, with the firmware' % name)
+        t.clean('thinkpad, speeds ' + name)
+
+
 def thinkpad_sleep_and_sign_out(mk):
     for name, msg, w in [('sign-out', 0x16, 1), ('close', 0x10, 0)]:
         t = Think(mk, env={'FANCURVE_TEST_HANGMS': '9000'})

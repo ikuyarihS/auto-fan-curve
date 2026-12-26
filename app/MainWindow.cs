@@ -3326,7 +3326,7 @@ namespace FanCurveApp
                 approx = true;
                 held = (int)Num(ct, curve); boost = (int)Num(Tok(line, "boost"), 0);
                 int floor = (int)Num(Tok(line, "floor"), 0);
-                step = Cf("$.rampDownStep", 100); every = Cf("$.rampDownEverySec", 15); poll = Cf("$.intervalSec", 3);
+                step = Cf("$.rampDownStep", 200); every = Cf("$.rampDownEverySec", 15); poll = Cf("$.intervalSec", 3);
                 hc = Shown.Temp(Cf("$.hysteresisC", 3));
                 var lm = System.Text.RegularExpressions.Regex.Match(line, @"up to (\d+) s more");
                 left = held > curve ? (lm.Success ? Num(lm.Groups[1].Value, 0) : Cf("$.hysteresisHoldSec", 60)) : 0;

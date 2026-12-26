@@ -26,6 +26,10 @@ pub struct ThinkPad {
     pub ec: Option<Shared>,
     /// this PC is none: not looked for again
     none: bool,
+    /// this PC is one, also while its chip does not open: its fan goes over the 5000 rpm of the others
+    pub here: bool,
+    /// the measured speeds of the levels, from the config
+    pub steps: Option<Steps>,
     /// left to the firmware until the next start
     gave_up: bool,
     /// the register's value this program set last and saw there; 0 = not known, set it again
@@ -90,26 +94,52 @@ fn on_session(s: win::Session) {
     }
 }
 
-/// The level for a wanted speed: its place on the scale minRpm..maxRpm, rounded up. Up at once; down only when the speed is
-/// half a step under the lower level's edge, so a speed near an edge does not hop. `cur` 0 = none yet
-fn level(rpm: i32, min: i32, max: i32, cur: u8) -> u8 {
-    if rpm >= max {
+/// The speeds of the 7 levels: measured ones from the config (thinkpadRpm), else an even share of minRpm..maxRpm
+pub type Steps = [f64; 7];
+fn even(min: i32, max: i32) -> Steps {
+    std::array::from_fn(|i| min as f64 + (max - min) as f64 * i as f64 / 6.0)
+}
+/// 7 speeds from the slowest to the fastest level, each at least 100 rpm over the one before; anything else is not used
+pub fn steps_of(v: &J) -> Option<Steps> {
+    let n: Vec<f64> = v.arr().iter().filter_map(|x| x.dbl()).collect();
+    let s: Steps = n.try_into().ok().filter(|_| v.arr().len() == 7)?;
+    (s[0] >= 500.0 && s[6] <= 10000.0 && s.windows(2).all(|w| w[1] - w[0] >= 100.0)).then_some(s)
+}
+/// The level for a wanted speed: the slowest that is fast enough. Up at once; down only when the speed is half a step under
+/// the lower level's edge, so a speed near an edge does not hop. `cur` 0 = none yet
+fn level(rpm: i32, s: &Steps, cur: u8) -> u8 {
+    let r = rpm as f64;
+    if r >= s[6] {
         return 7;
     }
-    if rpm <= min {
+    if r <= s[0] {
         return 1;
     }
-    let at = (rpm - min) as f64 * 6.0 / (max - min) as f64;
+    let i = (0..6).find(|i| r <= s[i + 1]).unwrap_or(5);
+    let at = i as f64 + (r - s[i]) / (s[i + 1] - s[i]);
     let of = |x: f64| 1 + ((x - 1e-9).ceil() as u8).min(6);
     let up = of(at);
     if up >= cur { up } else { of(at + 0.5).min(cur) }
+}
+
+/// speeds are asked for in steps of 100 rpm from 2000 on, so the measured ones are compared like that: 5370 is what 5400 gets
+fn asked(s: Steps) -> Steps {
+    let mut s = s.map(|r| crate::net::away(r / 100.0) * 100.0);
+    s[0] = s[0].max(2000.0);
+    s
+}
+fn walk(s: &Steps) -> Vec<i32> {
+    let mid = |l: usize| ((s[l - 2] + s[l - 1]) / 200.0).floor() as i32 * 100;
+    vec![s[6].ceil() as i32, mid(6), mid(4), mid(2), s[0] as i32]
 }
 
 impl Engine {
     /// the chip, opened once; false = this PC is no ThinkPad or the chip cannot be reached (said once)
     fn tp_open(&mut self) -> bool {
         if self.tp.ec.is_none() && !self.tp.none {
-            match ec::open(&self.here) {
+            let e = ec::open(&self.here);
+            self.tp.here = e.is_some();
+            match e {
                 None => self.tp.none = true,
                 Some(Ok(e)) => self.tp.ec = Some(Arc::new(Mutex::new(e))),
                 Some(Err(e)) => self.tp_say(format!("fan: the ThinkPad's embedded controller did not open: {e}")),
@@ -206,14 +236,25 @@ impl Engine {
     pub fn tp_lap(&self, read: Option<i32>) -> Option<health::Lap> {
         let (min, max) = (self.min_rpm as f64, self.max_rpm as f64);
         let l = self.tp_level().filter(|l| *l > 0)?;
-        Some(health::Lap { cmd: min + (l - 1) as f64 * (max - min) / 6.0, read: read.map(|r| r as f64), min, max })
+        Some(health::Lap { cmd: self.tp_steps()[l as usize - 1], read: read.map(|r| r as f64), min, max })
     }
     pub fn on_thinkpad(&self) -> bool {
         self.tp_reads()
     }
+    /// the levels' speeds as they are asked for
+    fn tp_asked(&self) -> Steps {
+        self.tp.steps.map(asked).unwrap_or(self.tp_steps())
+    }
+    fn tp_steps(&self) -> Steps {
+        self.tp.steps.unwrap_or(even(self.min_rpm, self.max_rpm))
+    }
+    /// speeds that walk down through steps 7, 6, 4, 2 and 1: the middle below a step is far enough for the way down
+    pub fn tp_calibrate(&self) -> Vec<i32> {
+        walk(&self.tp_asked())
+    }
     fn tp_goal(&self, rpm: i32) -> u8 {
         // the reason for the firmware and not level 7 is at the top of this file
-        if self.ceil { AUTO } else { level(rpm, self.min_rpm, self.max_rpm, self.tp.level) }
+        if self.ceil { AUTO } else { level(rpm, &self.tp_asked(), self.tp.level) }
     }
     fn tp_notes(&mut self) {
         for t in std::mem::take(&mut *NOTES.lock().unwrap_or_else(|e| e.into_inner())) {
@@ -401,7 +442,69 @@ impl Engine {
 
 #[cfg(test)]
 mod tests {
-    use super::level;
+    use super::{asked, even, steps_of};
+    use crate::json::J;
+    fn level(rpm: i32, min: i32, max: i32, cur: u8) -> u8 {
+        super::level(rpm, &even(min, max), cur)
+    }
+    #[test]
+    fn measured_speeds_give_the_slowest_level_that_is_fast_enough() {
+        let s = steps_of(&J::parse("[3300,3850,4660,4970,5370,5870,7600]").unwrap()).unwrap();
+        let at = |r| super::level(r, &s, 0);
+        assert_eq!([3000, 3300, 3400, 3850, 4000, 4700, 5000, 5400, 5900, 7600, 8000].map(at), [1, 1, 2, 2, 3, 4, 5, 6, 7, 7, 7]);
+        for i in 0..7 {
+            assert_eq!(at(s[i] as i32), i as u8 + 1);
+        }
+        // up and down by 100 rpm around every speed over the slowest one, which is always level 1: it moves once and stays
+        for r in (3350..7600).step_by(50) {
+            let (mut l, mut moves) = (at(r), 0);
+            for k in 0..20 {
+                let n = super::level(if k % 2 == 0 { r + 100 } else { r }, &s, l);
+                moves += (n != l) as i32;
+                l = n;
+            }
+            assert!(moves <= 1, "{r}: {moves} moves");
+        }
+        // from full speed all the way down, never slower than asked for
+        let mut l = 7;
+        for r in (3000..=7600).rev().step_by(100) {
+            l = super::level(r, &s, l);
+            assert!(l >= at(r));
+        }
+        assert_eq!(l, 1);
+        for bad in ["null", "[]", "[3300,3850,4660,4970,5370,5870]", "[3300,3850,4660,4970,5370,5870,7600,8000]", "[3300,3850,3850,4970,5370,5870,7600]", "[7600,5870,5370,4970,4660,3850,3300]", "[0,3850,4660,4970,5370,5870,7600]", "[3300,\"x\",4660,4970,5370,5870,7600]", "4000"] {
+            assert!(steps_of(&J::parse(bad).unwrap()).is_none(), "{bad}");
+        }
+    }
+    #[test]
+    fn a_measured_speed_is_reached_by_the_nearest_hundred() {
+        for s in ["[3300,3850,4660,4970,5370,5870,7600]", "[3367,3851,4660,4978,5366,5870,7579]", "[1850,2600,3300,4000,4700,5400,6100]", "[3350,3450,3550,3650,3750,3850,3950]"] {
+            let raw = steps_of(&J::parse(s).unwrap()).unwrap();
+            let a = asked(raw);
+            for i in 0..7 {
+                let r = (crate::net::away(raw[i] / 100.0) * 100.0).max(2000.0) as i32;
+                assert_eq!(super::level(r, &a, 0), i as u8 + 1, "{s}: {r}");
+                assert!(i == 6 || super::level(r + 100, &a, 0) > i as u8 + 1, "{s}: {r}");
+            }
+            // on the way down the loop's lowest speed ends at the slowest level
+            assert_eq!(super::level(a[0] as i32, &a, 7), 1, "{s}");
+        }
+        for s in ["[3300,3850,4660,4970,5370,5870,7600]", "[3367,3851,4660,4978,5366,5870,7579]", "[1850,2600,3300,4000,4700,5400,6100]"] {
+            let a = asked(steps_of(&J::parse(s).unwrap()).unwrap());
+            let mut l = 0;
+            // as set_rpm rounds them
+            let v: Vec<u8> = super::walk(&a).into_iter().map(|r| { l = super::level(((crate::net::away(r as f64 / 100.0) * 100.0) as i32).clamp(2000, 8000), &a, l); l }).collect();
+            assert_eq!(v, [7, 6, 4, 2, 1], "{s}");
+        }
+    }
+    #[test]
+    fn calibrate_walks_through_five_steps() {
+        for s in [[3300.0, 3850.0, 4660.0, 4970.0, 5370.0, 5870.0, 7600.0], even(2600, 5000), even(2000, 8000), even(2000, 5000)] {
+            let mut l = 0;
+            let v: Vec<u8> = super::walk(&s).into_iter().map(|r| { l = super::level(r, &s, l); l }).collect();
+            assert_eq!(v, [7, 6, 4, 2, 1], "{s:?}");
+        }
+    }
     #[test]
     fn levels_rise_with_the_speed_and_do_not_hop() {
         for (min, max) in [(2600, 5000), (2000, 5000), (2600, 2700), (3000, 3000), (2600, 2900)] {

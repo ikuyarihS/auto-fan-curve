@@ -53,7 +53,7 @@ ThinkPads (the Rust version, `rust/README.md`): the fan has 7 steps instead of a
 differs per model. `minRpm` is step 1 (the slowest), `maxRpm` is step 7 (the fastest), a speed in between is rounded up to
 the next step, so read the curve as "how far between slowest and fastest" and watch the speed the window shows. Too loud at
 a temp: lower that curve point until the step changes (one step is a sixth of `maxRpm` minus `minRpm`, 400 rpm with the
-defaults). At the hard ceiling and with no temperature the ThinkPad's own firmware runs the fan.
+defaults). With the measured speeds of the 7 steps in `thinkpadRpm` the curve is in real rpm (`rust/README.md`). At the hard ceiling and with no temperature the ThinkPad's own firmware runs the fan.
 
 ## 2. Desktop with GIGABYTE Control Center (GCC) kept for lighting and drivers
 
@@ -457,7 +457,7 @@ clamps to on its own; "suggested" = my advice only, nothing enforces it.
 | Key | What it does | Default | Safe range | Symptom it fixes |
 |---|---|---|---|---|
 | `rampDownEnabled` | switch: on the way down the fan drops at most one step per interval; going up stays immediate. After a boost shorter than about 20 s there is no slow ramp-down: the fan goes straight back to the curve, so a short boost leaves no sawtooth | true | true / false | fan pumping up and down (keep true) |
-| `rampDownStep` | largest drop per step | 100 | app: 100..1000, steps of 100 | fan stays loud long after load (raise) |
+| `rampDownStep` | largest drop per step | 200 | app: 100..1000, steps of 100 | fan stays loud long after load (raise) |
 | `rampDownEverySec` | seconds between two drops | 15 | app: 1..120 | slow to quiet down (lower), audible stepping (raise) |
 
 ### Room-temp floor
@@ -525,7 +525,7 @@ maxRpm the ceiling; boost, room floor and ramp-down still apply on top.
 | `targetMarginC` | width of the hold band under the target | 3 | script: at least 0; suggested 2..6; app box 0..20 | fan hunting in target mode (raise) |
 | `targetGainRpmPerC` | rpm step up per C over target | 100 | script: at least 0; app box 0..2000 | overshoots the target under load (raise) |
 | `targetMaxStepRpm` | cap on one step up | 400 | script: at least 100; app box 100..3000 | fan surges in big jumps (lower) |
-| `targetDownStepRpm` | one step down | 100 | script: at least 100; app box 100..3000 | slow to quiet after load (raise) |
+| `targetDownStepRpm` | one step down | 200 | script: at least 100; app box 100..3000 | slow to quiet after load (raise) |
 | `targetDownEverySec` | at most one down step per this many seconds | 15 | script: 3..120; app box 3..120 | stepping down audible or hunting (raise) |
 
 ### Backend and exit

@@ -459,7 +459,7 @@ Run these from the repo root (any drive):
    one too). Undo: same command with `-Remove`.
 3. Run "Fan Curve" from the Start Menu. No admin prompt.
 
-The fan task and the app also exist in Rust (`rust/`, 2.1.1, a preview: a pre-release of its own, tag `rust-v2.1.1`): the same settings and files, a
+The fan task and the app also exist in Rust (`rust/`, 2.1.2, a preview: a pre-release of its own, tag `rust-v2.1.2`): the same settings and files, a
 fraction of the memory. Build, shadow mode, switching and what it supports: `rust/README.md` in the repo.
 
 ## Driving it from Claude Code / scripts
@@ -496,13 +496,13 @@ Key schema (fan-curve.json; a missing key takes the default):
 | `mode` | string | `curve` | `curve`: rpm from the curve; `target`: closed loop on cpuTargetC / gpuTargetC, the curve as the floor |
 | `cpuTargetC`, `gpuTargetC` | number | 75, 70 | target mode and -Generate: the temps to hold |
 | `targetMarginC` | number | 3 | target mode: below target minus this the rpm steps down |
-| `targetGainRpmPerC`, `targetMaxStepRpm`, `targetDownStepRpm` | number | 100, 400, 100 | target mode: rpm step up per C over target (capped), step down |
+| `targetGainRpmPerC`, `targetMaxStepRpm`, `targetDownStepRpm` | number | 100, 400, 200 | target mode: rpm step up per C over target (capped), step down |
 | `curve` | [[temp C, rpm], ...] | 6 points 50..86 C | temps rising, rpm never dropping, inside minRpm..maxRpm |
 | `minRpm`, `maxRpm`, `fallbackRpm` | number | 2600, 5000, 4000 | fan limits (clamped to the backend: razer 2000..5000, lhm 500..10000); fallbackRpm after 3 failed polls in a row (a fan or read error), never slower than the fan runs or should run (v1.2.5), never in monitor only; it is held to the backend range only, not to minRpm..maxRpm |
 | `intervalSec`, `avgSamples`, `hysteresisC`, `verifyEveryLoops` | number | 3, 4, 3, 5 | in that order: intervalSec 3 = seconds between two polls; avgSamples 4 = readings averaged into the value the curve reads; hysteresisC 3 = the hysteresis band in °C (see hysteresisHoldSec); verifyEveryLoops 5 = razer backend only: every 5th poll the script reads the fan back and writes the rpm again when it is not in manual mode at the set rpm (another tool took over; the log line carries `(re-assert)`). On lhm the check compares only the value the script itself set, so it cannot see an outside write (another fan tool such as GIGABYTE Control Center, GCC; HOW-TO-TUNE.md section 2): watch the rpm instead |
 | `hysteresisHoldSec` (s) | number, 0..600 | 60 | the hysteresis band holds the last curve step at most this long, then the curve value at the temp is followed |
 | `boostEnabled`, `riseC`, `boostMinTempC`, `boostRpm`, `boostHoldSec` | bool, number | true, 2, 65, 400, 15 | rise boost: a rise of riseC C held for 2 polls, only when the averaged temp is at least boostMinTempC (app: Boost from, 40..100); a boost under 20 s drops at once when it ends |
-| `rampDownEnabled`, `rampDownStep`, `rampDownEverySec` | bool, number | true, 100, 15 | slow ramp-down |
+| `rampDownEnabled`, `rampDownStep`, `rampDownEverySec` | bool, number | true, 200, 15 | slow ramp-down |
 | `ambientEnabled`, `ambientBaseC`, `ambientRpmPerC`, `ambientEverySec` | bool, number | true, 25, 100, 900 | room-temp floor: indoor estimate above ambientBaseC adds ambientRpmPerC per C (with the defaults the estimate is at most 24 C, so +0 rpm; roomTempC 28 with outdoor 30 C gives 28 C, +300 rpm) |
 | `roomTempC` (C) | number, 10..40 | 24 | the temp your AC holds, the warmest the room gets: the estimate is never above it, and is this value with no fresh outdoor reading (no location, a failed fetch, ambient.json missing, of another place, over 2 h old or dated over 10 min ahead of the clock). The older `indoorSetpointC` is read when it is missing. Hot days raise the floor only when this is above `ambientBaseC`. A number written as a string (`"28"`) counts as that number, in the script and the app alike |
 | `roomRiseC` (C) | number, 0..10 | 4 | how far an unheated room sits above a cold outdoor temp. The indoor estimate (v1.2.3, deterministic, from the Open-Meteo outdoor temp): indoor = clamp(min(outdoor + roomRiseC, roomTempC), 10, 40), rounded to 0.1 C; with the defaults outdoor 16 C gives 20 C, outdoor 24, 30 and 35 C give 24 C, stale or missing ambient.json gives 24 C |
@@ -533,7 +533,7 @@ fan-curve.json only, replace the whole file (write a new file, move it over), an
 Ramp-down bound (curve mode): once temps are steady below, the fan reaches the curve value at that temp (or the
 room-temp floor when that is higher) within hysteresisHoldSec + intervalSec + rampDownEverySec * (1 +
 ceil((fan rpm - curve rpm) / rampDownStep)) seconds, at most hysteresisHoldSec + intervalSec + rampDownEverySec * (1 +
-ceil((maxRpm - minRpm) / rampDownStep)) (defaults 60 + 3 + 15 * 25 = 438 s, about 7 minutes): the hysteresis band holds the
+ceil((maxRpm - minRpm) / rampDownStep)) (defaults 60 + 3 + 15 * 13 = 258 s, about 4 minutes): the hysteresis band holds the
 last step at most hysteresisHoldSec, then the fan eases down one rampDownStep per rampDownEverySec. While the fan is
 not on the curve value the log line ends in a plain `why="..."` naming only the reasons that act now, every number from
 the same poll (the rpm the fan runs at after it, the curve value at the temp, the step the hysteresis band holds and its
@@ -567,7 +567,7 @@ clamped to curve..maxRpm every poll (anti-windup: the loop's rpm never runs past
 surplus that would take many steps to unwind); the log shows target, err, step and the reason. The ramp-down bound
 above holds in target mode from the moment temps are steady below target - targetMarginC, with the smaller of
 rampDownStep and targetDownStepRpm as the step and the larger of rampDownEverySec and targetDownEverySec as the
-interval (defaults: 438 s).
+interval (defaults: 258 s).
 
 ### Legacy (optional): ThrottleStop / HWiNFO
 

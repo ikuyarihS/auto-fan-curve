@@ -82,6 +82,14 @@ pub fn other_fan(bios: &str) -> bool {
     ["R1F", "N2U", "R0R", "R15", "R10", "N2L", "R0T", "R1D", "R0V", "H3", "J4", "N1O", "N4D", "N4C", "R0Q"].iter().any(|m| bios.trim().starts_with(m))
 }
 pub const OTHER_FAN: &str = "this model's fan works another way: it stays with the firmware";
+/// this PC is a ThinkPad; nothing is opened
+pub fn this_pc() -> bool {
+    match std::env::var("FANCURVE_FAKE_HW") {
+        Ok(d) if !d.is_empty() => hw::FakeEc::open(&d).is_some(),
+        _ if std::env::var_os("FANCURVE_NO_HW").is_some() => false,
+        _ => is_thinkpad(&crate::board::bios("SystemManufacturer"), &crate::board::bios("SystemVersion")),
+    }
+}
 /// None = this PC is no ThinkPad, and nothing was opened; Err = it is one, but the chip cannot be reached
 pub fn open(here: &Path) -> Option<Result<Ec, String>> {
     match std::env::var("FANCURVE_FAKE_HW") {

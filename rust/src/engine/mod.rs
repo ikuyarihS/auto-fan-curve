@@ -676,7 +676,7 @@ impl Engine {
             tgt_margin: 3.0,
             tgt_gain: 100.0,
             tgt_max_step: 400,
-            tgt_down_step: 100,
+            tgt_down_step: 200,
             tgt_down_every: 15.0,
             tgt_prev: None,
             tgt_down_at: net::T_MIN,
@@ -794,6 +794,12 @@ impl Engine {
         if !c.get("throttleStopStaleSec").is_null() {
             self.ts_stale = c.get("throttleStopStaleSec").dbl().map(|v| net::rint(v).max(10.0)).unwrap_or(120.0);
         }
+        if self.tp.here && !c.get("thinkpadRpm").is_null() {
+            self.tp.steps = thinkpad::steps_of(c.get("thinkpadRpm"));
+            if self.tp.steps.is_none() {
+                self.log("config: thinkpadRpm is not used: it needs the speeds of the 7 steps, from the slowest to the fastest");
+            }
+        }
         self.max_rpm = self.valid_rpm(self.cnum("maxRpm", 5000.0));
         self.min_rpm = self.max_rpm.min(self.valid_rpm(self.cnum("minRpm", 2600.0)));
         self.fallback_rpm = self.valid_rpm(self.cnum("fallbackRpm", 4000.0));
@@ -817,7 +823,7 @@ impl Engine {
         self.boost_rpm = step100(self.cnum("boostRpm", 400.0)).clamp(0.0, 3000.0) as i32;
         self.boost_hold = self.cnum("boostHoldSec", 15.0).max(0.0);
         self.ramp_on = self.con("rampDownEnabled");
-        self.ramp_step = step100(self.cnum("rampDownStep", 100.0)).max(100.0) as i32;
+        self.ramp_step = step100(self.cnum("rampDownStep", 200.0)).max(100.0) as i32;
         self.ramp_every = self.cnum("rampDownEverySec", 15.0).max(1.0);
         self.read_ambient_settings();
         if self.opt.ambient_once {
@@ -881,7 +887,7 @@ impl Engine {
         self.tgt_margin = self.cnum("targetMarginC", 3.0).max(0.0);
         self.tgt_gain = self.cnum("targetGainRpmPerC", 100.0).max(0.0);
         self.tgt_max_step = net::rint(self.cnum("targetMaxStepRpm", 400.0).max(100.0)) as i32;
-        self.tgt_down_step = net::rint(self.cnum("targetDownStepRpm", 100.0).max(100.0)) as i32;
+        self.tgt_down_step = net::rint(self.cnum("targetDownStepRpm", 200.0).max(100.0)) as i32;
         self.tgt_down_every = self.cnum("targetDownEverySec", 15.0).clamp(3.0, 120.0);
         let t = if self.target_mode {
             format!(
@@ -1738,7 +1744,7 @@ impl Engine {
         let num = |k: &str, def: f64| cfg.get(k).dbl().filter(|_| !cfg.get(k).is_null()).or(d.get(k).num()).unwrap_or(def);
         let b = cfg.get("backend").text().trim().to_lowercase();
         let b = if b.is_empty() { "auto".to_string() } else { b };
-        let (rl, rh) = if b == "lhm" { (500.0, 10000.0) } else { (2000.0, 5000.0) };
+        let (rl, rh) = if b == "lhm" { (500.0, 10000.0) } else if b == "thinkpad" || b == "auto" && crate::ec::this_pc() { (2000.0, 8000.0) } else { (2000.0, 5000.0) };
         let valid = |r: f64| (net::away(r / 100.0) * 100.0).min(rh).max(rl);
         let hi = valid(num("maxRpm", rh));
         let lo = hi.min(valid(num("minRpm", rl)));
@@ -1863,7 +1869,7 @@ impl Engine {
         let cap = self.cnum("calibrateMaxC", 90.0);
         let null_max = net::rint(self.cnum("calibrateNullMax", 3.0)).max(1.0) as i32;
         let hold = self.cnum("calibrateHoldSec", 60.0).max(5.0);
-        let levels: Vec<i32> = (0..5).map(|i| self.valid_rpm(self.fan_max as f64 - (self.fan_max - self.fan_min) as f64 * i as f64 / 4.0)).collect();
+        let levels: Vec<i32> = if self.fan == "thinkpad" { self.tp_calibrate() } else { (0..5).map(|i| self.valid_rpm(self.fan_max as f64 - (self.fan_max - self.fan_min) as f64 * i as f64 / 4.0)).collect() };
         let l = levels.iter().map(|l| l.to_string()).collect::<Vec<_>>().join(",");
         self.log(&format!("calibrate: backend {}, levels {l} rpm, hold {} s, safety cap {} C", self.fan, net::g(hold), net::g(cap)));
         if self.fan == "none" {

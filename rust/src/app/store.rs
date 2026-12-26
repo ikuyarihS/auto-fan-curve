@@ -294,14 +294,14 @@ pub const LEGACY: &str = "Older CPU sources";
 pub const COLOURS: &str = "Temperature colours";
 /// labels, ranges and texts of app/ConfigStore.cs (Settings, Symptoms, ReactiveStore.Fields)
 pub const FIELDS: [Field; 31] = [
-    f("minRpm", "Min fan", 2000.0, 5000.0, 100.0, "rpm", CURVE, Some(2600.0), "Too loud when idle: lower it. Too warm when idle: raise it."),
-    f("maxRpm", "Max fan", 2000.0, 5000.0, 100.0, "rpm", CURVE, Some(5000.0), "The fan's top speed (5000 on a Razer laptop, the fastest of 7 steps on a ThinkPad). Give the last curve point this speed too."),
-    f("fallbackRpm", "Without a reading", 2000.0, 5000.0, 100.0, "rpm", CURVE, Some(4000.0), "The speed it runs at while no temperature can be read."),
+    f("minRpm", "Min fan", 2000.0, 8000.0, 100.0, "rpm", CURVE, Some(2600.0), "Too loud when idle: lower it. Too warm when idle: raise it."),
+    f("maxRpm", "Max fan", 2000.0, 8000.0, 100.0, "rpm", CURVE, Some(5000.0), "The fan's top speed (at most 5000 on a Razer laptop; on a ThinkPad the speed of its fastest step). Give the last curve point this speed too."),
+    f("fallbackRpm", "Without a reading", 2000.0, 8000.0, 100.0, "rpm", CURVE, Some(4000.0), "The speed it runs at while no temperature can be read."),
     f("riseC", "Rise", 1.0, 10.0, 1.0, "°C", "boostEnabled", Some(2.0), "A jump of this much starts the boost. It starts too often: raise it."),
     f("boostMinTempC", "Boost from", 40.0, 100.0, 1.0, "°C", "boostEnabled", Some(65.0), "No boost under this temperature. Boosts at light work: raise it."),
     f("boostRpm", "Boost", 0.0, 3000.0, 100.0, "rpm", "boostEnabled", Some(400.0), "How much faster it runs during a boost. Too loud: lower it."),
     f("boostHoldSec", "Hold", 0.0, 120.0, 1.0, "s", "boostEnabled", Some(15.0), "How long a boost lasts."),
-    f("rampDownStep", "Step", 100.0, 1000.0, 100.0, "rpm", "rampDownEnabled", Some(100.0), "How much it slows each time. Stays loud long after work: raise it."),
+    f("rampDownStep", "Step", 100.0, 1000.0, 100.0, "rpm", "rampDownEnabled", Some(200.0), "How much it slows each time. Stays loud long after work: raise it."),
     f("rampDownEverySec", "Slow down every", 1.0, 120.0, 1.0, "s", "rampDownEnabled", Some(15.0), "How often it slows. You hear the steps: raise it."),
     f("hysteresisC", "Drop before it slows", 0.0, 10.0, 1.0, "°C", TIMING, Some(3.0), "How far the temperature falls before the fan slows. Goes up and down all the time: raise it."),
     f("avgSamples", "Readings to average", 1.0, 10.0, 1.0, "", TIMING, Some(4.0), "More = calmer, less = quicker to react."),
@@ -311,7 +311,7 @@ pub const FIELDS: [Field; 31] = [
     f("targetMarginC", "Hold band under target", 0.0, 20.0, 0.5, "°C", TARGET, Some(3.0), "It holds its speed this far under the target. Goes up and down all the time: raise it."),
     f("targetGainRpmPerC", "Step up per °C over", 0.0, 2000.0, 10.0, "rpm/°C", TARGET, Some(100.0), "How much faster per degree over the target. Gets too hot under work: raise it."),
     f("targetMaxStepRpm", "Largest step up", 100.0, 3000.0, 100.0, "rpm", TARGET, Some(400.0), "The most it speeds up at a time."),
-    f("targetDownStepRpm", "Step down", 100.0, 3000.0, 100.0, "rpm", TARGET, Some(100.0), "How much it slows each time. Stays loud long after work: raise it."),
+    f("targetDownStepRpm", "Step down", 100.0, 3000.0, 100.0, "rpm", TARGET, Some(200.0), "How much it slows each time. Stays loud long after work: raise it."),
     f("targetDownEverySec", "Step down at most every", 3.0, 120.0, 1.0, "s", TARGET, Some(15.0), "How often it slows. You hear the steps: raise it."),
     f("roomTempC", "Room temp", 10.0, 40.0, 1.0, "°C", "ambientEnabled", Some(24.0), "The temperature your air conditioner holds."),
     f("ambientBaseC", "Base", 15.0, 40.0, 1.0, "°C", "ambientEnabled", Some(25.0), "A room warmer than this raises the slowest speed."),

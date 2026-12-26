@@ -7,7 +7,7 @@ can go back at any time. Since 2.0.6 `fan-auto.json` has one key more, `now`: `c
 by), `rpm` and `why` (the reason why the fan is not on the curve, or "") of the last poll. The window of a laptop shows it.
 
 **A preview.** The normal releases still hold `fan-curve.ps1` and the WPF app; this one is a pre-release of its own
-(tag `rust-v2.1.1`), and 1.x does not offer it as an update. The part that talks to real hardware (`src/board.rs`) has
+(tag `rust-v2.1.2`), and 1.x does not offer it as an update. The part that talks to real hardware (`src/board.rs`) has
 driven the fans of one real PC only (Gigabyte, ITE IT8689E, Ryzen 7 7800X3D, RTX 5070): start with the shadow mode below.
 
 | Program | Replaces | What runs |
@@ -31,11 +31,15 @@ It needs the PawnIO driver (the same as 1.x) and its modules in the folder `pawn
 ### ThinkPads
 
 `"backend": "auto"` finds the fan when the PC says it is a Lenovo ThinkPad and its embedded controller answers as one;
-`"thinkpad"` asks for it by name. No other PC is touched. Read on a ThinkPad X1 Carbon Gen 11, driven on simulated ones only.
+`"thinkpad"` asks for it by name. No other PC is touched. Driven on one real ThinkPad (X1 Carbon Gen 11) and on simulated ones.
 
 - The fan takes steps, not an rpm: 1 (slowest) to 7 (fastest). How fast a step turns differs per model, so `minRpm` to
   `maxRpm` is a scale here: `minRpm` is step 1, `maxRpm` is step 7, a speed in between is rounded up to the next step. The
   window and the log show the speed the fan reports, never the one asked for (`level=` in the log is the step).
+- With the real speeds in the config the scale is a real one: `"thinkpadRpm": [3300, 3850, 4660, 4970, 5370, 5870, 7600]`
+  (an X1 Carbon Gen 11; steps 1 to 7, each at least 100 rpm over the one before) with `minRpm` 3300 and `maxRpm` 7600. The
+  slowest step that reaches the speed asked for is set, to the nearest 100 rpm (5400 gets the 5370 step). Read them off the window, one step at a time. `minRpm`, `maxRpm`
+  and the curve go up to 8000 on a ThinkPad, to 5000 on a Razer laptop.
 - The fan goes back to the ThinkPad's own firmware on a stop, a crash or a hang, before a sleep, a sign-out and a shutdown,
   and also at the hard ceiling and when no temperature can be read: the firmware has sensors of its own, and on some models
   it runs the fan faster than step 7. The hand-back is read back and tried again; the log says WARNING when it does not take.

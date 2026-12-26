@@ -3077,7 +3077,7 @@ $boostRpm = [int]([math]::Max(0, [math]::Min(3000, [math]::Round((Get-CfgNum 'bo
 $boostHoldSec = [math]::Max(0, (Get-CfgNum 'boostHoldSec' 15))
 # slow ramp-down: at most rampDownStep rpm per rampDownEverySec on the way down; ramp-up stays immediate
 $rampOn = Get-CfgOn 'rampDownEnabled'
-$rampStep = [int]([math]::Max(100, [math]::Round((Get-CfgNum 'rampDownStep' 100) / 100.0, [MidpointRounding]::AwayFromZero) * 100))
+$rampStep = [int]([math]::Max(100, [math]::Round((Get-CfgNum 'rampDownStep' 200) / 100.0, [MidpointRounding]::AwayFromZero) * 100))
 $rampEvery = [math]::Max(1, (Get-CfgNum 'rampDownEverySec' 15))
 # ambient floor: room above ambientBaseC raises minRpm by ambientRpmPerC per C (capped at maxRpm); unknown or older
 # than 2 h = no change. Humidity never changes the fan, so it is neither logged nor shown (ambient.json keeps the raw value).
@@ -3366,7 +3366,7 @@ $gpuTargetC = Get-CfgNum 'gpuTargetC' 70
 $tgtMargin = [math]::Max(0, (Get-CfgNum 'targetMarginC' 3))
 $tgtGain = [math]::Max(0, (Get-CfgNum 'targetGainRpmPerC' 100))
 $tgtMaxStep = [int][math]::Max(100, (Get-CfgNum 'targetMaxStepRpm' 400))
-$tgtDownStep = [int][math]::Max(100, (Get-CfgNum 'targetDownStepRpm' 100))
+$tgtDownStep = [int][math]::Max(100, (Get-CfgNum 'targetDownStepRpm' 200))
 # rate limit of the down steps (hysteresis is the margin band; anti-windup: the loop rpm is clamped to curve..maxRpm
 # every poll and never steps up while the temp is falling, so no error piles up while the fan sits at a bound)
 $tgtDownEvery = [math]::Max(3.0, [math]::Min(120.0, [double](Get-CfgNum 'targetDownEverySec' 15)))

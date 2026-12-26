@@ -249,7 +249,13 @@ impl Engine {
     pub fn set_backend(&mut self, n: &'static str, why: String) {
         self.fan = n;
         self.fan_why = why;
-        (self.fan_min, self.fan_max) = if n == "lhm" { (500, 10000) } else { (2000, 5000) };
+        (self.fan_min, self.fan_max) = match n {
+            "lhm" => (500, 10000),
+            "thinkpad" => (2000, 8000),
+            // only watched, or not to be reached yet: the same scale as when it is driven
+            "none" if self.tp.here => (2000, 8000),
+            _ => (2000, 5000),
+        };
     }
     fn lhm_pct(&self, rpm: i32) -> f64 {
         net::rint(100.0 * rpm as f64 / self.max_rpm.max(1) as f64).min(100.0).max(self.lhm_min)
