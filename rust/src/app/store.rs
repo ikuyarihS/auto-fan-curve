@@ -295,7 +295,7 @@ pub const COLOURS: &str = "Temperature colours";
 /// labels, ranges and texts of app/ConfigStore.cs (Settings, Symptoms, ReactiveStore.Fields)
 pub const FIELDS: [Field; 31] = [
     f("minRpm", "Min fan", 2000.0, 5000.0, 100.0, "rpm", CURVE, Some(2600.0), "Too loud when idle: lower it. Too warm when idle: raise it."),
-    f("maxRpm", "Max fan", 2000.0, 5000.0, 100.0, "rpm", CURVE, Some(5000.0), "The fan's top speed (5000 on a Razer laptop). Give the last curve point this speed too."),
+    f("maxRpm", "Max fan", 2000.0, 5000.0, 100.0, "rpm", CURVE, Some(5000.0), "The fan's top speed (5000 on a Razer laptop, the fastest of 7 steps on a ThinkPad). Give the last curve point this speed too."),
     f("fallbackRpm", "Without a reading", 2000.0, 5000.0, 100.0, "rpm", CURVE, Some(4000.0), "The speed it runs at while no temperature can be read."),
     f("riseC", "Rise", 1.0, 10.0, 1.0, "°C", "boostEnabled", Some(2.0), "A jump of this much starts the boost. It starts too often: raise it."),
     f("boostMinTempC", "Boost from", 40.0, 100.0, 1.0, "°C", "boostEnabled", Some(65.0), "No boost under this temperature. Boosts at light work: raise it."),

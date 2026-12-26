@@ -1,6 +1,7 @@
 //! What the control loop sees of a PC: hardware nodes with sensors, and fan controls. Reading is open to everyone;
 //! writing needs a `Permit`, which only `fanwrite` can make. Real boards are in `board`, the simulated ones here.
 
+use crate::ec::{self, Ec};
 use crate::fanwrite::Permit;
 use crate::json::J;
 use std::path::PathBuf;
@@ -245,5 +246,175 @@ impl Machine for FakeMachine {
         }
         std::fs::write(self.file(at), b).map_err(|e| e.to_string())?;
         Ok(None)
+    }
+}
+
+/// The embedded controller of a simulated ThinkPad (same folder, `pc.json`: "maker", "version" and "ec"), port by port: a byte
+/// that comes while the chip is busy, or a read of an answer that belongs to Windows, is a line in the log. The fan register
+/// is the file `ec.2f` (two hex digits) and outlives the program as the chip does. `ec.log` has every byte sent
+/// ("<pid> out 66 81") and every register written ("<pid> write 2f 03 record=1", 1 = the fan's old state was on record by
+/// then). "ec": { "auto": rpm with the firmware, "levels": [8 speeds], "regs": {"78": 74}, "busy": true or for how many looks
+/// after each byte, "mute": true (never answers), "foreign": true or for how many looks at first (an answer for Windows),
+/// "refuse": [values the fan register does not take], "absent": true (the module does not load) }
+pub struct FakeEc {
+    dir: PathBuf,
+    s: std::cell::RefCell<EcState>,
+    /// log lines of the command under way, written in one go: the real chip waits for no disk
+    lines: std::cell::RefCell<String>,
+}
+#[derive(Default)]
+struct EcState {
+    spec: J,
+    /// 0 = waits for a command, 1 = read: the register, 2 = write: the register, 3 = write: the value
+    step: u8,
+    reg: u8,
+    answer: Option<u8>,
+    busy: f64,
+    foreign: f64,
+    /// looks at the status while `foreign` is true: at every eighth Windows has just fetched its answer and asks again
+    looks: u32,
+    /// `late`: the answer and when it comes; once, or again for a changed spec
+    late: Option<(u8, std::time::Instant)>,
+    was_late: String,
+    speed: i32,
+}
+impl FakeEc {
+    /// None = the simulated PC is no ThinkPad
+    pub fn open(dir: &str) -> Option<Result<Ec, String>> {
+        let dir = PathBuf::from(dir);
+        let j = J::parse(&std::fs::read_to_string(dir.join("pc.json")).ok()?).ok()?;
+        if !ec::is_thinkpad(&j.get("maker").text(), &j.get("version").text()) {
+            return None;
+        }
+        if ec::other_fan(&j.get("bios").text()) {
+            return Some(Err(ec::OTHER_FAN.into()));
+        }
+        let spec = j.get("ec").clone();
+        if !spec.is_obj() || spec.get("absent").bool() == Some(true) {
+            return Some(Err("LpcACPIEC.bin: not there".into()));
+        }
+        let f = dir.join("ec.2f");
+        if !f.exists() {
+            let _ = std::fs::write(f, "80");
+        }
+        // a lock of its own: the real one belongs to the real chip of the PC the tests run on
+        let lock = format!(r"Local\FanCurveFakeEc-{}", dir.to_string_lossy().to_lowercase().replace(['\\', '/'], "_"));
+        let foreign = spec.get("foreign").num().unwrap_or(0.0);
+        Some(Ec::new(Box::new(FakeEc { dir, s: EcState { spec, foreign, ..Default::default() }.into(), lines: Default::default() }), &lock))
+    }
+    fn log(&self, t: &str) {
+        *self.lines.borrow_mut() += &format!("{} {t}\n", std::process::id());
+    }
+    fn flush(&self) {
+        let t = std::mem::take(&mut *self.lines.borrow_mut());
+        if !t.is_empty() {
+            let _ = crate::files::append(&self.dir.join("ec.log"), &t);
+        }
+    }
+    fn fan(&self) -> u8 {
+        // the test may be writing it now
+        (0..50).find_map(|_| std::fs::read_to_string(self.dir.join("ec.2f")).ok().and_then(|t| u8::from_str_radix(t.trim(), 16).ok()).or_else(|| { std::thread::sleep(std::time::Duration::from_millis(2)); None })).unwrap_or(0xff)
+    }
+}
+impl ec::Ports for FakeEc {
+    fn inb(&self, port: u16) -> Option<u8> {
+        let s = &mut *self.s.borrow_mut();
+        if port == ec::DATA {
+            if s.answer.is_none() && s.step == 0 && std::fs::remove_file(self.dir.join("ec.obf")).is_ok() {
+                self.log("took a left answer");
+                self.flush();
+                return Some(0x5a);
+            }
+            if s.answer.is_none() {
+                self.log("drained an answer for Windows");
+                self.flush();
+            }
+            return Some(s.answer.take().unwrap_or(0x5a));
+        }
+        if s.step == 0 && s.answer.is_none() {
+            if let Some(j) = std::fs::read_to_string(self.dir.join("pc.json")).ok().and_then(|t| J::parse(&t).ok()) {
+                s.spec = j.get("ec").clone();
+            }
+        }
+        if let Some((a, _)) = s.late.filter(|l| l.1 <= std::time::Instant::now()) {
+            (s.answer, s.late) = (Some(a), None);
+        }
+        if s.late.is_some() {
+            return Some(ec::IBF);
+        }
+        let on = |k: &str| s.spec.get(k).bool() == Some(true);
+        let mut v = 0;
+        if on("busy") || s.busy > 0.0 {
+            s.busy -= 1.0;
+            v |= ec::IBF;
+        }
+        let lively = s.step == 0 && s.answer.is_none() && on("foreign");
+        s.looks += lively as u32;
+        if lively && s.looks % 8 == 0 {
+            return Some(ec::IBF);
+        }
+        if s.answer.is_some() || s.step == 0 && (lively || s.foreign > 0.0 || self.dir.join("ec.obf").exists()) {
+            v |= ec::OBF;
+            s.foreign -= (s.step == 0) as i32 as f64;
+        }
+        Some(v)
+    }
+    fn outb(&self, port: u16, v: u8) -> bool {
+        let s = &mut *self.s.borrow_mut();
+        if port == ec::CMD {
+            // of a command that was given up
+            self.flush();
+        }
+        self.log(&format!("out {port:02x} {v:02x}"));
+        if s.busy > 0.0 {
+            self.log("too early");
+        }
+        s.busy = s.spec.get("busy").num().unwrap_or(0.0);
+        if port == ec::CMD {
+            s.answer = None;
+            s.step = match v {
+                ec::READ => 1,
+                ec::WRITE => 2,
+                _ => 0,
+            };
+            return true;
+        }
+        match std::mem::take(&mut s.step) {
+            1 => {
+                self.flush();
+                if v == 0x84 {
+                    let f = self.fan();
+                    let l = s.spec.get("levels").items().get(f as usize).and_then(|x| x.num());
+                    s.speed = if ec::auto(f) { s.spec.get("auto").num().unwrap_or(5373.0) } else { l.unwrap_or(1300.0 + 600.0 * f as f64) } as i32;
+                }
+                let a = match v {
+                    ec::FAN => self.fan(),
+                    0x84 => s.speed as u8,
+                    0x85 => (s.speed >> 8) as u8,
+                    r => s.spec.get("regs").get(&format!("{r:02x}")).num().unwrap_or(0.0) as u8,
+                };
+                s.answer = Some(a).filter(|_| s.spec.get("mute").bool() != Some(true));
+                let late = s.spec.get("late").num().filter(|_| s.was_late != s.spec.pretty());
+                if let (Some(ms), Some(a)) = (late, s.answer) {
+                    s.was_late = s.spec.pretty();
+                    s.late = Some((a, std::time::Instant::now() + std::time::Duration::from_millis(ms as u64)));
+                    (s.answer, s.step) = (None, 0);
+                    return true;
+                }
+                // one that never answers waits for the next command
+                s.step = if s.answer.is_none() { 9 } else { 0 };
+            }
+            2 => (s.reg, s.step) = (v, 3),
+            3 => {
+                let rec = self.dir.parent().and_then(|p| std::fs::read_to_string(p.join("fan-defaults.json")).ok()).is_some_and(|t| t.contains("\"thinkpad\""));
+                self.log(&format!("write {:02x} {v:02x} record={}", s.reg, rec as i32));
+                self.flush();
+                if s.reg == ec::FAN && !s.spec.get("refuse").items().iter().any(|x| x.num() == Some(v as f64)) {
+                    let _ = std::fs::write(self.dir.join("ec.2f"), format!("{v:02x}"));
+                }
+            }
+            _ => {}
+        }
+        true
     }
 }

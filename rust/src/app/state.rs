@@ -110,6 +110,10 @@ pub fn now(a: &Auto, l: &Log) -> [Option<f64>; 4] {
     }
     [&l.cpu, &l.gpu, &l.avg, &l.rpm].map(|t| t.replace(',', "").parse().ok())
 }
+/// does a fan task report the readings now? One that ended leaves its last ones behind
+pub fn reported(a: &Auto, l: &Log) -> bool {
+    a.fresh && l.state != "exit"
+}
 
 /// the last poll line and the source lines of fan-curve.log
 #[derive(Clone, Default, Debug)]
@@ -231,6 +235,7 @@ impl Log {
         match self.backend.as_str() {
             "lhm" => format!("Fan control: board fan headers ({})", self.backend_why.replace("LibreHardwareMonitor, ", "")),
             "razer" => "Fan control: Razer laptop fans through razer-cli".into(),
+            "thinkpad" => format!("Fan control: ThinkPad fan ({})", self.backend_why),
             "none" => format!("Fan control: none, temps are shown and no fan is set ({})", self.backend_why),
             "" => "Fan control: not in the log yet".into(),
             b => format!("Fan control: {b}"),
@@ -242,6 +247,7 @@ pub fn source_label(s: &str) -> String {
         "throttlestop" => "older source (log file)".into(),
         "hwinfo" => "older source (shared memory)".into(),
         "lhm" => "the CPU's own sensor (PawnIO)".into(),
+        "ec" => "the ThinkPad's own sensor (embedded controller)".into(),
         "gpu-only" => "none, GPU temp only".into(),
         _ => s.into(),
     }

@@ -24,6 +24,7 @@ The fan backend is picked at run time behind one interface; the script logs whic
 | Backend | Hardware | Fan control | Auto mode on exit |
 |---|---|---|---|
 | Razer | Razer Blade laptops through razer-ctl (`razer-cli`), USB id detected | yes, inside the laptop's min/max rpm | yes |
+| ThinkPad (the Rust version only, `rust/`) | Lenovo ThinkPads, through their embedded controller; of two fans the first one | yes, in 7 steps from minRpm to maxRpm | yes |
 | LibreHardwareMonitor | desktop boards whose fan controller LibreHardwareMonitor can write | yes, where the board allows it | yes, where the controller has auto |
 | Monitor only | anything else, or no writable fan found | no: temps, fan rpm and room temp are shown, the fan is left alone | not needed |
 
@@ -458,7 +459,7 @@ Run these from the repo root (any drive):
    one too). Undo: same command with `-Remove`.
 3. Run "Fan Curve" from the Start Menu. No admin prompt.
 
-The fan task and the app also exist in Rust (`rust/`, 2.0.6, a preview: a pre-release of its own, tag `rust-v2.0.6`): the same settings and files, a
+The fan task and the app also exist in Rust (`rust/`, 2.1.0, a preview: a pre-release of its own, tag `rust-v2.1.0`): the same settings and files, a
 fraction of the memory. Build, shadow mode, switching and what it supports: `rust/README.md` in the repo.
 
 ## Driving it from Claude Code / scripts
@@ -490,8 +491,8 @@ Key schema (fan-curve.json; a missing key takes the default):
 
 | Key | Type | Default | Meaning |
 |---|---|---|---|
-| `backend` | string | `auto` | `auto` (razer, then lhm, then none), `razer`, `lhm`, `none` (monitor-only) |
-| `onExit` | string | `auto` | on exit: the backend's auto mode, or `fallback` (fallbackRpm) |
+| `backend` | string | `auto` | `auto` (razer, then thinkpad, then lhm, then none), `razer`, `thinkpad` (Lenovo ThinkPads, the Rust version only), `lhm`, `none` (monitor-only) |
+| `onExit` | string | `auto` | on exit: the backend's auto mode, or `fallback` (fallbackRpm); a ThinkPad's fan always goes back to its firmware |
 | `mode` | string | `curve` | `curve`: rpm from the curve; `target`: closed loop on cpuTargetC / gpuTargetC, the curve as the floor |
 | `cpuTargetC`, `gpuTargetC` | number | 75, 70 | target mode and -Generate: the temps to hold |
 | `targetMarginC` | number | 3 | target mode: below target minus this the rpm steps down |

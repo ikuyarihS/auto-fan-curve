@@ -1,6 +1,7 @@
 //! FanCurveApp.exe: tray, window, headless commands.
 
 pub mod cli;
+pub mod glance;
 pub mod gui;
 pub mod plugin;
 pub mod raster;

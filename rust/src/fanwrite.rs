@@ -1,13 +1,18 @@
 //! The only place that writes a fan control. Every write passes `allowed`: board fan headers only, never a GPU fan, never
 //! a pump (by name, by the config, by an earlier detection) unless the owner opted that pump in with pumpFixedPct, and
-//! then never under 60%; never a control outside "lhmControls".
+//! then never under 60%; never a control outside "lhmControls". A ThinkPad's fan takes a level from 1 to 7 or goes back to its
+//! firmware (`think`, `think_back`): never level 0, never "no limit", no other register.
 //!
 //! Before the first write of a header its own registers are read and kept in fan-defaults.json, so any later process (the
 //! watcher after a crash, -RestoreAuto after a forced end) can hand the header back exactly as the board had it.
 
+use crate::ec::{self, Ec};
 use crate::hw::{At, Do, Kind, Machine};
 use crate::json::J;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+use std::sync::{Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
 /// the key to `Machine::write`: its field is private, so no other module can make one
 pub struct Permit(());
@@ -58,6 +63,8 @@ pub struct Defaults {
     /// the razer-cli this program drives a laptop fan with: whoever hands back or goes on knows it from here, not from a
     /// state that may not read
     pub razer: Option<String>,
+    /// the fan register of a ThinkPad's embedded controller before the first write
+    pub thinkpad: Option<u8>,
 }
 fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
@@ -77,8 +84,10 @@ impl Defaults {
     /// `path` None keeps them in memory only. A file of an earlier Windows start is ignored: the board has set its
     /// headers up anew since then
     pub fn open(path: Option<PathBuf>) -> Defaults {
-        let mut d = Defaults { path, map: vec![], razer: None };
+        let mut d = Defaults { path, map: vec![], razer: None, thinkpad: None };
         if let Some(j) = d.path.as_ref().and_then(|p| std::fs::read_to_string(p).ok()).and_then(|t| J::parse(&t).ok()) {
+            // whatever start of Windows wrote it: giving a ThinkPad's fan back to its firmware is right at any time
+            d.thinkpad = j.get("thinkpad").str().and_then(unhex).and_then(|b| b.first().copied());
             if same_start((j.get("bootId").num(), j.get("up").num()), crate::win::boot_id(), crate::win::up_ms()) {
                 d.razer = j.get("razer").str().map(String::from);
                 for (k, v) in j.get("headers").entries() {
@@ -95,7 +104,7 @@ impl Defaults {
     }
     /// nothing driven by this program or an earlier one
     pub fn is_empty(&self) -> bool {
-        self.map.is_empty() && self.razer.is_none()
+        self.map.is_empty() && self.razer.is_none() && self.thinkpad.is_none()
     }
     /// before the first write of a razer fan
     pub fn take_razer(&mut self, cli: &str) -> Result<(), String> {
@@ -113,6 +122,25 @@ impl Defaults {
             let _ = self.save();
         }
     }
+    /// before the first write of a ThinkPad's fan
+    fn take_thinkpad(&mut self, reg: u8) -> Result<(), String> {
+        OWED.store(true, SeqCst);
+        if self.thinkpad.is_none() {
+            self.thinkpad = Some(reg);
+            if let Err(e) = self.save() {
+                self.thinkpad = None;
+                OWED.store(false, SeqCst);
+                return Err(format!("fan-defaults.json write failed ({e}): the fan stays with the firmware"));
+            }
+        }
+        Ok(())
+    }
+    pub fn free_thinkpad(&mut self) {
+        OWED.store(false, SeqCst);
+        if self.thinkpad.take().is_some() {
+            let _ = self.save();
+        }
+    }
     fn get(&self, id: &str) -> Option<Vec<u8>> {
         self.map.iter().find(|x| x.0.eq_ignore_ascii_case(id)).map(|x| x.1.clone())
     }
@@ -123,7 +151,10 @@ impl Defaults {
             return Ok(());
         }
         let h = J::Obj(self.map.iter().map(|(k, v)| (k.clone(), J::Str(hex(v)))).collect());
-        let j = crate::obj! { "note" => "the board's own fan header settings, read before the first write; used to hand the headers back after a crash. Removed on a normal exit", "bootId" => crate::win::boot_id(), "up" => crate::win::up_ms() as f64, "razer" => self.razer.clone(), "headers" => h };
+        let mut j = crate::obj! { "note" => "the board's own fan header settings, read before the first write; used to hand the headers back after a crash. Removed on a normal exit", "bootId" => crate::win::boot_id(), "up" => crate::win::up_ms() as f64, "razer" => self.razer.clone(), "headers" => h };
+        if let Some(r) = self.thinkpad {
+            j.set("thinkpad", J::Str(hex(&[r])));
+        }
         crate::files::write_atomic(p, &j.pretty())
     }
 }
@@ -140,6 +171,109 @@ pub fn razer(what: Razer) -> Vec<String> {
         Razer::Rpm(r) => vec!["fan".into(), "rpm".into(), r.clamp(2000, 5000).to_string()],
         Razer::Auto => vec!["fan".into(), "auto".into()],
     }
+}
+
+/// what a ThinkPad's fan is asked to do; nothing else is ever sent to change it
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Think {
+    /// 1 to 7: the firmware's own level 0 stops the fan and is never asked for
+    Level(u8),
+    /// back to the firmware
+    Auto,
+}
+/// the PC is about to sleep or signs out: no level is written any more, so the hand-back is the last word
+pub static THINK_HOLD: AtomicBool = AtomicBool::new(false);
+/// a ThinkPad's fan is on record: this program has to give it back. Without it the fan is somebody else's
+static OWED: AtomicBool = AtomicBool::new(false);
+/// asked with the chip in hand, so never in the middle of a first write
+pub fn owed(ec: &Mutex<Ec>) -> bool {
+    let _e = chip(ec);
+    OWED.load(SeqCst)
+}
+/// how a write to a ThinkPad's fan went
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Took {
+    Yes,
+    /// not written: the PC is about to sleep
+    Held,
+    /// written, but the register reads this: refused, or taken back at once
+    No(u8),
+}
+fn chip(ec: &Mutex<Ec>) -> MutexGuard<'_, Ec> {
+    ec.lock().unwrap_or_else(|e| e.into_inner())
+}
+/// The fan to a level or back to the firmware, read back. The state before the first write goes on record first: no state,
+/// or no record, no level; a hand-back only tries to record it
+pub fn think(ec: &Mutex<Ec>, what: Think, d: &mut Defaults) -> Result<Took, String> {
+    let e = chip(ec);
+    let v = match what {
+        Think::Level(l) => l.clamp(1, 7),
+        Think::Auto => ec::AUTO,
+    };
+    let is = |r: u8| r == v || what == Think::Auto && ec::auto(r);
+    // looked at with the chip in hand: a hand-back for the sleep comes either before this or after the write
+    if what != Think::Auto && THINK_HOLD.load(SeqCst) {
+        return Ok(Took::Held);
+    }
+    match e.fan() {
+        Ok(r) if is(r) && (what == Think::Auto || d.thinkpad.is_some()) => return Ok(Took::Yes),
+        Ok(r) => {
+            let kept = d.take_thinkpad(r);
+            if what != Think::Auto {
+                kept?;
+            }
+        }
+        Err(e) if d.thinkpad.is_none() => return Err(e),
+        _ => {}
+    }
+    let mut last = Err(String::new());
+    for _ in 0..3 {
+        last = e.set_fan(v, Permit(())).and_then(|_| e.fan()).map(Took::No);
+        if matches!(last, Ok(Took::No(r)) if is(r)) {
+            return Ok(Took::Yes);
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    last
+}
+/// The fan back to the firmware: read first (one that is there already is not written), then written and read back for up to
+/// 3 s. One that does not go back is run at its highest level, as a board header is at 100%, and stays on record
+pub fn think_back(ec: &Mutex<Ec>, mut d: Option<&mut Defaults>, beat: fn()) -> Result<(), String> {
+    let t0 = Instant::now();
+    let why = loop {
+        let e = chip(ec);
+        match e.fan() {
+            Ok(r) if ec::auto(r) => break String::new(),
+            // on record before the write here too; a record that fails stops no hand-back
+            Ok(r) => {
+                let _ = d.as_mut().map(|d| d.take_thinkpad(r));
+            }
+            Err(_) => {}
+        }
+        let w = e.set_fan(ec::AUTO, Permit(()));
+        let r = e.fan();
+        if r.as_ref().is_ok_and(|r| ec::auto(*r)) {
+            break String::new();
+        }
+        if t0.elapsed() >= Duration::from_secs(3) {
+            // only when it is certain that it did not go back: never a level over a hand-back that may have worked
+            let full = r.is_ok() && e.set_fan(7, Permit(())).is_ok() && e.fan() == Ok(7);
+            break match (r, w) {
+                (Ok(r), _) => format!("the fan register reads {r:#04x} after 0x80 was written{}", if full { "; run at its highest step instead" } else { "" }),
+                (Err(r), _) => r,
+            };
+        }
+        drop(e);
+        beat();
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    if !why.is_empty() {
+        return Err(why);
+    }
+    if let Some(d) = d {
+        d.free_thinkpad();
+    }
+    Ok(())
 }
 
 fn id(m: &dyn Machine, at: At) -> String {

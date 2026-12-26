@@ -60,6 +60,23 @@ impl Pawn {
     }
 }
 
+// ---- the embedded controller of a ThinkPad ----
+struct EcPorts(Pawn);
+// a device handle: any thread may use it, and `ec::Ec` is used by one at a time
+unsafe impl Send for EcPorts {}
+impl crate::ec::Ports for EcPorts {
+    fn inb(&self, port: u16) -> Option<u8> {
+        self.0.one("ioctl_pio_read", port as u64).map(|v| v as u8)
+    }
+    fn outb(&self, port: u16, v: u8) -> bool {
+        self.0.call("ioctl_pio_write", &[port as u64, v as u64], 0).is_some()
+    }
+}
+/// only `ec::open` calls it, on a ThinkPad
+pub fn open_ec(here: &Path) -> Result<crate::ec::Ec, String> {
+    crate::ec::Ec::new(Box::new(EcPorts(Pawn::load(here, "LpcACPIEC.bin")?)), r"Global\Access_EC")
+}
+
 // ---- ITE Super I/O ----
 /// the port accesses a chip needs; a test stands in for them
 trait Port {
@@ -310,7 +327,7 @@ fn maker(s: &str) -> &'static str {
         .map(|x| x.1)
         .unwrap_or("*")
 }
-fn bios(key: &str) -> String {
+pub fn bios(key: &str) -> String {
     win::reg_text(r"HARDWARE\DESCRIPTION\System\BIOS", key).unwrap_or_default().trim().to_string()
 }
 fn find_ite(here: &Path, isa: &win::Mutex) -> Vec<(Ite<Lpc>, Vec<Sensor>)> {
@@ -724,6 +741,14 @@ pub fn open_fans(here: &Path) -> Result<Box<dyn Machine>, String> {
         return Err("no fan chip opened".into());
     }
     Ok(Box::new(m))
+}
+/// the CPU alone, for a look at its temp
+pub fn open_cpu(here: &Path) -> Result<Box<dyn Machine>, String> {
+    let (c, name, err) = Cpu::open(here);
+    match err {
+        Some(e) => Err(e),
+        None => Ok(Box::new(Real { nodes: vec![Node { ty: Ty::Cpu, name, sensors: vec![] }], parts: vec![Part::Cpu(Box::new(c))], nv: None, adl: None, isa: None })),
+    }
 }
 pub fn open(board: bool, here: &Path) -> Result<Box<dyn Machine>, String> {
     let mut m = Real { nodes: vec![], parts: vec![], nv: nv_open(), adl: None, isa: win::Mutex::shared(r"Global\Access_ISABUS.HTP.Method") };

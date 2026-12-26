@@ -1,6 +1,7 @@
 # How to tune the fan curve
 
-A practical guide for the Razer laptop (razer backend) and a desktop board (LibreHardwareMonitor backend, "lhm").
+A practical guide for the Razer laptop (razer backend), a desktop board (LibreHardwareMonitor backend, "lhm") and, with
+the Rust version, a Lenovo ThinkPad (thinkpad backend).
 Every key, default and behaviour below is taken from `fan-curve.ps1`, `app/ConfigStore.cs` and `app/README.md`.
 A key missing from `fan-curve.json` takes its default. The script reads `fan-curve.json` when it starts: after a
 hand edit, turn the task off and on in the app (a Save in the app restarts it for you). The one exception is the
@@ -16,10 +17,11 @@ shows the backend the script logged
 |---|---|
 | `Fan control: Razer laptop through razer-cli` | razer backend, 2000..5000 rpm in steps of 100 |
 | `Fan control: board fan headers through LibreHardwareMonitor` | lhm backend: board fan headers, rpm sent as a percent of maxRpm |
+| `Fan control: ThinkPad fan (...)` | thinkpad backend (the Rust version only): a Lenovo ThinkPad's fan, 7 steps from minRpm to maxRpm |
 | `Monitor only: the fan is never changed` | backend none: temps are read, nothing is written |
 | `Fan control: not in the log yet ...` | the script has not started or not logged yet |
 
-`backend: auto` (default) tries razer, then lhm, then none. In monitor only the meta line reads
+`backend: auto` (default) tries razer, then thinkpad (the Rust version, on a Lenovo ThinkPad), then lhm, then none. In monitor only the meta line reads
 `Monitor only: the curve asks for N rpm, nothing was written`, so you can still watch what the curve would do.
 
 If you see Monitor only:
@@ -46,6 +48,12 @@ v1.1.0). When both are missing it falls back to `Core Max` and logs
   (`cpuWatch.loadPct`, app: CPU watch at load) works without ThrottleStop or HWiNFO.
 
 Headless check, no window: `FanCurveApp.exe --show <fan-curve.json>` shows the config and the fan backend.
+
+ThinkPads (the Rust version, `rust/README.md`): the fan has 7 steps instead of an rpm to set, and how fast a step turns
+differs per model. `minRpm` is step 1 (the slowest), `maxRpm` is step 7 (the fastest), a speed in between is rounded up to
+the next step, so read the curve as "how far between slowest and fastest" and watch the speed the window shows. Too loud at
+a temp: lower that curve point until the step changes (one step is a sixth of `maxRpm` minus `minRpm`, 400 rpm with the
+defaults). At the hard ceiling and with no temperature the ThinkPad's own firmware runs the fan.
 
 ## 2. Desktop with GIGABYTE Control Center (GCC) kept for lighting and drivers
 
@@ -432,7 +440,7 @@ clamps to on its own; "suggested" = my advice only, nothing enforces it.
 | `avgSamples` | readings averaged into the temp the curve reads (v1.2.4: also the hard ceiling's average, at least 2) | 4 | app: 1..10 | fan follows every spike (raise), reacts late (lower) |
 | `hysteresisC` | on the way down the last curve step holds until the temp is this many C lower | 3 | app: 0..10 | fan hunting up and down around one temp (raise) |
 | `hysteresisHoldSec` | the hysteresis hold lasts at most this long, then the curve value at the temp is followed | 60 | script: 0..600 | fan stays high too long after load (lower) |
-| `verifyEveryLoops` | razer only: every Nth poll the fan is read back and rewritten when it is not in manual mode at the set rpm (log `(re-assert)`); on lhm it has no effect on outside writes (it compares only the value the script set) | 5 | app: 1..50 | razer: another tool keeps taking the fan (lower); lhm: none, fix GCC's fan profile (section 2) |
+| `verifyEveryLoops` | razer only (a ThinkPad's fan is looked at in every poll): every Nth poll the fan is read back and rewritten when it is not in manual mode at the set rpm (log `(re-assert)`); on lhm it has no effect on outside writes (it compares only the value the script set) | 5 | app: 1..50 | razer: another tool keeps taking the fan (lower); lhm: none, fix GCC's fan profile (section 2) |
 
 ### Rise boost
 
@@ -524,7 +532,7 @@ maxRpm the ceiling; boost, room floor and ramp-down still apply on top.
 
 | Key | What it does | Default | Safe range | Symptom it fixes |
 |---|---|---|---|---|
-| `backend` | `auto` (razer, then lhm, then none), `razer`, `lhm`, `none` (monitor only) | `auto` | one of the four | wrong backend picked, or hand the fans to GCC (`none`) |
+| `backend` | `auto` (razer, then thinkpad, then lhm, then none), `razer`, `thinkpad` (Lenovo ThinkPads, the Rust version only), `lhm`, `none` (monitor only) | `auto` | one of the five | wrong backend picked, or hand the fans to GCC (`none`) |
 | `onExit` | on exit: the backend's auto mode, or `fallback` (fallbackRpm) | `auto` | `auto` / `fallback` | want a fixed safe rpm after the script ends (`fallback`) |
 | `lhmMinPct` | lhm: the percent sent never goes below this | 30 | script: clamped to 0..100; the app has no box for it and `--validate` does not check it | desktop fans stall or click at low duty (raise) |
 | `lhmControls` | lhm: only these fan control names are written (per-header control too: a header outside the list shows mode off and is never written; -RestoreAuto resets the same list) | every board fan header | your real fan header names | a header you do not want driven (list the others) |

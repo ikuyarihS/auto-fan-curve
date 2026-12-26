@@ -6,6 +6,7 @@ pub mod health;
 pub mod learn;
 pub mod profile;
 pub mod sensors;
+pub mod thinkpad;
 
 use crate::hw::{self, At, Kind, Machine};
 use crate::json::J;
@@ -70,6 +71,8 @@ pub struct Opt {
     pub sim_load: String,
     /// reads, decides and logs beside another fan program; its files go to <config folder>\shadow, no fan is written
     pub shadow: bool,
+    /// another control program holds the fans while this one takes its one poll
+    pub busy: bool,
 }
 
 pub struct Engine {
@@ -113,6 +116,7 @@ pub struct Engine {
     pub allow: Vec<String>,
     pub pump_names: Vec<String>,
     pub razer: sensors::Razercli,
+    pub tp: thinkpad::ThinkPad,
     pub nv: sensors::Pause,
     pub nv_bad: String,
     /// the last reading of each GPU
@@ -206,6 +210,10 @@ pub struct Engine {
     // learning, health
     pub learn: learn::Learned,
     pub learn_dirty: bool,
+    /// a fan took a speed from this run
+    pub drove: bool,
+    /// fan-learn.json could not be read and still lies there
+    pub learn_bad: bool,
     pub learn_saved: T,
     pub lap_lr: Option<learn::Learn>,
     pub health: health::Health,
@@ -550,6 +558,7 @@ impl Engine {
             allow: vec![],
             pump_names: vec![],
             razer: Default::default(),
+            tp: Default::default(),
             nv: Default::default(),
             nv_bad: String::new(),
             parts: vec![],
@@ -628,6 +637,8 @@ impl Engine {
             want_now: 0,
             learn: Default::default(),
             learn_dirty: false,
+            drove: false,
+            learn_bad: false,
             learn_saved: net::T_MIN,
             lap_lr: None,
             health: Default::default(),
@@ -703,8 +714,8 @@ impl Engine {
     fn setup(&mut self, note: String) -> Result<(), (i32, String)> {
         let bp = self.cfg.get("backend").text().trim().to_lowercase();
         self.backend_pref = if bp.is_empty() { "auto".into() } else { bp };
-        if !["auto", "razer", "lhm", "none"].contains(&self.backend_pref.as_str()) {
-            self.log(&format!("config: backend '{}' unknown (auto, razer, lhm or none), using auto", self.backend_pref));
+        if !["auto", "razer", "thinkpad", "lhm", "none"].contains(&self.backend_pref.as_str()) {
+            self.log(&format!("config: backend '{}' unknown (auto, razer, thinkpad, lhm or none), using auto", self.backend_pref));
             self.backend_pref = "auto".into();
         }
         self.lhm_min = self.cfg.get("lhmMinPct").dbl().filter(|_| !self.cfg.get("lhmMinPct").is_null()).map(net::rint).unwrap_or(30.0).clamp(0.0, 100.0);
@@ -744,6 +755,13 @@ impl Engine {
                 match self.razer_back() {
                     Ok(_) => self.log("fan: left over from an earlier run, the razer fan is back in auto"),
                     Err(e) => stuck = format!("the razer fan of an earlier run is not back in auto: {e}"),
+                }
+            }
+            if !self.dry && !self.opt.restore_auto && !self.opt.busy && self.defaults.thinkpad.is_some() {
+                // also when this run drives it again: it starts from the firmware's own state
+                match self.tp_back() {
+                    Ok(_) => self.log("fan: left over from an earlier run, the ThinkPad's fan is back with the firmware"),
+                    Err(e) => stuck = format!("the ThinkPad's fan of an earlier run is not back with the firmware: {e}"),
                 }
             }
             if !self.dry && !self.opt.restore_auto && !left.is_empty() {
@@ -1018,6 +1036,10 @@ impl Engine {
         if !self.legacy_bad.is_empty() {
             let _ = self.write_legacy(want, true);
         }
+        // looked at in every poll: the firmware may take its fan back at any time
+        if self.fan == "thinkpad" {
+            return if self.dry { Ok(false) } else { self.tp_check(want) };
+        }
         let under = have > 0 && self.fan_low < self.valid_rpm(have as f64);
         if !verify || self.dry || self.fan == "none" {
             return Ok(under && !self.dry);
@@ -1090,7 +1112,7 @@ impl Engine {
         };
         self.lap_shift = l.shift;
         let span = (self.max_rpm - self.min_rpm).max(100) as f64;
-        let trim = if self.learn_on() && !self.per_header { self.trim("fan") } else { 0.0 };
+        let trim = if self.trims_on() && !self.per_header { self.trim("fan") } else { 0.0 };
         self.lap_trim = net::away(trim * span / 100.0 / 100.0) as i32 * 100;
         self.lap_off = l.offset + self.lap_trim as f64;
         self.lap_min = self.max_rpm.min(self.min_rpm.max(l.min.map(|m| self.valid_rpm(m)).unwrap_or(self.min_rpm)));
@@ -1140,8 +1162,15 @@ impl Engine {
         let txt = format!("fan={}rpm/{}rpm/{}C/{}", self.current, read.map(|r| r.to_string()).unwrap_or("-".into()), tmax.map(net::f1).unwrap_or("-".into()), net::signed0(self.lap_trim as f64));
         let note = if self.ceil { format!("hard ceiling: {}", self.ceil_why) } else if self.ctl.pin_rpm.is_some() { "pinned in the app".into() } else { String::new() };
         let note = std::iter::once(note).chain(self.lost_rows().into_iter().map(|r| r.text)).filter(|s| !s.is_empty()).collect::<Vec<_>>().join("; ");
-        let row = obj! { "name" => "fan", "role" => "laptop", "mode" => self.fan, "rpm" => self.current, "trimRpm" => self.lap_trim, "learnWhy" => self.lap_lr.as_ref().map(|l| l.why.clone()).unwrap_or_default(),
+        let mut row = obj! { "name" => "fan", "role" => "laptop", "mode" => self.fan, "rpm" => self.current, "trimRpm" => self.lap_trim, "learnWhy" => self.lap_lr.as_ref().map(|l| l.why.clone()).unwrap_or_default(),
             "gainC10" => r1(self.lap_lr.as_ref().and_then(|l| l.gain)), "settleSec" => self.learn.tau.get("fan").map(|t| net::rint(*t)), "floorPct" => r1(self.floor("fan")), "pinnedRpm" => self.ctl.pin_rpm, "note" => note };
+        if self.on_thinkpad() {
+            row.set("rpm", read.into());
+        }
+        if let Some(l) = self.tp_level() {
+            // 1 to 7, 0 = the firmware runs it
+            row.set("level", (l as i32).into());
+        }
         (txt, vec![row])
     }
     fn thermal_row(&mut self, now: T, cpu: Option<f64>, gpu: Option<f64>, fans: &str) {
@@ -1231,6 +1260,7 @@ impl Engine {
         let (cpu, gpu);
         self.want_now = 0;
         self.safety_hung = false;
+        self.tp_pending();
         if self.sim {
             (cpu, gpu) = self.sim_list[self.sim_idx];
             self.sim_idx += 1;
@@ -1420,6 +1450,10 @@ impl Engine {
             ramp = "ceiling".into();
         }
         // the single-curve learner; percent = of minRpm..maxRpm
+        if !self.let_go().is_empty() {
+            // what was seen before does not count on over the time somebody else ran the fan
+            self.lap_lr = None;
+        }
         if !self.per_header && !self.ceil && self.ctl.pin_rpm.is_none() && self.learn_on() {
             let mut src: Vec<(String, f64)> = vec![];
             src.extend(cpu_c.map(|c| ("cpu".to_string(), c)));
@@ -1475,7 +1509,8 @@ impl Engine {
         why += &format!(" profile={}{}", self.prof_name, if self.ceil { format!(" ceiling=\"{}\"", self.ceil_why) } else { String::new() });
         if self.fan == "none" {
             why += " monitor-only";
-            if self.backend_pref == "auto" && self.loop_n % 100 == 99 {
+            let every = self.look_again();
+            if ["auto", "thinkpad"].contains(&self.backend_pref.as_str()) && self.loop_n % every == every - 1 {
                 self.select_backend(false);
                 if self.fan != "none" {
                     self.log(&format!("fan backend: {} ({})", self.fan, self.fan_why));
@@ -1496,6 +1531,7 @@ impl Engine {
             self.current = target;
         } else if target != self.current || re {
             self.set_rpm(target, re)?;
+            let tok = tok + &self.tp_word();
             self.log(&format!("{head} -> {target} rpm{tok}{} | {why}", if re && target == self.current { " (re-assert)" } else { "" }));
             if target != self.current {
                 self.last_change = now;
@@ -1509,14 +1545,15 @@ impl Engine {
         }
         self.last_sig = sig;
         if !self.per_header {
-            self.update_health(cpu, Some(health::Lap { cmd: self.current as f64, read: fr.map(|r| r as f64), min: self.min_rpm as f64, max: self.max_rpm as f64 }));
+            let lap = if self.on_thinkpad() { self.tp_lap(fr) } else { Some(health::Lap { cmd: self.current as f64, read: fr.map(|r| r as f64), min: self.min_rpm as f64, max: self.max_rpm as f64 }) };
+            self.update_health(cpu, lap);
         }
         self.avg_now = Some(tavg);
         self.poll_files(wall, cpu, gpu, fr, Some(tmax));
         Ok(())
     }
     fn fan_token(&mut self) -> (String, Option<i32>) {
-        if self.fan != "none" && self.fan != "lhm" {
+        if !["none", "lhm", "thinkpad"].contains(&self.fan) {
             return (String::new(), None);
         }
         let r = self.read_fan_rpm();
@@ -1527,10 +1564,11 @@ impl Engine {
         self.thermal_row(now, cpu, gpu, &txt);
         // what the window shows as the reading of now: the log has a line only when something changes
         // razer: no reading of the fan, the speed set is all there is. A board fan that gives none has none, as in the log
-        let rpm = if self.fan == "none" || self.fan == "lhm" { fr.map(f64::from) } else { Some(self.current as f64) };
+        let rpm = if ["none", "lhm", "thinkpad"].contains(&self.fan) { fr.map(f64::from) } else { Some(self.current as f64) };
         let n = |v: Option<f64>| -> J { v.map(|v| net::rd(v, 1)).into() };
-        self.auto_status(now, rows, obj! { "cpu" => n(cpu), "gpu" => n(gpu), "avg" => n(self.avg_now), "rpm" => n(rpm), "why" => self.why_now.clone() });
-        if self.learn_dirty && self.steady().since(self.learn_saved) >= 300.0 {
+        let why = if self.why_now.is_empty() { self.tp_why() } else { self.why_now.clone() };
+        self.auto_status(now, rows, obj! { "cpu" => n(cpu), "gpu" => n(gpu), "avg" => n(self.avg_now), "rpm" => n(rpm), "why" => why });
+        if self.learn_dirty && self.let_go().is_empty() && self.steady().since(self.learn_saved) >= 300.0 {
             self.save_learn_file();
         }
         self.fail_streak = 0;
@@ -1555,6 +1593,7 @@ impl Engine {
             }
         } else if target != self.current || re {
             self.set_rpm(target, true)?;
+            let tok = tok + &self.tp_word();
             self.log(&format!("cpu=- gpu=- -> {target} rpm{tok}{} | {why}", if re && target == self.current { " (re-assert)" } else { "" }));
         } else if self.opt.once || self.sim || sig != self.last_sig {
             self.log(&format!("cpu=- gpu=- target={target} unchanged{tok} | {why}"));
@@ -1586,6 +1625,10 @@ impl Engine {
                 self.log("stop: Turn off asked the fan task to stop; the fans go back to board control before it exits");
                 return End::Stopped;
             }
+            if thinkpad::quit() {
+                self.log("stop: Windows ends the session or asked this program to close; the fan stays with the firmware");
+                return End::Stopped;
+            }
             if self.sim {
                 if self.sim_idx >= self.sim_list.len() {
                     return End::Done;
@@ -1603,6 +1646,11 @@ impl Engine {
             });
             if let Err(e) = r {
                 self.fail_streak += 1;
+                let back = self.fan == "thinkpad" && (self.fail_streak >= 3 || self.ceil) && !self.dry;
+                if back {
+                    // before the log: a disk that hangs never holds the hand-back up
+                    self.tp_fallback();
+                }
                 self.log(&format!("error: {e}"));
                 if self.hdr_fail >= 3 && self.per_header {
                     self.restore_headers();
@@ -1610,11 +1658,13 @@ impl Engine {
                 // the fallback never slows the fan: at least the rpm it has and the one this poll wanted, the max under the
                 // ceiling (then at once, not after 3). Not when a safety write hung in this poll: that was its try
                 if (self.fail_streak >= 3 || self.ceil) && !self.dry && self.fan != "none" && !self.per_header && !self.safety_hung {
-                    let f = self.fallback_rpm.max(self.current).max(self.want_now).max(if self.ceil { self.max_rpm } else { 0 });
-                    if self.set_rpm(f, true).is_ok() {
-                        self.current = f;
-                        self.last_change = self.steady();
-                        self.log(&format!("fallback {f} rpm"));
+                    if !back {
+                        let f = self.fallback_rpm.max(self.current).max(self.want_now).max(if self.ceil { self.max_rpm } else { 0 });
+                        if self.set_rpm(f, true).is_ok() {
+                            self.current = f;
+                            self.last_change = self.steady();
+                            self.log(&format!("fallback {f} rpm"));
+                        }
                     }
                 }
             }
@@ -1627,7 +1677,7 @@ impl Engine {
                 let end = win::awake_ms() + (self.interval() * 1000.0) as u64;
                 loop {
                     let n = win::awake_ms();
-                    if n >= end || self.stop_path.exists() {
+                    if n >= end || self.stop_path.exists() || thinkpad::quit() {
                         break;
                     }
                     if owner_gone() {
@@ -1642,7 +1692,10 @@ impl Engine {
     }
     /// the fans handed back and everything learned saved; runs on every way out of the loop
     pub fn finish(&mut self) {
-        if !self.opt.once && !self.dry {
+        // the speed set on the way out (onExit fallback) is no driving
+        let drove = self.drove;
+        // one poll leaves the fan as set, but for a ThinkPad's: nobody would watch it
+        if (!self.opt.once || self.fan == "thinkpad") && !self.dry {
             if let Err(e) = self.restore_on_exit() {
                 self.log(&format!("exit: fan restore failed: {e}"));
             }
@@ -1654,6 +1707,7 @@ impl Engine {
                 self.restore_headers();
             }
         }
+        self.drove = drove;
         if self.learn_dirty {
             self.save_learn_file();
         }
@@ -1746,6 +1800,20 @@ impl Engine {
             forget(&self.auto_path);
         }
         let left = self.defaults.names();
+        if self.fan == "thinkpad" && self.defaults.is_empty() && self.tp_left() {
+            self.log("restore-auto: nothing left to do: the fan task had left the ThinkPad's fan to the firmware or another program");
+            return 0;
+        }
+        if self.fan == "thinkpad" || self.defaults.thinkpad.is_some() {
+            if let Err(e) = self.tp_back() {
+                self.log(&format!("restore-auto: fan restore failed: {e}"));
+                return 1;
+            }
+            if left.is_empty() && self.defaults.razer.is_none() {
+                self.log("restore-auto: fan back to auto (fan backend thinkpad)");
+                return 0;
+            }
+        }
         if self.defaults.razer.is_some() {
             if let Err(e) = self.razer_back() {
                 self.log(&format!("restore-auto: fan restore failed: {e}"));

@@ -37,6 +37,8 @@ def norm(line, d):
     s = re.sub(r'start pid=\d+ admin=\w+ cpu=\w+', 'start pid=N', s)
     s = re.sub(r'(ceiling CPU \d+)\.0( C, GPU \d+)(?:\.0)?( C)', r'\1\2\3', s)
     s = re.sub(r'(ceiling CPU \d+ C, GPU \d+)\.0( C)', r'\1\2', s)
+    # the Rust program knows one backend more
+    s = s.replace('unknown (auto, razer, thinkpad, lhm or none)', 'unknown (auto, razer, lhm or none)')
     s = flat(s)
     # the two JSON readers word the same refusal differently
     s = re.sub(r'(reload refused, the last good headers keep running \(read again each poll until fixed\): )(?!headers not valid|the config is not).*', r'\1<json error>', s)

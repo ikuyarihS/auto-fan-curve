@@ -7,7 +7,7 @@ can go back at any time. Since 2.0.6 `fan-auto.json` has one key more, `now`: `c
 by), `rpm` and `why` (the reason why the fan is not on the curve, or "") of the last poll. The window of a laptop shows it.
 
 **A preview.** The normal releases still hold `fan-curve.ps1` and the WPF app; this one is a pre-release of its own
-(tag `rust-v2.0.6`), and 1.x does not offer it as an update. The part that talks to real hardware (`src/board.rs`) has
+(tag `rust-v2.1.0`), and 1.x does not offer it as an update. The part that talks to real hardware (`src/board.rs`) has
 driven the fans of one real PC only (Gigabyte, ITE IT8689E, Ryzen 7 7800X3D, RTX 5070): start with the shadow mode below.
 
 | Program | Replaces | What runs |
@@ -18,14 +18,34 @@ driven the fans of one real PC only (Gigabyte, ITE IT8689E, Ryzen 7 7800X3D, RTX
 ## What is supported
 
 - Fan headers: boards with an ITE Super I/O chip (most Gigabyte boards, some ASRock, MSI and Biostar), Razer laptops
-  through `razer-cli`. Boards with a Nuvoton, Fintek or embedded controller chip are not supported yet: stay on 1.x there.
+  through `razer-cli`, Lenovo ThinkPads through their embedded controller (below). On the few models with two fans the first one follows the curve, the other stays with the firmware. Models whose fan works another way (L13 Yoga, X13 Yoga, L380, L390, L480, 11e Gen 5, E330, L440, L540, X1 Tablet Gen 2, X9 Gen 1) are recognised and left to the firmware. Boards with a Nuvoton,
+  Fintek or another embedded controller chip are not supported yet: stay on 1.x there.
 - Temps: AMD Ryzen and Intel Core CPUs, the board's sensors, NVIDIA and AMD GPUs. Intel GPUs are not read.
 - `throttlestop`, `hwinfo` and `lhm` as `cpuSource` work as in 1.x; `lhm` means the CPU's own sensor.
 
 It needs the PawnIO driver (the same as 1.x) and its modules in the folder `pawnio` next to `fan-curve.exe`:
-`LpcIO.bin`, `AMDFamily17.bin` (AMD) or `IntelMSR.bin` (Intel), `IsaBridgeEc.bin` (some Gigabyte boards). The release zip
-holds them, the same ones 1.x runs. For a build of your own take them from that zip or from the
+`LpcIO.bin`, `AMDFamily17.bin` (AMD) or `IntelMSR.bin` (Intel), `IsaBridgeEc.bin` (some Gigabyte boards), `LpcACPIEC.bin`
+(ThinkPads, from PawnIO.Modules 0.2.12). The release zip holds them; all but the last are the ones 1.x runs. For a build of your own take them from that zip or from the
 [PawnIO.Modules releases](https://github.com/namazso/PawnIO.Modules/releases) (LGPL 2.1); they are not in this repo.
+
+### ThinkPads
+
+`"backend": "auto"` finds the fan when the PC says it is a Lenovo ThinkPad and its embedded controller answers as one;
+`"thinkpad"` asks for it by name. No other PC is touched. Read on a ThinkPad X1 Carbon Gen 11, driven on simulated ones only.
+
+- The fan takes steps, not an rpm: 1 (slowest) to 7 (fastest). How fast a step turns differs per model, so `minRpm` to
+  `maxRpm` is a scale here: `minRpm` is step 1, `maxRpm` is step 7, a speed in between is rounded up to the next step. The
+  window and the log show the speed the fan reports, never the one asked for (`level=` in the log is the step).
+- The fan goes back to the ThinkPad's own firmware on a stop, a crash or a hang, before a sleep, a sign-out and a shutdown,
+  and also at the hard ceiling and when no temperature can be read: the firmware has sensors of its own, and on some models
+  it runs the fan faster than step 7. The hand-back is read back and tried again; the log says WARNING when it does not take.
+- `onExit` `fallback` does not count on a ThinkPad, and `-Once` hands the fan back as well: a step holds for good when
+  nobody watches it.
+- Step 0 (fan off) and the mode without a speed limit are never set, and no other register is written.
+- When the firmware or another fan program takes the fan back, or does not let it be set, 5 times in 10 minutes, the fan is left to it until fan
+  control is turned off and on. Run one fan program only.
+- With `"backend": "none"` the speed and the CPU temp are shown and nothing is set. While the fan task is off the window
+  reads both itself; that takes admin rights, without them it says so.
 
 ## Build
 
@@ -53,7 +73,7 @@ PowerShell in the install folder:
 
 It reads, decides and logs, and never writes a fan. Its files go to a folder `shadow` next to the config, so the running
 fan task is not disturbed. Compare `shadow\fan-curve.log` with `fan-curve.log`: the header names, the temps and the
-speeds must be the same. An empty file `shadow\fan-curve.stop` ends it.
+speeds must be the same. It uses what was learned and learns nothing itself. An empty file `shadow\fan-curve.stop` ends it.
 
 ## Switch, and back
 
@@ -74,6 +94,7 @@ Back to 1.x: turn off, exit, run `install-task.ps1` in an admin PowerShell, star
 
 `src/fanwrite.rs` is the only module that can write a fan. It writes board fan headers only: never a GPU fan, never a
 pump (unless you set `pumpFixedPct`, and then never under 60%), and only the names in `lhmControls` when that list is set.
+On a ThinkPad it writes one fan register only, with a step from 1 to 7 or the value that gives the fan back to the firmware.
 
 | What goes wrong | What happens |
 |---|---|
@@ -93,6 +114,10 @@ pump (unless you set `pumpFixedPct`, and then never under 60%), and only the nam
 | three failed writes in a row to one header | that header back to the board, tried again at every poll; the others go on (per header and on the single curve) |
 | the board does not take a header back | that header at 100% |
 | another tool or a sleep takes a header | noticed at the next check, written again |
+| the firmware of a ThinkPad takes its fan back | noticed at the next poll, set again; at the 5th time in 10 minutes it keeps it |
+| a ThinkPad goes to sleep, signs out or shuts down, or the program is asked to close | the fan goes back to the firmware before Windows goes on, also while the control loop is busy; after a sleep it is driven again |
+| the embedded controller of a ThinkPad is busy or holds an answer for Windows | every wait ends after about 50 ms, a few tries, then again at the next poll; an answer for Windows is not taken. After three failed polls the fan goes back to the firmware as soon as the chip lets it |
+| the embedded controller answers late, or a program was ended in the middle of a read and its answer stands there | a late answer of our own is fetched and thrown away; one that nobody has fetched for 2 s as well (Windows fetches its own within milliseconds) |
 
 ## Every program it starts
 
@@ -127,6 +152,8 @@ settings are found through the Start with Windows entry, or name them with `"arg
 - The fast walk down after a raised target belongs to one fan and one profile: a profile switch ends it, and the profile
   you come back to goes on at the normal pace of the learner. A profile whose target nobody changed keeps its floor.
 - A header that does not take three writes goes back to the board alone; 1.x gives every header back.
+- A run that does not set the fan (`"backend": "none"`, `-DryRun`, `-Shadow`, a fan or header left to the board or the
+  firmware) learns nothing and leaves `fan-learn.json` as it is; the status says why.
 - `--save` also takes the switches (`boostEnabled=false`), `--tail` says `stopped=true` after a normal exit, and
   `--render --section <name>` refuses a name it does not know.
 - In the window the mouse wheel scrolls and never changes a number box; arrow and page keys step it. Settings is a

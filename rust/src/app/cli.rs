@@ -15,7 +15,7 @@ Usage: FanCurveApp.exe [command] [options]
   --tray                           start in the tray, no window (the Start with Windows entry)
   --help | -h | /?                 this list
 Read:
-  --show [<json>]                  the config path, its JSON and the fan backend last logged
+  --show [<json>]                  the config path, its JSON and the fan backend last logged (razer, thinkpad, lhm, none)
   --validate [<json>]              check the config; exit 0 valid, 1 invalid (each problem printed)
   --tail [<json>]                  the last cpu/gpu/fan reading and the cpu source from fan-curve.log
   --find-config                    the config path the app uses
@@ -32,7 +32,8 @@ Profiles and smart control (written to fan-control.json; the fan task reads it w
   --profile <name> | next | auto   pin a profile | pin the next one | back to automatic
   --profile save <name> <json> | delete <name>   add or change a profile (checked first) | remove it
   --pin <fan> <pct> | --unpin <fan>|all   hold a fan header at 20 to 100% | back on its curve
-  --pin-rpm <rpm>|off              hold the laptop fan at an rpm | back on its curve (the hard ceiling still wins)
+  --pin-rpm <rpm>|off              hold the laptop fan at an rpm | back on its curve (the hard ceiling still wins); a ThinkPad's
+                                   fan at the step for it (1 to 7 between minRpm and maxRpm)
   --learning on|off|reset          the learned trims on | set aside | forgotten
 Test:
   --simulate <json> <temps> [--ambient <C>]   run the control program's -SimTemps on a temp copy of the config

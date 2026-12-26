@@ -128,7 +128,11 @@ impl Engine {
             Ok(j) => j,
             Err(e) => {
                 self.log(&format!("learn: fan-learn.json unreadable ({e}): learning starts fresh; the file is kept as fan-learn.json.bad"));
-                let _ = files::move_over(&self.learn_path, &files::with_ext(&self.learn_path, ".bad"));
+                // moved aside when there is something to write in its place: nobody knows yet whether this run sets a fan
+                self.learn_bad = true;
+                if self.sim {
+                    self.learn_aside();
+                }
                 return;
             }
         };
@@ -194,10 +198,22 @@ impl Engine {
         }
         self.learn = l;
     }
+    fn learn_aside(&mut self) {
+        if std::mem::take(&mut self.learn_bad) {
+            let _ = files::move_over(&self.learn_path, &files::with_ext(&self.learn_path, ".bad"));
+        }
+    }
+    /// The one place that touches fan-learn.json. Only a run that has set a fan itself does, and not once it has left it to
+    /// somebody else: whoever just watches never changes what the driving program learned, a cut trim, a reset asked for and
+    /// a file that cannot be read included. All of that is done by the next run that drives
     pub fn save_learn_file(&mut self) {
         if self.sim && !self.opt.has_config {
             return;
         }
+        if !self.sim && (!self.drove || self.fan == "none") {
+            return;
+        }
+        self.learn_aside();
         let l = &self.learn;
         let two = |m: &Map<Map<f64>>, keep: bool| J::Obj(m.0.iter().filter(|x| keep || !x.1 .0.is_empty()).map(|(p, v)| (p.clone(), J::Obj(v.0.iter().map(|(f, x)| (f.clone(), net::rd(*x, 1).into())).collect()))).collect());
         let o = obj! { "version" => 1, "at" => self.now().iso(), "resetAt" => &l.reset_at,
@@ -272,7 +288,36 @@ impl Engine {
         }
         self.learn_dirty = true;
     }
+    /// Why there is nothing to learn from now: this program does not set the fan, so what a temp does says nothing about its
+    /// speeds. "" = it does. A simulated run learns as a driven one
+    pub fn let_go(&self) -> &'static str {
+        if self.sim {
+            return "";
+        }
+        if self.dry {
+            return "off while this run only watches: no fan is set";
+        }
+        match self.fan {
+            "none" => "off while no fan is driven here: the readings are only watched",
+            "thinkpad" if self.tp_level().is_none_or(|l| l == 0) => "off while the ThinkPad's firmware runs the fan",
+            "lhm" if self.per_header && !self.hdrs.iter().any(|h| h.ours()) => "off while the board runs the fans",
+            "lhm" if !self.per_header && !self.legacy.is_empty() && self.legacy.iter().all(|a| self.legacy_bad.iter().any(|b| b.0 == *a && b.1 >= 3)) => "off while the board runs the fans",
+            // the first write has not gone through yet
+            _ if !self.drove => "off while the fan does not take a speed",
+            _ => "",
+        }
+    }
+    /// why nothing is learned now; "" = the learner runs
     pub fn learn_off_why(&self) -> String {
+        let off = self.learn_switch();
+        if off.is_empty() { self.let_go().into() } else { off }
+    }
+    /// what was learned counts: also in a run that only watches, so it shows the speeds the driving one would set
+    pub fn trims_on(&self) -> bool {
+        self.prof().is_some() && self.learn_switch().is_empty()
+    }
+    /// the switch that has learning off
+    fn learn_switch(&self) -> String {
         if !self.pc.learning {
             return "off in fan-curve.json (\"learning\": false)".into();
         }

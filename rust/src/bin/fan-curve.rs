@@ -12,10 +12,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 /// the watcher this program runs under has ended
 static GONE: AtomicBool = AtomicBool::new(false);
 
-const HELP: &str = r#"fan-curve.exe - auto fan curve for Windows PCs and laptops (backends: razer, lhm, none = monitor-only)
+const HELP: &str = r#"fan-curve.exe - auto fan curve for Windows PCs and laptops (backends: razer, thinkpad, lhm, none = monitor-only)
 Usage: fan-curve.exe [switches]   (the same switches as fan-curve.ps1)
   (no switch)            run the loop (the scheduled task runs this): a small watcher and the control loop it guards
-  -Once                  one poll, then exit (the fan is left as set)
+  -Once                  one poll, then exit (the fan is left as set; a ThinkPad's fan goes back to its firmware)
   -DryRun                never write the fan; log what would be set
   -Shadow                run beside another fan program: reads, decides and logs, never writes a fan; its log and status
                          files go to the folder "shadow" next to the config
@@ -108,7 +108,9 @@ fn lock_name(shadow: bool) -> String {
     }
 }
 
-fn run(opt: Opt, worker: &str) -> i32 {
+fn run(mut opt: Opt, worker: &str) -> i32 {
+    // one poll beside the fan task: what that one drives and has on record is not this one's to change
+    opt.busy = opt.once && !opt.dry && win::Mutex::exists(&lock_name(false));
     let sim = !opt.sim_temps.is_empty() || !opt.sim_headers.is_empty();
     let one_shot = opt.once || sim || opt.ambient_once || opt.list_profiles;
     let mut lock = None;
@@ -125,11 +127,12 @@ fn run(opt: Opt, worker: &str) -> i32 {
     if !one_shot && !opt.dry && !opt.shadow {
         win::go_first();
     }
+    // every run that stays: the watcher, and -DryRun or -Shadow started by the task scheduler. A calibration is watched by eye
+    if !one_shot && worker.is_empty() && !opt.restore_auto && !opt.calibrate {
+        win::drop_own_console();
+    }
     let watch = !one_shot && worker.is_empty() && !opt.restore_auto && !opt.dry && !opt.shadow;
     if watch {
-        if !opt.calibrate {
-            win::drop_own_console();
-        }
         return watcher(&opt);
     }
     // under a watcher: signs of life go to its page, and its end is noticed
@@ -312,7 +315,7 @@ fn start_loop(opt: &Opt, page: &str) -> std::io::Result<Child> {
     // handed the fans back (0x01000000 = CREATE_BREAKAWAY_FROM_JOB)
     mk(0x0100_0000).spawn().or_else(|_| mk(0).spawn())
 }
-/// the headers the dead loop wrote, back to the board; a razer fan back to auto. By a program of its own that reads no sensor
+/// the headers the dead loop wrote, back to the board; a razer fan back to auto, a ThinkPad's to its firmware. By a program of its own that reads no sensor
 /// and has a time limit: what hung the loop never holds up the watcher
 fn hand_back(opt: &Opt, page: &str, ms: u64, why: &str) {
     note(opt, why);

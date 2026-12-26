@@ -509,6 +509,91 @@ pub fn use_parent_console() {
     }
 }
 
+// ---- sleep, sign-out, a closed window ----
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Session {
+    Sleep,
+    Resume,
+    /// sign-out, shutdown, a closed console, Ctrl+C, a request to close
+    End,
+}
+static ON_SESSION: std::sync::OnceLock<fn(Session)> = std::sync::OnceLock::new();
+/// Calls `f` on a thread of its own when the PC goes to sleep, wakes up or ends the session. A program without a window hears of
+/// none of it, so this makes one that is never shown. user32.dll is loaded for it only here: a program that has it is told
+/// less by its console, and no other PC than one that needs this shall see a difference
+pub fn watch_session(f: fn(Session)) -> Result<(), String> {
+    if ON_SESSION.set(f).is_err() {
+        return Ok(());
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::Builder::new().stack_size(256 << 10).spawn(move || unsafe { session_window(&tx) }).map_err(|e| e.to_string())?;
+    rx.recv_timeout(Duration::from_secs(5)).unwrap_or(Err("no answer from the window".into()))?;
+    use windows_sys::Win32::System::Console::SetConsoleCtrlHandler;
+    unsafe extern "system" fn console(_: u32) -> i32 {
+        ON_SESSION.get().inspect(|f| f(Session::End));
+        // and on with what Windows does then: the program ends
+        0
+    }
+    unsafe { SetConsoleCtrlHandler(Some(console), 1) };
+    Ok(())
+}
+type WndProc = unsafe extern "system" fn(HWND, u32, usize, isize) -> isize;
+unsafe fn session_window(tx: &std::sync::mpsc::Sender<Result<(), String>>) {
+    use windows_sys::Win32::System::LibraryLoader::*;
+    use windows_sys::Win32::UI::WindowsAndMessaging::*;
+    static DEFAULT: std::sync::OnceLock<WndProc> = std::sync::OnceLock::new();
+    unsafe extern "system" fn proc(h: HWND, m: u32, w: usize, l: isize) -> isize {
+        let tell = |s| {
+            ON_SESSION.get().inspect(|f| f(s));
+        };
+        match (m, w as u32) {
+            (WM_POWERBROADCAST, PBT_APMSUSPEND) => tell(Session::Sleep),
+            (WM_POWERBROADCAST, PBT_APMRESUMEAUTOMATIC | PBT_APMRESUMESUSPEND) => tell(Session::Resume),
+            (WM_POWERBROADCAST | WM_QUERYENDSESSION, _) => {}
+            (WM_ENDSESSION, w) => {
+                if w != 0 {
+                    tell(Session::End);
+                }
+                return 0;
+            }
+            (WM_CLOSE, _) => {
+                tell(Session::End);
+                return 0;
+            }
+            _ => return DEFAULT.get().map_or(0, |d| d(h, m, w, l)),
+        }
+        1
+    }
+    let made = (|| {
+        let dll = LoadLibraryExW(wide("user32.dll").as_ptr(), std::ptr::null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32);
+        let f = |n: &std::ffi::CStr| GetProcAddress(dll, n.as_ptr() as *const u8);
+        type Raw = unsafe extern "system" fn() -> isize;
+        let class: unsafe extern "system" fn(*const WNDCLASSW) -> u16 = std::mem::transmute::<Raw, _>(f(c"RegisterClassW")?);
+        #[allow(clippy::type_complexity)]
+        let make: unsafe extern "system" fn(u32, *const u16, *const u16, u32, i32, i32, i32, i32, HWND, isize, HMODULE, isize) -> HWND = std::mem::transmute::<Raw, _>(f(c"CreateWindowExW")?);
+        let next: unsafe extern "system" fn(*mut MSG, HWND, u32, u32) -> i32 = std::mem::transmute::<Raw, _>(f(c"GetMessageW")?);
+        let send: unsafe extern "system" fn(*const MSG) -> isize = std::mem::transmute::<Raw, _>(f(c"DispatchMessageW")?);
+        let power: unsafe extern "system" fn(HWND, u32) -> isize = std::mem::transmute::<Raw, _>(f(c"RegisterSuspendResumeNotification")?);
+        let _ = DEFAULT.set(std::mem::transmute::<Raw, WndProc>(f(c"DefWindowProcW")?));
+        let (me, name) = (GetModuleHandleW(std::ptr::null()), wide("AutoFanCurveSession"));
+        let mut c = std::mem::zeroed::<WNDCLASSW>();
+        (c.lpfnWndProc, c.hInstance, c.lpszClassName) = (Some(proc as WndProc), me, name.as_ptr());
+        class(&c);
+        let h = make(WS_EX_TOOLWINDOW, name.as_ptr(), name.as_ptr(), WS_POPUP, 0, 0, 0, 0, std::ptr::null_mut(), 0, me, 0);
+        // a laptop with Modern Standby tells only who asked for it that it goes to sleep
+        (!h.is_null() && power(h, 0) != 0).then_some((next, send))
+    })();
+    let Some((next, send)) = made else {
+        let _ = tx.send(Err(format!("no window for the messages of Windows (Windows error {})", GetLastError())));
+        return;
+    };
+    let _ = tx.send(Ok(()));
+    let mut m = std::mem::zeroed::<MSG>();
+    while next(&mut m, std::ptr::null_mut(), 0, 0) > 0 {
+        send(&m);
+    }
+}
+
 // ---- HTTPS ----
 /// GET over WinHTTP with a limit per step; Err says why. `max` bytes at most
 pub fn https_get(url: &str, sec: u32, max: usize) -> Result<(u32, Vec<u8>), String> {

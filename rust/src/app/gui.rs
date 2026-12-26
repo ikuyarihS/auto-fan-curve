@@ -2,6 +2,7 @@
 //! open. Everything it shows comes from the files the fan task writes; everything it changes goes through `store`.
 
 use super::raster::Raster;
+use super::glance::{Glance, Reading};
 use super::state::{self, Auto, Control, Log, Status};
 use super::store::{self, edit, Field, Profiles, FIELDS};
 use super::sys::{self, Place, Startup, Task};
@@ -417,6 +418,8 @@ pub struct App {
     pair_h: std::cell::Cell<[f32; 2]>,
     /// the width of the two number boxes of a curve point: less in the narrowest window
     point_w: std::cell::Cell<f32>,
+    /// a ThinkPad's readings while no fan task reports them
+    glance: Glance,
 }
 
 fn t1(v: f64) -> String {
@@ -706,6 +709,7 @@ impl App {
             update_new: false,
             update_asked: false,
             drag: None, pair: Default::default(), pair_h: Default::default(), point_w: std::cell::Cell::new(116.0),
+            glance: Glance::default(),
             cfg,
         };
         a.load();
@@ -886,6 +890,9 @@ impl App {
         if now >= self.read_at + 3000 || now < self.read_at {
             self.read_at = now;
             self.live = Live::read(&self.cfg);
+            if !self.headless && !state::reported(&self.live.auto, &self.live.log) {
+                self.glance.ask();
+            }
             // the file changed elsewhere (the fan task, an editor): taken over unless something is being edited here
             if self.load_error.is_empty() {
                 if let Ok(c) = store::load(&self.cfg) {
@@ -1180,9 +1187,27 @@ impl App {
     fn own_curves(&self) -> bool {
         self.per_header() || !self.form.headers.is_empty() && self.cfg.with_file_name("fan-status.json").exists()
     }
+    /// what was read from the PC itself, while no fan task reports anything
+    fn glanced(&self) -> Option<Reading> {
+        self.glance.get().filter(|_| !state::reported(&self.live.auto, &self.live.log))
+    }
+    /// CPU, GPU, what the curve goes by, the fan's rpm
+    fn now(&self) -> [Option<f64>; 4] {
+        match self.glanced() {
+            Some(r) if r.rpm.is_some() || r.cpu.is_some() => [r.cpu, None, r.cpu, r.rpm],
+            _ => self.live.now(),
+        }
+    }
     fn fan_now(&self) -> (Option<f64>, Option<f64>, Option<f64>) {
-        let n = self.live.now();
+        let n = self.now();
         (n[0], n[1], n[3])
+    }
+    /// a ThinkPad's fan has steps, not an rpm to set: Some(0) = its firmware runs it
+    fn step(&self) -> Option<u8> {
+        if let Some(r) = self.glanced() {
+            return r.level;
+        }
+        self.live.auto.j.get("fans").items().first().and_then(|f| f.get("level").num()).filter(|_| self.live.auto.fresh).map(|l| l as u8)
     }
     fn temps_now(&self) -> (Option<f64>, Option<f64>) {
         if let Some(s) = &self.live.status {
@@ -1306,12 +1331,13 @@ impl App {
             let (max, p1) = (self.was.num("maxRpm"), self.was.curve.first().map(|p| p.1).unwrap_or(0.0));
             let b = rpm.map(|r| self.speed_band(&["cpu".to_string()], &self.was.curve, r)).unwrap_or(Band::None);
             let pc = |r: f64| net::rint(r * 100.0 / max.max(1.0));
+            let more: Vec<String> = self.step().map(|l| if l == 0 { "Set by the firmware".into() } else { format!("Step {l} of 7") }).into_iter().collect();
             let cue = match (rpm, b) {
                 (Some(r), _) if r >= max => "Max fan".into(),
                 (Some(r), b) => format!("{}{}% of max (idle {}%)", match b { Band::Cool => "Low, ", Band::Warm => "Mid, ", Band::Hot => "High, ", Band::None => "" }, pc(r), pc(p1)),
                 _ => "No reading".to_string(),
             };
-            v.push((G_FANS, "Fan", rpm.map(|r| net::rint(r).to_string()).unwrap_or("-".into()), if rpm.is_some() { "rpm" } else { "" }, rpm.unwrap_or(0.0) / max.max(1.0), b, cue, vec![], String::new()));
+            v.push((G_FANS, "Fan", rpm.map(|r| net::rint(r).to_string()).unwrap_or("-".into()), if rpm.is_some() { "rpm" } else { "" }, rpm.unwrap_or(0.0) / max.max(1.0), b, cue, more, String::new()));
         }
         if let Some((r, cap)) = self.live.room.clone() {
             let b = self.reading_band("room", r);
@@ -1440,10 +1466,11 @@ impl App {
             let a = &this.live.auto;
             let why = if a.fresh { a.j.get("profileWhy").text() } else if pinned.is_some() { "pinned".into() } else if this.live.profiles.auto_on { "auto: no rule matches, the default runs".into() } else { "the default (auto switching is off)".into() };
             ui.add(Label::new(this.tint(&format!("Running: {active}{}", if why.is_empty() { String::new() } else { format!(" ({why})") }), look.text, 14.0)).wrap());
+            let does = if a.j.get("fans").items().first().is_some_and(|f| f.get("mode").text() == "thinkpad") { "The firmware runs the fan" } else { "Every fan runs at full speed" };
             if let Some(w) = a.ceiling() {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(RichText::new(G_WARN).font(icon(16.0)).color(look.warm));
-                    ui.add(Label::new(this.tint(&format!("Hard ceiling: {w}. Every fan runs at full speed until it cools down."), look.text, 14.0)).wrap());
+                    ui.add(Label::new(this.tint(&format!("Hard ceiling: {w}. {does} until it cools down."), look.text, 14.0)).wrap());
                 });
             }
             for w in a.lost() {
@@ -1511,6 +1538,10 @@ impl App {
             return vec!["Off: the curves run as drawn. What was learned is kept for when it is on again.".into()];
         }
         let mut v = vec![];
+        let why = self.live.auto.j.get("learning").get("why").text();
+        if self.live.auto.fresh && !why.is_empty() {
+            v.push(format!("Learning is {why}."));
+        }
         for f in self.live.auto.j.get("fans").items().iter().filter(|_| self.live.auto.fresh) {
             let n = f.get("name").text();
             let s = |t: f64, u: &str| if t == 0.0 { String::new() } else { format!(" {}{u}", net::signed(t)) };
@@ -1779,7 +1810,7 @@ impl App {
     fn curve_card(&mut self, ui: &mut Ui) {
         let look = self.look;
         let (c, g, rpm) = self.fan_now();
-        let now = self.live.now()[2].or(match (c, g) {
+        let now = self.now()[2].or(match (c, g) {
             (Some(a), Some(b)) => Some(a.max(b)),
             (a, b) => a.or(b),
         });
@@ -1895,6 +1926,9 @@ impl App {
             if !t.is_empty() {
                 ui.add(Label::new(self.tint(&t, l.dim, 14.0)).wrap());
             }
+        }
+        if let Some(r) = self.glanced().filter(|r| !r.note.is_empty()) {
+            ui.add(Label::new(self.tint(&r.note, l.dim, 14.0)).wrap());
         }
         ui.add_space(4.0);
         self.health(ui);
@@ -2802,7 +2836,7 @@ impl App {
                 }
             });
         });
-        let d = self.dim("The CPU temp and the board's fan headers are read through PawnIO, a signed driver (https://pawnio.eu). Without it the fans follow the GPU temp only and no board header is set.");
+        let d = self.dim("The CPU temp, the board's fan headers and a ThinkPad's fan are read through PawnIO, a signed driver (https://pawnio.eu). Without it the fans follow the GPU temp only and no board header and no ThinkPad fan is set.");
         group(&look, ui, "Sensor driver", d, |ui| {
             let l = &self.live.log;
             for t in [l.backend_line(), l.source_line()] {
@@ -2904,6 +2938,10 @@ pub fn cli(a: &[String], cfg: &Path) -> i32 {
         _ => None,
     };
     let mut app = App::new(cfg.to_path_buf(), Startup::new(), true, dark);
+    // a drawing never opens the hardware of this PC, only a simulated one
+    if std::env::var_os("FANCURVE_FAKE_HW").is_some_and(|d| !d.is_empty()) && !state::reported(&app.live.auto, &app.live.log) {
+        app.glance.once();
+    }
     if let Some(s) = super::cli::arg(a, "--section") {
         // the names of the sections before 2.0.3 open where their settings are now
         let s = s.to_lowercase();
@@ -3695,6 +3733,30 @@ mod tests {
         assert_eq!(p.app.live.now(), [Some(51.0), Some(48.0), Some(49.0), Some(2300.0)]);
         assert!(p.has("CPU 51.0 °C, Cool") && p.has("Fan 2300 rpm") && !p.has("82"));
         assert_eq!((p.app.live.log.why.as_str(), state::why(&p.app.live.auto, &p.app.live.log).as_str()), ("hysteresis: 53 s more", ""), "the old line's reason is gone too");
+    }
+    #[test]
+    fn a_thinkpad_shows_its_speed_with_the_fan_task_on_and_off() {
+        let log = "2026-01-05 08:00:00 cpu=60 gpu= avg=60.0 -> 3000 rpm fan=2500 level=2 | curve=3000 final=3000 profile=Balanced\n";
+        let auto = |fans: &str| format!(r#"{{"at":"{}","fans":[{{"name":"fan","mode":"thinkpad"{fans}}}],"ceiling":{{"active":true,"why":"CPU 96 C"}},"now":{{"cpu":60,"avg":60,"rpm":2512,"why":""}}}}"#, win::now().iso());
+        let mut p = Page::new("think", CFG, &[("fan-curve.log", log), ("fan-auto.json", &auto(",\"level\":2"))]);
+        p.app.glance.set(Some(Reading { cpu: Some(40.0), rpm: Some(9.0), level: Some(0), note: "no".into() }));
+        p.frame(vec![]);
+        // a fan task that reports is what counts: the speed the fan has, never the one asked for
+        assert_eq!(p.app.now(), [Some(60.0), None, Some(60.0), Some(2512.0)]);
+        p.frame(vec![]);
+        assert!(p.has("Fan 2512 rpm") && !p.has("Fan 3000 rpm") && p.app.step() == Some(2) && p.has("The firmware runs the fan until it cools down"), "{:?}", p.nodes.iter().map(|n| &n.0).collect::<Vec<_>>());
+        // it stopped: what is read now, not its last line
+        std::fs::write(p.app.cfg.with_file_name("fan-curve.log"), format!("{log}2026-01-05 08:00:03 exit: fan back to auto (thinkpad)\n")).unwrap();
+        p.app.live = Live::read(&p.app.cfg);
+        p.app.glance.set(Some(Reading { cpu: Some(74.0), rpm: Some(5373.0), level: Some(0), note: String::new() }));
+        p.frame(vec![]);
+        p.frame(vec![]);
+        assert!(p.has("CPU 74.0 °C, Warm") && p.has("Fan 5373 rpm") && p.app.step() == Some(0));
+        // no rights to read: said, beside the last ones
+        p.app.glance.set(Some(Reading { note: "The fan task is off, so these are old".into(), ..Default::default() }));
+        p.frame(vec![]);
+        p.frame(vec![]);
+        assert!(p.has("The fan task is off, so these are old") && p.has("CPU 60.0"));
     }
     #[test]
     fn a_line_too_long_for_its_card_says_less() {

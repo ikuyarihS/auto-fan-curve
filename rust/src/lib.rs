@@ -4,6 +4,7 @@
 
 pub mod app;
 pub mod board;
+pub mod ec;
 pub mod engine;
 pub mod fanwrite;
 pub mod files;

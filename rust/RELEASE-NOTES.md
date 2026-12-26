@@ -3,6 +3,12 @@
 - Two programs of 1.2 and 4.7 MB; no .NET, no browser engine, no graphics driver. About 10 MB of private memory for all three processes with the window closed.
 - If the control loop crashes or hangs, a watcher hands the fans back to the board and starts it again. Helper programs end with it.
 
+**New in 2.1.0: ThinkPads.** Lenovo ThinkPads are found by themselves and their fan follows your curve. On the few models with two fans the first one follows the curve, the other stays with the firmware. Models whose fan works another way (L13 Yoga, X13 Yoga, L380, L390, L480, 11e Gen 5, E330, L440, L540, X1 Tablet Gen 2, X9 Gen 1) are recognised and left to the firmware. The fan has 7 steps instead of an rpm to set: "Min fan" is the slowest step, "Max fan" the fastest, and the window shows the speed the fan really has. The ThinkPad's own firmware gets the fan back when you turn fan control off, before a sleep, a sign-out or a shutdown, after a crash, and whenever it is too hot or no temperature can be read. It was tested on simulated ThinkPads and has only been read on a real one (X1 Carbon Gen 11): watch it for the first minutes. It needs the new file `pawnio\LpcACPIEC.bin` from this zip.
+
+**Fixed in 2.1.0:** a fan task that only watches no longer learns. With "backend" set to "none", in a dry run or while the board or the firmware had the fan, it changed its learned trims by temperatures it had no hand in. What was learned before stays as it was, and the Profile card says why nothing is learned.
+
+**Fixed in 2.1.0:** a dry run or the shadow mode started by the task scheduler no longer leaves an empty black window open.
+
 **Fixed in 2.0.6:** on a laptop the window could show an old temperature for minutes: it took the last line of the log, and the log gets a line only when the fan changes. After a short peak of 82 °C it kept showing 82 while the CPU was back at 50. It now shows the fan task's own last reading, at most a few seconds old while the task runs, and Paceline gets the same one. The line "Why the fan is not on the curve" follows it too.
 
 **Changed in 2.0.6:** the CPU card names the clock of the fastest core ("Top core 3600 MHz"). The average of all cores looked broken, as sleeping cores count as almost 0; it is in the tooltip now.
@@ -29,6 +35,6 @@
 
 **New on real hardware.** Every decision was compared with 1.x on recorded and made-up readings. It has driven real fans on two machines, since 25 December 2026: a PC (Gigabyte, ITE IT8689E, Ryzen 7 7800X3D, RTX 5070: a case fan, a CPU fan and a pump) and a Razer Blade laptop through razer-cli. Before that, in the shadow mode on the PC, it found the same fan headers and read the same temperatures as 1.x within normal noise. Start with the read-only shadow mode yourself: it reads, decides and logs next to your running 1.x and never writes a fan. The steps are in the README, "Try it beside 1.x".
 
-- Works with boards that have an ITE Super I/O chip (most Gigabyte boards, some ASRock, MSI and Biostar) and with Razer laptops through razer-cli. On other boards stay on 1.x.
+- Works with boards that have an ITE Super I/O chip (most Gigabyte boards, some ASRock, MSI and Biostar), with Razer laptops through razer-cli and with Lenovo ThinkPads. On other boards stay on 1.x.
 - Needs the PawnIO driver, as 1.x does, and an installed 1.x for its settings file.
 - It does not update itself, and 1.x does not offer it as an update.

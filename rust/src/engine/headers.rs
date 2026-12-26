@@ -56,6 +56,12 @@ pub struct Hdr {
     /// writes that failed in a row
     fails: i32,
 }
+impl Hdr {
+    /// a fan that runs at a speed it took from this program
+    pub fn ours(&self) -> bool {
+        self.written && self.last_pct.is_some() && !self.pump
+    }
+}
 #[derive(Default)]
 pub struct Temps {
     pub map: Vec<(String, f64)>,
@@ -438,6 +444,10 @@ impl Engine {
     pub fn init_headers(&mut self) {
         if self.fan == "razer" || self.backend_pref == "razer" {
             self.log("headers: off on the razer backend (laptop fans: one curve, as in v1.0)");
+            return;
+        }
+        if self.fan == "thinkpad" || self.backend_pref == "thinkpad" {
+            self.log("headers: off on the thinkpad backend (a laptop fan: one curve)");
             return;
         }
         let skip = self.header_skip();
@@ -938,7 +948,7 @@ impl Engine {
             return e;
         }
         let r = if role == "radiator" { &p.radiator } else { &p.case };
-        let trim = if self.learn_on() { self.trim(&name) } else { 0.0 };
+        let trim = if self.trims_on() { self.trim(&name) } else { 0.0 };
         let off = r.offset + trim;
         e.curve = r.curve.as_ref().unwrap_or(&e.curve).iter().map(|q| (net::rd(q.0 + r.shift, 1), net::rd((q.1 + off).clamp(0.0, 100.0), 1))).collect();
         if let Some(m) = r.min.filter(|m| *m > 0.0) {
@@ -1100,7 +1110,12 @@ impl Engine {
                 h.note = if h.note.is_empty() { gone } else { format!("{}; {gone}", h.note) };
             }
             let (raw, swhy, ema) = (h.raw, h.st.why, h.st.ema);
-            if let (Some(raw), false, true) = (raw, ["pinned", "ceiling", "stalled"].contains(&swhy), self.learn_on()) {
+            // a header the board runs teaches nothing, and what was seen before does not count on over the gap
+            let ours = self.sim || h.ours();
+            if !ours {
+                h.lr = None;
+            }
+            if let (Some(raw), false, true) = (raw, ["pinned", "ceiling", "stalled"].contains(&swhy), ours && self.learn_on()) {
                 let src: Vec<(String, f64)> = s.source.iter().filter_map(|k| tm.get(k).map(|v| (k.clone(), v))).chain(lost.iter().cloned()).collect();
                 if let Some(err) = self.source_err(&src) {
                     let load = if s.source.iter().any(|k| kind_of(k) == "cpu") { self.cpu_w } else { self.gpu_load };
@@ -1147,6 +1162,7 @@ impl Engine {
                 self.hdrs[i].written = true;
             }
             self.hdrs[i].last_pct = Some(pct);
+            self.drove |= !self.dry;
             self.hdrs[i].mode = if self.dry_write() { "dry-run" } else { "software" };
         }
         self.update_health(cpu, None);

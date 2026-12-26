@@ -71,6 +71,10 @@ pub struct Indoor {
     pub basis: String,
 }
 
+/// the package temp of a CPU, or what stands in for it: (the sensor, C)
+pub fn cpu_of(n: &hw::Node) -> Option<(&'static str, f64)> {
+    ["CPU Package", "Core (Tctl/Tdie)", "Core Max"].iter().find_map(|k| n.find(Kind::Temperature, k).and_then(|s| s.value).filter(|v| *v > 0.0 && *v < 120.0).map(|v| (*k, v)))
+}
 fn latin1(b: &[u8]) -> String {
     b.iter().map(|c| *c as char).collect()
 }
@@ -232,11 +236,12 @@ impl Engine {
         self.legacy = c;
         true
     }
-    pub fn select_backend(&mut self, skip_razer: bool) {
+    /// `asked`: the laptop fans have been looked for already
+    pub fn select_backend(&mut self, asked: bool) {
         if self.backend_pref == "none" {
             return self.set_backend("none", "backend none: monitor-only".into());
         }
-        if (!skip_razer && self.find_razer()) || self.find_lhm() {
+        if (!asked && (self.find_razer() || self.find_thinkpad())) || self.find_lhm() {
             return;
         }
         self.set_backend("none", "no writable fan found: monitor-only".into());
@@ -267,10 +272,12 @@ impl Engine {
                     self.razer(&fanwrite::razer(Razer::Manual), call)?;
                 }
                 self.razer(&fanwrite::razer(Razer::Rpm(rpm)), call)?;
+                self.drove = true;
             }
             "lhm" if !self.per_header || self.opt.calibrate => {
                 self.write_legacy(rpm, false)?;
             }
+            "thinkpad" => self.tp_set(rpm)?,
             _ => {}
         }
         self.fan_low = rpm;
@@ -289,7 +296,7 @@ impl Engine {
             let m = self.machine.as_deref_mut().ok_or("no hardware")?;
             let name = m.nodes()[at.0].sensors[at.1].name.clone();
             let Err(e) = fanwrite::set(m, at, p, &r, None, &mut self.defaults) else {
-                took = true;
+                (took, self.drove) = (true, true);
                 self.legacy_bad.retain(|b| b.0 != at);
                 continue;
             };
@@ -335,6 +342,23 @@ impl Engine {
     }
     /// the fans handed back: the backend's auto mode, or the fallback rpm (onExit)
     pub fn restore_on_exit(&mut self) -> Result<(), String> {
+        // a level holds whatever happens once nobody watches it, so onExit "fallback" is not for this fan
+        if self.fan == "thinkpad" && self.defaults.thinkpad.is_none() {
+            self.log("exit: the ThinkPad's fan was not driven, it stays as it is");
+            return Ok(());
+        }
+        if self.defaults.thinkpad.is_some() {
+            // nobody comes after this one: more than one round
+            let mut r = self.tp_back();
+            for _ in 0..2 {
+                if r.is_err() {
+                    r = self.tp_back();
+                }
+            }
+            r?;
+            self.log("exit: fan back to auto (thinkpad)");
+            return Ok(());
+        }
         let mode = self.cfg.get("onExit").text().trim().to_lowercase();
         if self.fan != "razer" && self.fan != "lhm" {
             return Ok(());
@@ -371,6 +395,9 @@ impl Engine {
         if self.per_header {
             return self.hdrs.iter().filter(|h| !h.pump).filter_map(|h| h.rpm).filter(|r| *r > 0.0).reduce(f64::max).map(|r| net::rint(r) as i32);
         }
+        if let Some(r) = self.tp_rpm() {
+            return r;
+        }
         let m = self.machine.as_deref_mut()?;
         let mut best: Option<f64> = None;
         for i in 0..m.nodes().len() {
@@ -389,11 +416,13 @@ impl Engine {
     // ---- opening the PC's sensors ----
     pub fn open_hardware(&mut self) {
         let razer = self.find_razer();
+        let think = !razer && self.find_thinkpad();
         let r = match std::env::var("FANCURVE_FAKE_HW") {
             Ok(d) if !d.is_empty() => hw::FakeMachine::open(&d).map(|m| Box::new(m) as Box<dyn Machine>),
             _ if std::env::var_os("FANCURVE_NO_HW").is_some() => Err("switched off (FANCURVE_NO_HW)".into()),
+            _ if self.opt.restore_auto && think && self.defaults.names().is_empty() => Err("not needed for a ThinkPad fan".into()),
             _ if self.opt.restore_auto => if razer { Err("not needed for a razer fan".into()) } else { crate::board::open_fans(&self.here) },
-            _ => crate::board::open(!razer, &self.here),
+            _ => crate::board::open(!razer && !think, &self.here),
         };
         match r {
             Ok(m) => {
@@ -414,7 +443,7 @@ impl Engine {
         } else {
             "cpu driver: PawnIO missing: the CPU temp cannot be read without it; click Install CPU temp driver in the app (official installer from https://pawnio.eu), then restart the task"
         });
-        if !razer {
+        if !razer && !think {
             self.select_backend(true);
         }
     }
@@ -451,12 +480,18 @@ impl Engine {
         let mut load = None;
         if let Some(n) = self.refresh_cpu(true) {
             load = n.find(Kind::Load, "CPU Total").and_then(|s| s.value).filter(|v| (0.0..=100.0).contains(v));
-            hit = ["CPU Package", "Core (Tctl/Tdie)", "Core Max"].iter().find_map(|k| n.find(Kind::Temperature, k).and_then(|s| s.value).filter(|v| *v > 0.0 && *v < 120.0).map(|v| (*k, v)));
+            hit = cpu_of(n);
         }
         self.cpu_load = load;
         if let Some((k, v)) = hit {
             self.sensor_now = k;
             self.source_now = "lhm";
+            return Some(v);
+        }
+        // a ThinkPad's firmware reads the same place, so it answers for a package temp that is not read
+        if let Some(v) = self.tp_cpu() {
+            self.sensor_now = "ThinkPad EC";
+            self.source_now = "ec";
             return Some(v);
         }
         self.source_now = "gpu-only";

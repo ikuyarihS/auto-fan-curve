@@ -46,7 +46,8 @@ jobs:
           cp -r paceline ../dist/pkg/
           python tools/licences.py --out ../dist/pkg/licences
 
-      # The four PawnIO modules are the ones 1.x runs: they are inside LibreHardwareMonitorLib.dll v0.9.6. Pinned by hash.
+      # Four of the PawnIO modules are the ones 1.x runs: they are inside LibreHardwareMonitorLib.dll v0.9.6. The fifth, for the
+      # fan of a ThinkPad, is from the release of PawnIO.Modules itself. All pinned by hash.
       - name: PawnIO modules
         shell: powershell
         env:
@@ -72,6 +73,12 @@ jobs:
             $f = [IO.File]::Create($out); $s.CopyTo($f); $f.Close(); $s.Close()
             if ((Get-FileHash $out).Hash -ne $want[$n][1]) { throw "$($want[$n][0]) has another hash" }
           }
+          gh release download 0.2.12 --repo namazso/PawnIO.Modules --pattern release_0_2_12.zip --dir dist/pawnio
+          if ($LASTEXITCODE) { throw 'PawnIO.Modules 0.2.12 could not be downloaded' }
+          if ((Get-FileHash dist/pawnio/release_0_2_12.zip).Hash -ne '09698897CE19B92F1043A2E322CFCF0B1FE823E0B576971B178A65244FB0AF9D') { throw 'release_0_2_12.zip has another hash' }
+          Expand-Archive dist/pawnio/release_0_2_12.zip dist/pawnio/x
+          Copy-Item dist/pawnio/x/LpcACPIEC.bin dist/pkg/pawnio/LpcACPIEC.bin
+          if ((Get-FileHash dist/pkg/pawnio/LpcACPIEC.bin).Hash -ne 'C38FD116E7AFF4D1FDB0A494E296BE0A6708E5A22FC72F14587442FB7F8F7906') { throw 'LpcACPIEC.bin has another hash' }
 
       - name: Licence texts
         shell: bash
@@ -94,6 +101,8 @@ jobs:
                         Copyright (C) LibreHardwareMonitor and Contributors; their source is at the link above
           LGPL-2.1.txt  the modules in the folder pawnio, unchanged, as LibreHardwareMonitor v0.9.6 ships them.
                         Copyright (C) namazso. Source: https://github.com/namazso/PawnIO.Modules/tree/0.2.2
+                        LpcACPIEC.bin (LGPL 2.1 or later) is the one of the PawnIO.Modules release 0.2.12, unchanged.
+                        Copyright (C) namazso. Source: https://github.com/namazso/PawnIO.Modules/tree/0.2.12
                         They are files of their own: replace them with your own build (signed for PawnIO) at any time.
           CRATES.txt    the Rust crates compiled in
           RUST-STANDARD-LIBRARY.html  the Rust standard library
@@ -104,7 +113,7 @@ jobs:
         shell: powershell
         run: |
           $ErrorActionPreference = 'Stop'
-          $need = 'fan-curve.exe','FanCurveApp.exe','README.md','pawnio\LpcIO.bin','pawnio\AMDFamily17.bin','pawnio\IntelMSR.bin','pawnio\IsaBridgeEc.bin','licences\README.txt','licences\MIT.txt','licences\MPL-2.0.txt','licences\LGPL-2.1.txt','licences\CRATES.txt','licences\RUST-STANDARD-LIBRARY.html'
+          $need = 'fan-curve.exe','FanCurveApp.exe','README.md','pawnio\LpcIO.bin','pawnio\AMDFamily17.bin','pawnio\IntelMSR.bin','pawnio\IsaBridgeEc.bin','pawnio\LpcACPIEC.bin','licences\README.txt','licences\MIT.txt','licences\MPL-2.0.txt','licences\LGPL-2.1.txt','licences\CRATES.txt','licences\RUST-STANDARD-LIBRARY.html'
           foreach ($n in $need) { $f = Get-Item "dist\pkg\$n"; if ($f.Length -eq 0) { throw "$n is empty" } }
           if (Get-ChildItem dist\pkg -Recurse -Filter fan-curve.json) { throw 'the package holds a fan-curve.json' }
           $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot"
