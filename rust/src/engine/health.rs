@@ -10,6 +10,8 @@ const THERMAL_STEADY_SEC: f64 = 60.0;
 const EMA_SEC: f64 = 1800.0;
 const CLEAR_FRAC: f64 = 0.5;
 const PIN_CLEAR_PCT: f64 = 2.0;
+/// a smaller learnUpPct is a choice for quiet: a fan at it says nothing about the curve or the cooler
+const PIN_MIN_UP: f64 = 10.0;
 const GAP_SEC: f64 = 300.0;
 const GONE_HOURS: f64 = 24.0;
 const FAN_BIN_PCT: f64 = 20.0;
@@ -90,6 +92,16 @@ pub struct Lap {
 fn fan_bin(pct: f64, pinned: bool, trim: Option<f64>) -> String {
     let (k, v) = if pinned { ('p', pct.clamp(0.0, 100.0)) } else { ('t', trim.unwrap_or(0.0)) };
     format!("{k}{}", (v / FAN_BIN_PCT).floor() * FAN_BIN_PCT + 0.0)
+}
+
+/// the room a CPU temp is read against. A cold night lowers the estimate, not always the room: a finished baseline is
+/// never read against a colder room than its own, so only a CPU that is hotter in real degrees too can warn
+fn room_for(b: Option<&Base>, amb: Option<f64>, room_c: f64) -> f64 {
+    let own = b.filter(|b| b.na > 0.0).map(|b| b.sa / b.na);
+    match b {
+        Some(b) if b.ready => own.map_or(room_c, |o| amb.map_or(o, |a| a.max(o))),
+        _ => amb.or(own).unwrap_or(room_c),
+    }
 }
 
 impl Engine {
@@ -215,10 +227,7 @@ impl Engine {
     }
     /// the indoor temp a thermal sample is read against
     fn amb_for(&self, b: Option<&Base>, amb: Option<f64>) -> f64 {
-        match b {
-            Some(b) if b.ready && b.na <= 0.0 => self.room_c,
-            _ => amb.unwrap_or_else(|| b.filter(|b| b.na > 0.0).map(|b| b.sa / b.na).unwrap_or(self.room_c)),
-        }
+        room_for(b, amb, self.room_c)
     }
     fn health_ambient(&mut self, now: T) -> Option<f64> {
         let e = self.indoor(now);
@@ -244,6 +253,9 @@ impl Engine {
             return format!("learning is {off}");
         }
         let Some(lim) = self.prof().map(|p| p.up) else { return "no profile is active".into() };
+        if lim < PIN_MIN_UP {
+            return format!("the profile limit is +{}% only, so a fan at it is no sign of weak cooling", net::h1(lim));
+        }
         let tr = self.trim(fan);
         if tr <= lim - PIN_CLEAR_PCT {
             return format!("the trim is {}%, under the profile limit +{}%", net::signed(tr), net::h1(lim));
@@ -536,7 +548,7 @@ impl Engine {
                     continue;
                 }
                 out.push(s("fan-wear", &h.name, (net::away(pct / 10.0) * 10.0).to_string(), pct, r));
-                if let (Some(t), true) = (trim, h.lr.is_some() && on && h.st.why != "pinned") {
+                if let (Some(t), true) = (trim, h.lr.is_some() && on && up >= PIN_MIN_UP && h.st.why != "pinned") {
                     out.push(s("learn-pinned", &h.name, String::new(), up, t));
                 }
             }
@@ -551,7 +563,7 @@ impl Engine {
                 self.health.lap_skip = true;
                 self.log("health: the laptop fan reports no rpm back: no fan-wear check (thermal and learn-pinned run)");
             }
-            if self.lap_lr.is_some() && on && self.ctl.pin_rpm.is_none() {
+            if self.lap_lr.is_some() && on && up >= PIN_MIN_UP && self.ctl.pin_rpm.is_none() {
                 let t = self.trim("fan");
                 out.push(s("learn-pinned", "fan", String::new(), up, t));
             }
@@ -586,5 +598,24 @@ impl Engine {
         if self.health.dirty && self.health.saved.is_none_or(|t| now.since(t) >= 300.0) {
             self.save_health_file();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{room_for, Base};
+    #[test]
+    fn a_cold_night_is_no_weak_cooler() {
+        let b = |ready, sa, na| Base { ready, sa, na, ..Default::default() };
+        let done = b(true, 215.0, 10.0);
+        // the real one: 64.3 C at 50 W in a room of 21.5 C, and the same 64.3 C while the estimate says 13
+        assert_eq!(room_for(Some(&done), Some(13.0), 24.0), 21.5);
+        // a hotter room is still taken off, and no estimate means the baseline's room
+        assert_eq!(room_for(Some(&done), Some(27.0), 24.0), 27.0);
+        assert_eq!(room_for(Some(&done), None, 24.0), 21.5);
+        // one still being built takes the estimate as it is; one from before any estimate the set room
+        assert_eq!(room_for(Some(&b(false, 215.0, 10.0)), Some(13.0), 24.0), 13.0);
+        assert_eq!(room_for(Some(&b(true, 0.0, 0.0)), Some(13.0), 24.0), 24.0);
+        assert_eq!(room_for(None, None, 24.0), 24.0);
     }
 }

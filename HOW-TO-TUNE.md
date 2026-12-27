@@ -367,7 +367,8 @@ each bin is built from with the bin (their sum `sa` and count `na` in `fan-healt
 more than 2 h old or dated more than 10 min ahead) it compares the CPU temp as it is, as before 1.2.2, read against the room its baseline was built at,
 and says so once in the log (`health: no indoor estimate (...): the thermal check compares the CPU temp as it is, as
 before 1.2.2, so a hotter room can read as a weaker cooler until the estimate comes back`), and once when the estimate
-is back. Bins built before any estimate keep comparing the CPU temp as it is. A laptop fan that reports no rpm back (razer-cli gives none)
+is back. Bins built before any estimate keep comparing the CPU temp as it is. The Rust version (2.1.3) never reads a finished bin against a colder room than the one it
+was built at (the estimate follows the weather, a heated room does not), and has no `learn-pinned` check while `learnUpPct` is under 10. A laptop fan that reports no rpm back (razer-cli gives none)
 has no `fan-wear` check (logged once: `health: the laptop fan reports no rpm back: no fan-wear check`); its thermal and
 learn-pinned checks run.
 

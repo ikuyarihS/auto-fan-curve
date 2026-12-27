@@ -531,12 +531,22 @@ pub struct Release {
     pub ver: Ver,
     pub url: String,
 }
-fn latest(repo: &str, stub: &str, asset: &dyn Fn(&str) -> bool) -> Result<Release, String> {
+/// the newest of a list of releases that has the file; one still being built has none yet
+fn newest(list: &J, asset: &dyn Fn(&str) -> bool) -> Option<Release> {
+    let of = |j: &J| {
+        let ver = ver(j.get("tag_name").text().trim_start_matches("rust-"))?;
+        let url = j.get("assets").items().iter().find(|a| asset(&a.get("name").text())).map(|a| a.get("browser_download_url").text()).unwrap_or_default();
+        Some(Release { ver, url })
+    };
+    let all: Vec<Release> = list.items().into_iter().filter(|j| !j.get("draft").truthy()).filter_map(of).collect();
+    all.into_iter().filter(|r| !r.url.is_empty()).max_by_key(|r| r.ver)
+}
+fn latest(repo: &str, stub: &str, path: &str, asset: &dyn Fn(&str) -> bool) -> Result<Release, String> {
     let body = match std::env::var(stub) {
         Ok(f) if f == "fail" => return Err("no connection (stub)".into()),
         Ok(f) if !f.is_empty() => std::fs::read_to_string(f).map_err(|e| e.to_string())?,
         _ => {
-            let (c, b) = win::https_get(&format!("https://api.github.com/repos/{repo}/releases/latest"), 15, 4 << 20)?;
+            let (c, b) = win::https_get(&format!("https://api.github.com/repos/{repo}/{path}"), 15, 4 << 20)?;
             match c {
                 200 => String::from_utf8_lossy(&b).into_owned(),
                 404 => return Err("no release yet".into()),
@@ -545,12 +555,16 @@ fn latest(repo: &str, stub: &str, asset: &dyn Fn(&str) -> bool) -> Result<Releas
         }
     };
     let j = J::parse(&body)?;
+    if j.is_arr() {
+        return newest(&j, asset).ok_or("the list holds no release to download".into());
+    }
     let v = ver(&j.get("tag_name").text()).ok_or("the release has no version")?;
     let url = j.get("assets").items().iter().find(|a| asset(&a.get("name").text())).map(|a| a.get("browser_download_url").text()).unwrap_or_default();
     Ok(Release { ver: v, url })
 }
 pub fn check_update() -> Result<Release, String> {
-    latest("ikuyarihS/auto-fan-curve", "FANCURVE_UPDATE_FEED", &|n| n.ends_with(".zip"))
+    // 2.x is out as pre-releases, which releases/latest leaves out
+    latest("ikuyarihS/auto-fan-curve", "FANCURVE_UPDATE_FEED", "releases?per_page=30", &|n| n.ends_with(".zip"))
 }
 pub fn driver_installed() -> bool {
     match std::env::var("FANCURVE_PAWNIO_STUB") {
@@ -565,7 +579,7 @@ pub fn driver_version() -> Option<Ver> {
     win::reg_text(r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\PawnIO", "DisplayVersion").and_then(|v| ver(&v))
 }
 pub fn latest_driver() -> Result<Release, String> {
-    latest("namazso/PawnIO.Setup", "FANCURVE_PAWNIO_FEED", &|n| n.eq_ignore_ascii_case("PawnIO_setup.exe"))
+    latest("namazso/PawnIO.Setup", "FANCURVE_PAWNIO_FEED", "releases/latest", &|n| n.eq_ignore_ascii_case("PawnIO_setup.exe"))
 }
 /// (button text, can be pressed)
 pub fn driver_button(latest: Option<Ver>) -> (String, bool) {
@@ -774,6 +788,12 @@ mod tests {
     fn versions() {
         assert_eq!(ver("v1.2.5"), Some((1, 2, 5)));
         assert!(ver("2.0.0") > ver("1.9.9"));
+        let new = |t: &str| newest(&J::parse(t).unwrap(), &|n| n.ends_with(".zip")).map(|r| (r.ver, r.url));
+        let one = |tag: &str, more: &str, zip: &str| format!(r#"{{"tag_name":"{tag}"{more},"assets":[{{"name":"a{zip}","browser_download_url":"u-{tag}"}}]}}"#);
+        // a pre-release counts, in any order; a draft and one without its file do not
+        let l = [one("v1.2.5", "", ".zip"), one("rust-v2.1.3", r#","prerelease":true"#, ".zip"), one("rust-v2.1.10", "", ".zip"), one("rust-v3.0.0", r#","draft":true"#, ".zip"), one("rust-v2.2.0", "", ".txt"), one("nightly", "", ".zip")];
+        assert_eq!(new(&format!("[{}]", l.join(","))), Some(((2, 1, 10), "u-rust-v2.1.10".into())));
+        assert_eq!(new("[]"), None);
         assert!(pinned("C=HU, O=namazso, CN=namazso.eu") && !pinned("CN=namazso.eu.evil, O=namazso"));
     }
 }

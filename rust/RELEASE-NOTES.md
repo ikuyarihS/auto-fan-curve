@@ -3,6 +3,12 @@
 - Two programs of 1.2 and 4.7 MB; no .NET, no browser engine, no graphics driver. About 10 MB of private memory for all three processes with the window closed.
 - If the control loop crashes or hangs, a watcher hands the fans back to the board and starts it again. Helper programs end with it.
 
+**Fixed in 2.1.3:** "The CPU runs hotter than it used to" came up after a cold night. The room is not measured but estimated from the weather, so a cold night looked like a cold room and the CPU as too hot for it. The warning now also needs a CPU that is hotter in real degrees. The other side of it: when your room really is colder than in the first days, a weaker cooler is noticed later.
+
+**Fixed in 2.1.3:** the warning "has needed its full learned boost" no longer comes up when the profile allows the learner less than +10%. With so small a limit a fan at it says nothing about your cooling.
+
+**Fixed in 2.1.3:** "Check for updates" said "the latest release is 1.2.5", because it did not look at the previews, which every 2.x is. It now does, and tells you when a newer 2.x is out.
+
 **Fixed in 2.1.2:** the fan curve chart ended at the set "Max fan". A ThinkPad's fan can be faster than that, and its dot then stuck to the top line. The chart now always reaches the speed the fan really has, and the fan card says when it is over the set maximum instead of "Max fan". A "Min fan" typed over the "Max fan" no longer closes the window.
 
 **New in 2.1.2:** on a ThinkPad the curve can be in real speeds: put the measured speeds of the 7 steps in `thinkpadRpm` (see `rust/README.md`). "Min fan", "Max fan" and the curve go up to 8000 rpm there; a Razer laptop stops at 5000 as before.
