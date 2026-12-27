@@ -2,10 +2,10 @@
 //! and the two other programs the loop talks to (razer-cli, HWiNFO), each in its own job with a growing pause.
 
 use super::*;
-use crate::fanwrite::{self, Razer};
+use crate::fanwrite;
 
 /// inside a pause?
-fn paused(next: Option<net::T>) -> bool {
+pub(super) fn paused(next: Option<net::T>) -> bool {
     next.is_some_and(|n| win::steady() < n)
 }
 /// the pause (s) before a program that did not answer n times in a row is started again
@@ -14,19 +14,14 @@ pub fn hung_wait(n: u32) -> f64 {
 }
 #[derive(Default)]
 pub struct Pause {
-    hung: u32,
-    next: Option<T>,
+    pub(super) hung: u32,
+    pub(super) next: Option<T>,
 }
 #[derive(Clone, Copy, PartialEq)]
-enum Call {
+pub(super) enum Call {
     Normal,
     Faster,
     HandBack,
-}
-#[derive(Default)]
-pub struct Razercli {
-    path: Option<String>,
-    pause: Pause,
 }
 #[derive(Default)]
 pub struct Tstop {
@@ -112,26 +107,34 @@ fn row(line: &str, c: &Cols) -> Option<Row> {
 
 impl Engine {
     // ---- razer-cli ----
-    fn find_razer_cli(&self) -> Option<String> {
+    /// the config's, one beside this program, on PATH, or the one on record
+    pub(super) fn find_razer_cli(&self) -> Option<String> {
         let c = self.cfg.get("razerCli").text();
         [PathBuf::from(&c), self.here.join("razer-cli.exe"), self.here.join("razer-ctl").join("razer-cli.exe")]
             .into_iter()
             .find(|p| !p.as_os_str().is_empty() && p.exists())
             .map(|p| p.to_string_lossy().into_owned())
             .or_else(|| win::on_path("razer-cli.exe"))
+            .or(self.defaults.razer.clone().filter(|p| !p.is_empty()))
     }
     /// In the pause after a hang only two kinds of call go out: the hand-back on exit, and a write that makes the fan faster
     /// (the ceiling, the fallback, a rising curve). That one is tried at every poll, one program at a time, ended after 3 s;
     /// it leaves the pause as it is, so a slow razer-cli still gets its full limit after it
-    fn razer(&mut self, args: &[String], call: Call) -> Result<String, String> {
-        let paused = paused(self.razer.pause.next);
+    pub(super) fn razer(&mut self, args: &[String], call: Call) -> Result<String, String> {
+        let paused = paused(self.razer.cli_pause.next);
         let short = paused && call == Call::Faster;
-        if let Some(n) = self.razer.pause.next.filter(|_| paused && call == Call::Normal) {
-            return Err(format!("razer-cli did not answer ({} time(s) in a row): next try at {}", self.razer.pause.hung, win::now().plus(n.since(win::steady())).hms()));
+        if let Some(n) = self.razer.cli_pause.next.filter(|_| paused && call == Call::Normal) {
+            return Err(format!("razer-cli did not answer ({} time(s) in a row): next try at {}", self.razer.cli_pause.hung, win::now().plus(n.since(win::steady())).hms()));
         }
         let mut a: Vec<String> = if self.cfg.get("pid").truthy() { vec!["manual".into(), "-p".into(), self.cfg.get("pid").text()] } else { vec!["auto".into()] };
         a.extend_from_slice(args);
+        self.razer.cli_no = false;
         let path = self.razer.path.clone().ok_or("razer-cli not found")?;
+        // The one place that starts it: never beside a call of our own that is still in the driver. A hand-back waits for that
+        // one, as nobody may come after it; the others are tried again anyway
+        if !self.razer.rest(if call == Call::HandBack { blade::BACK_MS } else { 0 }) {
+            return Err("razer-cli is not started while the last call to the fan device still hangs".into());
+        }
         let ms = test_ms("FANCURVE_TEST_RAZERMS", 10000);
         let ms = if short { ms.min(test_ms("FANCURVE_TEST_SAFETYMS", 3000)) } else { ms };
         match win::run(&path, &a, ms).map_err(|e| e.to_string())? {
@@ -140,22 +143,23 @@ impl Engine {
                 if short {
                     return Err(format!("razer-cli {} did not answer in {} s and was ended; a faster fan does not wait: tried again at the next poll", args.join(" "), net::h1(ms as f64 / 1000.0)));
                 }
-                self.razer.pause.hung += 1;
-                let w = hung_wait(self.razer.pause.hung);
-                self.razer.pause.next = Some(win::steady().plus(w));
+                self.razer.cli_pause.hung += 1;
+                let w = hung_wait(self.razer.cli_pause.hung);
+                self.razer.cli_pause.next = Some(win::steady().plus(w));
                 Err(format!("razer-cli {} did not answer in {} s and was ended; next try in {} s", args.join(" "), net::n(ms as f64 / 1000.0, 0), net::n(w, 0)))
             }
             Some(r) => {
-                self.razer.pause = Pause::default();
+                self.razer.cli_pause = Pause::default();
                 if r.code != 0 {
+                    self.razer.cli_no = true;
                     return Err(format!("razer-cli {} exit {}", args.join(" "), r.code));
                 }
                 Ok(r.out + &r.err)
             }
         }
     }
-    /// (manual, rpm per zone)
-    fn razer_state(&mut self) -> Result<(bool, Vec<i32>), String> {
+    /// (manual, rpm per zone), as razer-cli says it
+    pub(super) fn cli_state(&mut self) -> Result<(bool, Vec<i32>), String> {
         let resp = |s: String| -> Result<Vec<i32>, String> {
             let r = s.split("Response Packet { status: ").nth(1).ok_or("no response packet")?;
             let st: String = r.chars().take_while(|c| c.is_ascii_digit()).collect();
@@ -174,46 +178,6 @@ impl Engine {
             rpm.push(r.get(2).copied().ok_or("a short answer")? * 100);
         }
         Ok((manual, rpm))
-    }
-    fn find_razer(&mut self) -> bool {
-        if !["auto", "razer"].contains(&self.backend_pref.as_str()) {
-            return false;
-        }
-        self.razer.path = self.find_razer_cli().or(self.defaults.razer.clone());
-        let Some(p) = self.razer.path.clone() else { return false };
-        // configured, or on record as driven by this program: no read decides whether the fan is ours
-        let ours = self.backend_pref == "razer" || self.cfg.get("pid").truthy();
-        let driven = self.defaults.razer.is_some();
-        if self.opt.restore_auto && (ours || driven) {
-            self.set_backend("razer", format!("razer-cli ({p})"));
-            return true;
-        }
-        match self.razer_state() {
-            Ok(_) => self.set_backend("razer", format!("razer-cli answered ({p})")),
-            Err(e) if ours => self.set_backend("razer", format!("razer-cli configured, first read failed: {e}")),
-            Err(e) if driven => self.set_backend("razer", format!("razer-cli drove this fan before, first read failed: {e}")),
-            Err(e) => {
-                self.log(&format!("fan: razer-cli found but did not answer: {e}"));
-                return false;
-            }
-        }
-        true
-    }
-    /// a razer fan back to its own auto mode; one that does not go back runs as fast as it can
-    pub fn razer_back(&mut self) -> Result<(), String> {
-        if self.razer.path.is_none() {
-            self.razer.path = self.find_razer_cli().or(self.defaults.razer.clone());
-        }
-        let hung = self.razer.pause.hung;
-        let Err(e) = self.razer(&fanwrite::razer(Razer::Auto), Call::HandBack) else {
-            // between two loops of one watcher the record stays: the next loop drives on, whether the state reads or not
-            if !(self.guarded && self.opt.restore_auto) {
-                self.defaults.free_razer();
-            }
-            return Ok(());
-        };
-        let full = self.razer.pause.hung == hung && self.razer(&fanwrite::razer(Razer::Manual), Call::HandBack).is_ok() && self.razer(&fanwrite::razer(Razer::Rpm(5000)), Call::HandBack).is_ok();
-        Err(format!("{e}{}", if full { "; run at 5000 rpm instead" } else { "" }))
     }
     fn find_lhm(&mut self) -> bool {
         if !["auto", "lhm"].contains(&self.backend_pref.as_str()) || self.machine.is_none() {
@@ -241,7 +205,13 @@ impl Engine {
         if self.backend_pref == "none" {
             return self.set_backend("none", "backend none: monitor-only".into());
         }
-        if (!asked && (self.find_razer() || self.find_thinkpad())) || self.find_lhm() {
+        if !asked && self.find_razer() {
+            return;
+        }
+        if !self.razer.watch.is_empty() {
+            return self.set_backend("none", self.razer.watch.clone());
+        }
+        if !asked && self.find_thinkpad() || self.find_lhm() {
             return;
         }
         self.set_backend("none", "no writable fan found: monitor-only".into());
@@ -272,13 +242,11 @@ impl Engine {
         }
         match self.fan {
             "razer" => {
-                let cli = self.razer.path.clone().unwrap_or_default();
-                self.defaults.take_razer(&cli)?;
-                if manual {
-                    self.razer(&fanwrite::razer(Razer::Manual), call)?;
+                if !self.razer_set(rpm, manual, call)? {
+                    // somebody else has it: it counts as standing still, so the next poll writes again
+                    self.fan_low = 0;
+                    return Ok(());
                 }
-                self.razer(&fanwrite::razer(Razer::Rpm(rpm)), call)?;
-                self.drove = true;
             }
             "lhm" if !self.per_header || self.opt.calibrate => {
                 self.write_legacy(rpm, false)?;
@@ -334,10 +302,7 @@ impl Engine {
     /// true while the fan is under our control at `want`
     pub fn fan_held(&mut self, want: i32) -> Result<bool, String> {
         match self.fan {
-            "razer" => {
-                let (m, r) = self.razer_state()?;
-                Ok(m && r.iter().all(|x| *x == want))
-            }
+            "razer" => self.razer_held(want),
             "lhm" if !self.per_header || self.opt.calibrate => {
                 let p = self.lhm_pct(want);
                 let m = self.machine.as_deref_mut().ok_or("no hardware")?;
@@ -405,7 +370,7 @@ impl Engine {
         if self.per_header {
             return self.hdrs.iter().filter(|h| !h.pump).filter_map(|h| h.rpm).filter(|r| *r > 0.0).reduce(f64::max).map(|r| net::rint(r) as i32);
         }
-        if let Some(r) = self.tp_rpm() {
+        if let Some(r) = self.tp_rpm().or_else(|| self.razer_rpm()) {
             return r;
         }
         let m = self.machine.as_deref_mut()?;
@@ -432,7 +397,7 @@ impl Engine {
             _ if std::env::var_os("FANCURVE_NO_HW").is_some() => Err("switched off (FANCURVE_NO_HW)".into()),
             _ if self.opt.restore_auto && think && self.defaults.names().is_empty() => Err("not needed for a ThinkPad fan".into()),
             _ if self.opt.restore_auto => if razer { Err("not needed for a razer fan".into()) } else { crate::board::open_fans(&self.here) },
-            _ => crate::board::open(!razer && !think, &self.here),
+            _ => crate::board::open(!razer && !think && self.razer.watch.is_empty(), &self.here),
         };
         match r {
             Ok(m) => {

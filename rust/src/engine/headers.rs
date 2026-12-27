@@ -446,6 +446,10 @@ impl Engine {
             self.log("headers: off on the razer backend (laptop fans: one curve, as in v1.0)");
             return;
         }
+        if !self.razer.watch.is_empty() {
+            self.log("headers: off on a Razer laptop (its fans are only watched)");
+            return;
+        }
         if self.fan == "thinkpad" || self.backend_pref == "thinkpad" {
             self.log("headers: off on the thinkpad backend (a laptop fan: one curve)");
             return;

@@ -1210,6 +1210,10 @@ impl App {
             _ => self.live.now(),
         }
     }
+    /// the fan's rpm is only the speed set: nothing reads it back
+    fn set_only(&self) -> bool {
+        self.glanced().is_none() && state::set_only(&self.live.auto, &self.live.log)
+    }
     fn fan_now(&self) -> (Option<f64>, Option<f64>, Option<f64>) {
         let n = self.now();
         (n[0], n[1], n[3])
@@ -1345,6 +1349,7 @@ impl App {
             let pc = |r: f64| net::rint(r * 100.0 / max.max(1.0));
             let more: Vec<String> = self.step().map(|l| if l == 0 { "Set by the firmware".into() } else { format!("Step {l} of 7") }).into_iter().collect();
             let cue = match (rpm, b) {
+                (Some(r), _) if self.set_only() => format!("Set, not read ({}% of max)", pc(r)),
                 // the scale of the settings is not the fan's own
                 (Some(r), _) if r > max * 1.05 => "Over the set max".into(),
                 (Some(r), _) if r >= max => "Max fan".into(),
@@ -1842,12 +1847,15 @@ impl App {
             let cn = now.map(|t| net::rint(on_curve(&curve, t) / 100.0) * 100.0).map(|v| v.clamp(lo, hi));
             hit = self.plot(ui, Plot {
                 pts: &curve, of: vec!["cpu".into()], lo: a, hi: b, ticks: (0..=((b - a) / st) as usize).map(|i| a + st * i as f64).collect(), unit: "rpm", x_title: "Hotter of CPU and GPU, averaged (°C)".into(), now,
-                set: rpm.map(|r| (r, format!("fan {} rpm", net::rint(r)))), curve_now: cn.filter(|c| Some(*c) != rpm).map(|c| (c, format!("curve {} rpm", net::g(c)))), edit: true, height: 300.0,
+                set: rpm.map(|r| (r, format!("{} {} rpm", if self.set_only() { "set" } else { "fan" }, net::rint(r)))), curve_now: cn.filter(|c| Some(*c) != rpm).map(|c| (c, format!("curve {} rpm", net::g(c)))), edit: true, height: 300.0,
             });
             let mut w = state::why(&self.live.auto, &self.live.log);
             // the curve in the file, not one still being drawn
             let c = now.filter(|_| self.form.curve == self.was.curve && self.was.curve.len() > 1).map(|t| (net::rint(on_curve(&self.was.curve, t) / 100.0) * 100.0).clamp(lo, hi));
-            if let (true, Some(r), Some(c)) = (w.is_empty(), rpm, c.filter(|c| rpm.is_some_and(|r| (r - c).abs() >= 50.0))) {
+            // where the real speed is read and one is set, the one set says whether it follows: a fan is never exactly at it
+            let own = self.live.auto.j.get("fans").items().first().and_then(|f| f.get("setRpm").num()).filter(|_| self.live.auto.fresh);
+            let r = if state::untried(&self.live.log).is_some() { None } else { own.or(rpm) };
+            if let (true, Some(r), Some(c)) = (w.is_empty(), r, c.filter(|c| r.is_some_and(|r| (r - c).abs() >= 50.0))) {
                 let trim = self.live.auto.j.get("fans").items().first().and_then(|f| f.get("trimRpm").num()).filter(|t| *t != 0.0 && self.live.auto.fresh).map(|t| format!(", learning {} rpm", net::signed(t))).unwrap_or_default();
                 w = format!("fan {} rpm, curve {} rpm{trim}", net::rint(r), net::g(c));
             }
@@ -1941,6 +1949,9 @@ impl App {
         }
         if let Some(r) = self.glanced().filter(|r| !r.note.is_empty()) {
             ui.add(Label::new(self.tint(&r.note, l.dim, 14.0)).wrap());
+        }
+        if let Some(t) = state::untried(&self.live.log) {
+            ui.add(Label::new(RichText::new(t).color(l.text).size(14.0)).wrap());
         }
         ui.add_space(4.0);
         self.health(ui);
@@ -2848,7 +2859,7 @@ impl App {
                 }
             });
         });
-        let d = self.dim("The CPU temp, the board's fan headers and a ThinkPad's fan are read through PawnIO, a signed driver (https://pawnio.eu). Without it the fans follow the GPU temp only and no board header and no ThinkPad fan is set.");
+        let d = self.dim("The CPU temp, the board's fan headers and a ThinkPad's fan are read through PawnIO, a signed driver (https://pawnio.eu). Without it the fans follow the GPU temp only and no board header and no ThinkPad fan is set. The fan of a Razer laptop needs no driver and no other program.");
         group(&look, ui, "Sensor driver", d, |ui| {
             let l = &self.live.log;
             for t in [l.backend_line(), l.source_line()] {
@@ -3785,6 +3796,21 @@ mod tests {
         p.frame(vec![]);
         p.frame(vec![]);
         assert!(p.has("The fan task is off, so these are old") && p.has("CPU 60.0"));
+    }
+    #[test]
+    fn a_razer_laptop_never_shows_the_speed_set_as_a_reading() {
+        let log = |b: &str| format!("2026-01-05 08:00:00 fan backend: {b}\n");
+        let auto = |mode: &str, m: &str| format!(r#"{{"at":"{}","fans":[{{"name":"fan","mode":"{mode}"{}}}],"now":{{"cpu":60,"avg":60,"rpm":2900{m}}}}}"#, win::now().iso(), if m.contains("true") && mode == "razer" { ",\"setRpm\":3000" } else { "" });
+        let page = |b: &str, mode: &str, m: &str| Page::new("razer", CFG, &[("fan-curve.log", &log(b)), ("fan-auto.json", &auto(mode, m))]);
+        let p = page("razer (direct, Razer Blade 17 (2022), USB id 028b)", "razer", r#","measured":true"#);
+        assert!(p.has("Fan 2900 rpm, Low, 58% of max") && !p.has("Set, not read") && !p.has("not on the curve"), "{:?}", p.nodes.iter().map(|n| &n.0).collect::<Vec<_>>());
+        drop(p);
+        let p = page("razer (razer-cli answered (x))", "razer", r#","measured":false"#);
+        assert!(p.has("Fan 2900 rpm, Set, not read (58% of max)"), "{:?}", p.nodes.iter().map(|n| &n.0).collect::<Vec<_>>());
+        drop(p);
+        // one nobody tried: its speed, and one plain line about what to do
+        let p = page("none (this Razer laptop (USB id 0270) is new to this app: its fan speed is shown, no fan is set. To let it)", "none", r#","measured":true"#);
+        assert!(p.has("Fan 2900 rpm, Low") && p.has("This Razer laptop (USB id 0270) is new") && !p.has("not on the curve"), "{:?}", p.nodes.iter().map(|n| &n.0).collect::<Vec<_>>());
     }
     #[test]
     fn a_line_too_long_for_its_card_says_less() {

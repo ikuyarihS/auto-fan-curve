@@ -1,0 +1,520 @@
+//! The fan of a Razer laptop: which way it is driven, set, read and handed back. The program's own way (`crate::razer`) comes
+//! first; razer-cli is there for a laptop where that one finds no device or gets no answer at the start. One run has one way.
+//! Only a hand-back may take the other one, after the first has ended: a fan must never be left where it is.
+
+use super::sensors::{hung_wait, paused, Call, Pause};
+use super::*;
+use crate::fanwrite::{blade, blade_back, Defaults, Razer};
+use crate::razer::{self, Blade, Fail};
+use std::sync::Arc;
+
+#[derive(Clone, Copy, PartialEq, Debug, Default)]
+pub enum Via {
+    /// not settled: the hand-back of an earlier run picks what works
+    #[default]
+    Open,
+    Direct,
+    Cli,
+}
+/// a fan that is gone is quick to ask for, so the pause stays short: it may be back any moment
+const GONE_SEC: f64 = 10.0;
+/// a call that hangs at the start gets this long to come back before the way is chosen without it
+const HANG_MS: u64 = 3000;
+/// and this long before a hand-back goes on to razer-cli. With razer-cli's own limit (10 s) that stays inside the 30 s a
+/// hand-back program has
+pub(super) const BACK_MS: u64 = 8000;
+/// so many lines about a fan that is taken back, in so many seconds
+const TAKE_LINES: usize = 3;
+const TAKE_SEC: f64 = 600.0;
+/// after so many speeds in a row that the laptop did not take, its own automatic has the fan, for so many seconds
+const NO_SPEED: u32 = 3;
+const REST_SEC: f64 = 30.0;
+
+#[derive(Default)]
+pub struct RazerFan {
+    /// razer-cli, when there is one
+    pub(super) path: Option<String>,
+    pub(super) pause: Pause,
+    pub(super) cli_pause: Pause,
+    /// the last start of razer-cli ran to its end and said no; one that hung or was not even started says nothing
+    pub(super) cli_no: bool,
+    pub(super) via: Via,
+    /// taken without an answer at the start: every question comes before the first write
+    unproven: bool,
+    /// a call of ours hung at the start, so razer-cli could not be tried: the way is chosen when the call has come back
+    open_choice: bool,
+    blade: Option<Arc<Blade>>,
+    /// this PC is no Razer laptop: not looked for again
+    none: bool,
+    /// a model nobody tried yet, only watched: the line that says so
+    pub(super) watch: String,
+    /// the last write did not stay: somebody else has the fan
+    pub(super) lost: bool,
+    /// when a line about a fan taken back was written
+    takes: Vec<T>,
+    hushed: bool,
+    /// the last check of the fan's state got no answer
+    blind: bool,
+    /// speeds in a row that a laptop which answers did not take
+    no_speed: u32,
+    /// until then the laptop's own automatic has the fan
+    rests: Option<T>,
+    /// the real speed of both zones in this poll
+    real: Option<[i32; 2]>,
+    read: bool,
+    /// when the log said that it does not read
+    unread_at: Option<T>,
+    /// how the lines began that the log has already: a reason in them may change with every look
+    said: Vec<String>,
+}
+impl RazerFan {
+    /// a call of ours was given up and is still in the driver
+    pub(super) fn hangs(&self) -> bool {
+        self.blade.as_ref().is_some_and(|b| b.stuck())
+    }
+    /// waits `ms` at most until none is; false = it still hangs
+    pub(super) fn rest(&self, ms: u64) -> bool {
+        self.blade.as_ref().is_none_or(|b| b.rest(ms))
+    }
+}
+
+impl Engine {
+    fn razer_say(&mut self, t: String) {
+        let k: String = t.chars().take(40).collect();
+        if !self.razer.said.contains(&k) {
+            self.log(&t);
+            self.razer.said.push(k);
+        }
+    }
+    /// razerVia of the config: "auto", "direct" or "cli"
+    fn razer_via(&mut self) -> &'static str {
+        match self.cfg.get("razerVia").text().trim().to_lowercase().as_str() {
+            "" | "auto" => "auto",
+            "direct" => "direct",
+            "cli" => "cli",
+            x => {
+                self.razer_say(format!("config: razerVia '{x}' unknown (auto, direct or cli), using auto"));
+                "auto"
+            }
+        }
+    }
+    fn razer_pid(&self) -> Option<u16> {
+        let p = self.cfg.get("pid");
+        if p.truthy() { razer::pid_of(&p.text()) } else { None }
+    }
+    /// the laptop's fan device, also while it does not answer; None = this PC is no Razer laptop
+    fn blade(&mut self) -> Option<Arc<Blade>> {
+        if self.razer.blade.is_none() && !self.razer.none {
+            match razer::open(self.razer_pid()) {
+                None => self.razer.none = true,
+                Some(Ok(b)) => self.razer.blade = Some(Arc::new(b)),
+                Some(Err(e)) => self.razer_say(format!("fan: the Razer fan device cannot be asked: {e}")),
+            }
+        }
+        self.razer.blade.clone()
+    }
+    /// a call the program's own way, with the rules of every call: in the pause after a missing answer only a hand-back and a
+    /// write that makes the fan faster go out
+    fn direct<R>(&mut self, call: Call, f: impl FnOnce(&Blade, &mut Defaults, &str) -> Result<R, Fail>) -> Result<R, String> {
+        let waits = paused(self.razer.pause.next);
+        if let Some(n) = self.razer.pause.next.filter(|_| waits && call == Call::Normal) {
+            return Err(format!("the Razer fan device did not answer ({} time(s) in a row): next try at {}", self.razer.pause.hung, win::now().plus(n.since(win::steady())).hms()));
+        }
+        let b = self.blade().ok_or("this PC is no Razer laptop")?;
+        let cli = self.razer.path.clone().unwrap_or_default();
+        let r = f(&b, &mut self.defaults, &cli);
+        win::beat();
+        let e = match r {
+            Ok(r) => {
+                self.razer.pause = Pause::default();
+                return Ok(r);
+            }
+            Err(Fail::Refused(e)) => {
+                self.razer.pause = Pause::default();
+                return Err(e);
+            }
+            Err(e) => e,
+        };
+        self.safety_hung |= call == Call::Faster;
+        if waits {
+            return Err(format!("{e}{}", if call == Call::Faster { "; a faster fan does not wait: tried again at the next poll" } else { "" }));
+        }
+        self.razer.pause.hung += 1;
+        let w = hung_wait(self.razer.pause.hung).min(if matches!(e, Fail::Gone(_)) { GONE_SEC } else { f64::MAX });
+        self.razer.pause.next = Some(win::steady().plus(w));
+        Err(format!("{e}; next try in {} s", net::n(w, 0)))
+    }
+    /// does it answer every question? A few tries: right after a start or a sleep it may be busy
+    fn look(&mut self, b: &Blade) -> Result<(), Fail> {
+        let mut r = b.answers();
+        for _ in 0..2 {
+            if matches!(r, Err(Fail::Gone(_) | Fail::Slow(_))) {
+                std::thread::sleep(std::time::Duration::from_millis(150));
+                r = b.answers();
+            }
+        }
+        r
+    }
+    /// a model nobody tried is driven only when the config names the backend
+    fn may_drive(&self, b: &Blade) -> bool {
+        self.backend_pref == "razer" || b.known()
+    }
+    /// this laptop's model when it is off the list and the config does not name the backend: nobody drives it, whichever way.
+    /// The device says it, also one that answers nothing now, else the config
+    fn unlisted(&self, b: Option<&Blade>) -> Option<u16> {
+        b.and_then(|b| b.pid()).or(self.razer_pid()).filter(|p| self.backend_pref != "razer" && razer::model(*p).is_none())
+    }
+    /// razerVia cli: the device is not asked anything
+    fn cli_only(&self) -> bool {
+        self.cfg.get("razerVia").text().trim().eq_ignore_ascii_case("cli")
+    }
+    fn untried(pid: u16, read: bool) -> String {
+        format!("this Razer laptop (USB id {pid:04x}) is new to this app: {}no fan is set. To let the fan follow your curve, put \"backend\": \"razer\" into fan-curve.json and turn fan control off and on", if read { "its fan speed is shown, " } else { "" })
+    }
+    pub(super) fn find_razer(&mut self) -> bool {
+        self.razer.watch.clear();
+        if !["auto", "razer"].contains(&self.backend_pref.as_str()) {
+            return false;
+        }
+        let via = self.razer_via();
+        self.razer.path = self.find_razer_cli();
+        // configured, or on record as driven by this program: no read decides whether the fan is ours
+        let ours = self.backend_pref == "razer" || self.cfg.get("pid").truthy();
+        let driven = self.defaults.razer.is_some();
+        if self.opt.restore_auto && driven {
+            // on record is enough: the hand-back finds the way that works, and has its time for itself
+            self.set_backend("razer", "to be handed back".into());
+            return true;
+        }
+        let dev = self.blade();
+        if let Some(d) = dev.as_ref().filter(|_| via == "cli" && self.backend_pref != "razer" && self.razer_pid().is_none()) {
+            // which model it is, nothing more, and only where the config does not say it
+            let _ = d.find();
+        }
+        let b = dev.clone().filter(|_| via != "cli");
+        let (mut why, mut refused) = (String::new(), false);
+        if let Some(b) = &b {
+            // one that came back late once gets longer, or a device that is always late would keep razer-cli out for good
+            let ms = if self.razer.open_choice { BACK_MS } else { HANG_MS };
+            let mut r = self.look(b);
+            if r.is_err() && b.stuck() && b.rest(ms) {
+                // it was only slow: once more, and nothing of ours is under way after it
+                r = self.look(b);
+                b.rest(ms);
+            }
+            match r {
+                Ok(_) if self.may_drive(b) => {
+                    (self.razer.via, self.razer.pause, self.razer.unproven) = (Via::Direct, Pause::default(), false);
+                    self.razer.said.clear();
+                    self.set_backend("razer", format!("direct, {}", b.name()));
+                    return true;
+                }
+                Ok(_) => {}
+                Err(e) => (why, refused) = (e.to_string(), matches!(e, Fail::Refused(_))),
+            }
+        }
+        // nothing happens to a model off the list, by razer-cli neither; what an earlier run drove is handed back (above, setup)
+        if let Some(p) = self.unlisted(dev.as_deref()) {
+            if dev.is_some() {
+                self.razer.watch = Self::untried(p, b.is_some() && why.is_empty());
+                return false;
+            }
+            if !self.opt.restore_auto {
+                if self.razer.path.is_some() {
+                    self.razer_say(format!("fan: razer-cli is not used: USB id {p:04x} (pid in the config) is a model nobody tried yet. To drive it put \"backend\": \"razer\" into fan-curve.json"));
+                }
+                return false;
+            }
+        }
+        if self.opt.restore_auto && ours {
+            self.set_backend("razer", "to be handed back".into());
+            return true;
+        }
+        let hangs = b.is_some() && self.razer.hangs();
+        self.razer.open_choice = hangs && via != "direct" && self.razer.path.is_some();
+        if self.razer.open_choice {
+            self.razer_say("fan: a call to the laptop's fan device hangs in its driver: razer-cli is not started beside it. Looked at again when the call has come back".into());
+        }
+        if let Some(p) = self.razer.path.clone().filter(|_| via != "direct" && !hangs) {
+            if !why.is_empty() {
+                self.razer_say(format!("fan: the laptop's fan device cannot be used directly ({why}): razer-cli is tried"));
+            }
+            let w = match self.cli_state() {
+                Ok(_) => Some(format!("razer-cli answered ({p})")),
+                // on a Razer laptop the device is asked again by itself, which needs no other program
+                Err(e) if b.is_none() && ours => Some(format!("razer-cli configured, first read failed: {e}")),
+                Err(e) if b.is_none() && driven => Some(format!("razer-cli drove this fan before, first read failed: {e}")),
+                Err(e) => {
+                    self.razer_say(format!("fan: razer-cli found but did not answer: {e}"));
+                    None
+                }
+            };
+            if let Some(w) = w {
+                (self.razer.via, self.razer.unproven) = (Via::Cli, false);
+                self.set_backend("razer", w);
+                return true;
+            }
+        }
+        let Some(b) = b else { return false };
+        // one that says no to a question is not driven; one that says nothing yet has to answer them all first
+        if !refused && (ours || driven) && (self.may_drive(&b) || driven || self.razer_pid().is_some_and(|p| razer::model(p).is_some())) {
+            self.razer.unproven = true;
+            (self.razer.via, self.razer.pause) = (Via::Direct, Pause::default());
+            self.set_backend("razer", format!("direct, first read failed: {why}"));
+            return true;
+        }
+        self.razer_say(format!("fan: the laptop's fan device does not answer every question: {why}: no fan is set"));
+        false
+    }
+    /// a Razer laptop that is not driven now: asked for soon again
+    pub(super) fn razer_near(&self) -> bool {
+        self.razer.hangs() || self.razer.blade.is_some() && !self.cli_only() && self.razer.watch.is_empty()
+    }
+    /// not driven any more: handed back first, when it is on record
+    fn razer_leave(&mut self, no: String) -> Result<bool, String> {
+        if self.defaults.razer.is_some() {
+            self.razer_back()?;
+        }
+        (self.razer.unproven, self.razer.open_choice) = (false, false);
+        self.log(&format!("fan backend: none ({no})"));
+        self.set_backend("none", no.clone());
+        if self.opt.calibrate { Err(no) } else { Ok(true) }
+    }
+    /// false = written, but somebody has the fan back already: said once, tried again at every poll
+    pub(super) fn razer_set(&mut self, rpm: i32, manual: bool, call: Call) -> Result<bool, String> {
+        if self.razer.via == Via::Open {
+            // -RestoreAuto with onExit "fallback": the way that hands the fan back is the way to set its last speed
+            self.razer_back()?;
+            if self.fan != "razer" {
+                return Ok(true);
+            }
+        }
+        if self.razer.open_choice && !self.razer.hangs() {
+            // nothing was written yet by either way: the start's choice, now that the call has come back
+            if !self.find_razer() {
+                self.razer.open_choice = true;
+                let w = self.razer.watch.clone();
+                return self.razer_leave(if w.is_empty() { "the laptop's fan device does not answer every question".into() } else { w });
+            }
+            if !self.razer.open_choice {
+                self.log(&format!("fan backend: {} ({})", self.fan, self.fan_why));
+            }
+        }
+        if self.razer.via != Via::Direct {
+            let cli = self.razer.path.clone().unwrap_or_default();
+            self.defaults.take_razer(&cli)?;
+            if manual {
+                self.razer(&fanwrite::razer(Razer::Manual), call)?;
+            }
+            self.razer(&fanwrite::razer(Razer::Rpm(rpm)), call)?;
+            self.drove = true;
+            return Ok(true);
+        }
+        if self.razer.unproven {
+            let said = self.direct(call, |b, _, _| match b.answers() {
+                Err(Fail::Refused(e)) => Ok(Err(e)),
+                r => r.map(Ok),
+            })?;
+            let new = self.blade().and_then(|b| self.unlisted(Some(&b)));
+            let no = match (new, said) {
+                (Some(p), s) => {
+                    self.razer.watch = Self::untried(p, s.is_ok());
+                    self.razer.watch.clone()
+                }
+                (None, Err(e)) => format!("the laptop's fan device does not answer every question: {e}"),
+                (None, Ok(_)) => String::new(),
+            };
+            if !no.is_empty() {
+                return self.razer_leave(no);
+            }
+            (self.razer.unproven, self.razer.open_choice) = (false, false);
+        }
+        if self.razer_rests() && !self.opt.calibrate {
+            self.razer.lost = true;
+            return Ok(false);
+        }
+        let tried = call != Call::Normal || !paused(self.razer.pause.next);
+        let took = match self.direct(call, |b, d, cli| blade(b, rpm, d, cli)) {
+            Err(e) if tried => return self.razer_no_speed(e),
+            r => r?,
+        };
+        (self.razer.no_speed, self.razer.rests) = (0, None);
+        self.razer.lost = !took;
+        if took {
+            self.drove = true;
+        } else if self.opt.calibrate {
+            return Err("the Razer fan did not take the speed: another program or the laptop has it".into());
+        } else {
+            self.razer_say("fan: the Razer fan did not take its speed: another program (Razer Synapse?) or the laptop has it back at once. It is tried again at every poll".into());
+        }
+        Ok(took)
+    }
+    /// the laptop's own automatic has the fan for a while, as it took no speed
+    pub(super) fn razer_rests(&self) -> bool {
+        self.fan == "razer" && self.razer.rests.is_some_and(|t| self.steady().since(t) < 0.0)
+    }
+    /// A speed was not set. A laptop that answers and still takes none, again and again, gets its fan back: in manual it would
+    /// stay at an old speed, however hot it gets. One that gives no answer at all is only asked again
+    fn razer_no_speed(&mut self, e: String) -> Result<bool, String> {
+        let Some(b) = self.razer.blade.clone().filter(|b| !b.stuck() && b.modes().is_ok()) else { return Err(e) };
+        self.razer.no_speed += 1;
+        if self.razer.no_speed < NO_SPEED || self.opt.calibrate {
+            return Err(e);
+        }
+        match blade_back(&b, win::beat) {
+            Ok(_) => {
+                self.razer.rests = Some(self.steady().plus(REST_SEC));
+                self.razer.lost = true;
+                self.razer_say(format!("fan: WARNING: the laptop takes no speed ({e}): its own automatic has the fan. A speed is tried again every {REST_SEC} s"));
+                Ok(false)
+            }
+            Err(x) => Err(format!("{e}; and it does not go back to automatic: {x}")),
+        }
+    }
+    /// (is it in manual mode at `want` in both zones?)
+    pub(super) fn razer_held(&mut self, want: i32) -> Result<bool, String> {
+        if self.razer.via == Via::Direct {
+            if self.razer_rests() {
+                return Ok(true);
+            }
+            let r = self.direct(Call::Normal, |b, _, _| b.holds(want));
+            self.razer.blind = r.is_err();
+            return r;
+        }
+        let (m, r) = self.cli_state()?;
+        Ok(m && r.iter().all(|x| *x == want))
+    }
+    /// Another program takes the fan back again and again: it is set again each time, and the log says so a few times only.
+    /// true = no line this time
+    pub(super) fn razer_hush(&mut self) -> bool {
+        if self.fan != "razer" {
+            return false;
+        }
+        let now = self.steady();
+        self.razer.takes.retain(|t| now.since(*t) < TAKE_SEC);
+        if self.razer.takes.len() < TAKE_LINES {
+            self.razer.takes.push(now);
+            self.razer.hushed = false;
+            return false;
+        }
+        if !self.razer.hushed {
+            self.razer.hushed = true;
+            let w = if self.razer.blind { "the state of the fan does not read" } else { "another program keeps taking the fan back" };
+            self.log(&format!("fan: {w}: it is set again each time, the log says so {TAKE_LINES} times in 10 min at most"));
+        }
+        true
+    }
+
+    // ---- the real speed ----
+    /// this laptop's speed is read here, not only set
+    pub(super) fn razer_reads(&self) -> bool {
+        match self.fan {
+            "razer" => self.razer.via == Via::Direct,
+            "none" => self.razer.blade.is_some() && !self.cli_only(),
+            _ => false,
+        }
+    }
+    /// Some(the faster of the two fans, when it reads) on a Razer laptop. With "backend" none it is shown as well
+    pub(super) fn razer_rpm(&mut self) -> Option<Option<i32>> {
+        if self.fan == "none" && !self.sim && self.backend_pref == "none" && self.razer_via() != "cli" {
+            self.blade();
+        }
+        if !self.razer_reads() {
+            return None;
+        }
+        let r = self.direct(Call::Normal, |b, _, _| b.real());
+        if let Err(e) = &r {
+            // with what comes next for it; one that comes and goes fills no log
+            let now = self.steady();
+            if self.razer.unread_at.is_none_or(|t| now.since(t) >= TAKE_SEC) {
+                self.razer.unread_at = Some(now);
+                self.log(&format!("fan: the real speed is not read now: {e}"));
+            }
+        }
+        self.razer.real = r.ok();
+        self.razer.read |= self.razer.real.is_some();
+        Some(self.razer.real.map(|r| r[0].max(r[1])))
+    }
+    /// for the check of a fan that got slower: the slower of the two, while the speed set is the one they have
+    pub(super) fn razer_lap(&self) -> Option<health::Lap> {
+        if self.fan != "razer" || self.razer.lost || self.razer.read && self.razer.real.is_none() {
+            return None;
+        }
+        // one that stands still beside one that turns is the worst case, not a missing reading
+        let read = self.razer.real.map(|r| if r[0].max(r[1]) > 0 { r[0].min(r[1]).max(1) } else { 0 });
+        Some(health::Lap { cmd: self.current as f64, read: read.map(f64::from), min: self.min_rpm as f64, max: self.max_rpm as f64 })
+    }
+
+    // ---- the hand-back ----
+    /// The razer fan back to its own auto mode, by the way this run has or else by whichever works; one that does not go back
+    /// runs as fast as it can
+    pub fn razer_back(&mut self) -> Result<(), String> {
+        if self.razer.path.is_none() {
+            self.razer.path = self.find_razer_cli();
+        }
+        let first = match self.razer.via {
+            Via::Direct => true,
+            Via::Cli => false,
+            Via::Open => self.razer_via() != "cli",
+        };
+        // `full`: the way that answers and says no
+        let (mut why, mut full) = (vec![], None);
+        for direct in [first, !first] {
+            let r = if direct {
+                let Some(b) = self.blade() else { continue };
+                if self.defaults.razer.is_none() && b.find().is_ok() && !self.may_drive(&b) {
+                    // not driven by us and never tried: not ours to change, by razer-cli neither
+                    return Ok(());
+                }
+                let r = blade_back(&b, win::beat);
+                if matches!(r, Err(Fail::Refused(_))) {
+                    full = Some(true);
+                }
+                r.map_err(|e| e.to_string())
+            } else {
+                if self.razer.path.is_none() {
+                    continue;
+                }
+                let r = self.razer(&fanwrite::razer(Razer::Auto), Call::HandBack).map(|_| ());
+                if self.razer.cli_no {
+                    full = full.or(Some(false));
+                }
+                r
+            };
+            match r {
+                Ok(_) => {
+                    // between two loops of one watcher the record stays: the next loop drives on, whether the state reads or not
+                    if !(self.guarded && self.opt.restore_auto) {
+                        self.defaults.free_razer();
+                    }
+                    self.razer.via = if direct { Via::Direct } else { Via::Cli };
+                    if self.opt.restore_auto {
+                        // a model off the list gets no last speed (onExit) either
+                        let b = self.blade().inspect(|b| drop(b.find()));
+                        if let Some(p) = self.unlisted(b.as_deref()) {
+                            self.set_backend("none", Self::untried(p, false));
+                        }
+                    }
+                    return Ok(());
+                }
+                Err(e) => why.push(e),
+            }
+            // a laptop that says no says it to both. Any other failure: the next way, which waits for this one's end itself
+            if full == Some(true) {
+                break;
+            }
+        }
+        if why.is_empty() {
+            return Err("no way to the Razer fan: neither its device nor razer-cli was found".into());
+        }
+        let ran = match full {
+            Some(true) => {
+                let cli = self.razer.path.clone().unwrap_or_default();
+                self.blade().is_some_and(|b| blade(&b, razer::RPM_MAX, &mut self.defaults, &cli) == Ok(true))
+            }
+            Some(false) => self.razer(&fanwrite::razer(Razer::Manual), Call::HandBack).is_ok() && self.razer(&fanwrite::razer(Razer::Rpm(razer::RPM_MAX)), Call::HandBack).is_ok(),
+            None => false,
+        };
+        Err(format!("{}{}", why.join("; "), if ran { "; run at 5000 rpm instead" } else { "" }))
+    }
+}

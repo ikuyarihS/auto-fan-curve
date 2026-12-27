@@ -32,11 +32,12 @@ Usage: fan-curve.exe [switches]   (the same switches as fan-curve.ps1)
   -SimHeaders <json>     test mode: mocked board fan headers and temps per poll
   -SimLoad <json>        test mode: per poll "load" (processes, gpuLoad) and "control" edits of fan-control.json
   -ListProfiles          print the profiles, the auto rules, the hard ceiling and the learning switch as JSON
+  -RazerInfo             a Razer laptop: the fan device, its modes, the speeds set and real, the time per answer; reads only
   -Help                  this list
 Config keys: app/README.md, section "Driving it from Claude Code / scripts". Per-header control: HOW-TO-TUNE.md."#;
 
-const SWITCHES: [&str; 16] = [
-    "Once", "DryRun", "Config", "AmbientOnce", "SimTemps", "SimStepSec", "SimAmbientC", "Generate", "Calibrate", "RestoreAuto", "Help", "SimHeaders", "ListProfiles", "SimLoad", "Shadow", "Worker",
+const SWITCHES: [&str; 17] = [
+    "Once", "DryRun", "Config", "AmbientOnce", "SimTemps", "SimStepSec", "SimAmbientC", "Generate", "Calibrate", "RestoreAuto", "Help", "SimHeaders", "ListProfiles", "SimLoad", "Shadow", "RazerInfo", "Worker",
 ];
 
 fn args() -> Result<(Opt, bool, String), String> {
@@ -45,7 +46,7 @@ fn args() -> Result<(Opt, bool, String), String> {
     let mut a = std::env::args().skip(1);
     while let Some(x) = a.next() {
         let Some(n) = x.strip_prefix("--").or_else(|| x.strip_prefix('-')).or_else(|| (x == "/?").then_some("Help")) else { return Err(format!("unknown argument {x} (-Help lists the switches)")) };
-        // as PowerShell reads them: any case, a short form that fits one switch only
+        // as PowerShell reads them: any case, a short form that fits one switch only (the last two have none)
         let hit: Vec<&str> = SWITCHES.iter().copied().filter(|s| s.eq_ignore_ascii_case(n)).collect();
         let hit = if hit.is_empty() && !n.is_empty() { SWITCHES[..15].iter().copied().filter(|s| s.to_lowercase().starts_with(&n.to_lowercase())).collect() } else { hit };
         let [s] = hit[..] else { return Err(format!("unknown switch {x} (-Help lists them)")) };
@@ -60,6 +61,7 @@ fn args() -> Result<(Opt, bool, String), String> {
             "RestoreAuto" => o.restore_auto = true,
             "ListProfiles" => o.list_profiles = true,
             "Help" => help = true,
+            "RazerInfo" => std::process::exit(afc::razer::info()),
             "Config" => {
                 let v = val()?;
                 o.has_config = !v.is_empty();

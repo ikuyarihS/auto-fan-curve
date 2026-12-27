@@ -4,10 +4,11 @@ The fan task, the tray and the window as two small programs. No .NET, no browser
 They read and write the same files as 1.x (`fan-curve.json`, `fan-control.json`, `fan-status.json`, `fan-auto.json`,
 `fan-learn.json`, `fan-health.json`, `hardware.json`, the logs), so settings and everything learned carry over, and you
 can go back at any time. Since 2.0.6 `fan-auto.json` has one key more, `now`: `cpu`, `gpu`, `avg` (what the curve goes
-by), `rpm` and `why` (the reason why the fan is not on the curve, or "") of the last poll. The window of a laptop shows it.
+by), `rpm` and `why` (the reason why the fan is not on the curve, or "") of the last poll. The window of a laptop shows it. On a
+Razer laptop `measured` stands beside it: false = through `razer-cli`, where `rpm` is the speed set and nobody read it.
 
 **A preview.** The normal releases still hold `fan-curve.ps1` and the WPF app; this one is a pre-release of its own
-(tag `rust-v2.1.3`), and 1.x does not offer it as an update; 2.x looks for the newest of all releases, pre-releases too. The part that talks to real hardware (`src/board.rs`) has
+(tag `rust-v2.2.0`), and 1.x does not offer it as an update; 2.x looks for the newest of all releases, pre-releases too. The part that talks to real hardware (`src/board.rs`) has
 driven the fans of one real PC only (Gigabyte, ITE IT8689E, Ryzen 7 7800X3D, RTX 5070): start with the shadow mode below.
 
 | Program | Replaces | What runs |
@@ -17,16 +18,53 @@ driven the fans of one real PC only (Gigabyte, ITE IT8689E, Ryzen 7 7800X3D, RTX
 
 ## What is supported
 
-- Fan headers: boards with an ITE Super I/O chip (most Gigabyte boards, some ASRock, MSI and Biostar), Razer laptops
-  through `razer-cli`, Lenovo ThinkPads through their embedded controller (below). On the few models with two fans the first one follows the curve, the other stays with the firmware. Models whose fan works another way (L13 Yoga, X13 Yoga, L380, L390, L480, 11e Gen 5, E330, L440, L540, X1 Tablet Gen 2, X9 Gen 1) are recognised and left to the firmware. Boards with a Nuvoton,
-  Fintek or another embedded controller chip are not supported yet: stay on 1.x there.
+| Hardware | The fans | What the fans need besides this program |
+|---|---|---|
+| Boards with an ITE Super I/O chip (most Gigabyte boards, some ASRock, MSI and Biostar) | every fan header by its own curve | the PawnIO driver |
+| Razer laptops: Blade 14 (2023), Blade 15 (2022), Blade 16 (2023, 2024, 2025), Blade 17 (2022) | both fans by one curve ([below](#razer-laptops)) | nothing |
+| Other Razer laptops | the speed is shown; driven only when the config says so | nothing |
+| Lenovo ThinkPads | the first fan, in 7 steps ([below](#thinkpads)) | the PawnIO driver |
+| Boards with a Nuvoton, Fintek or another embedded controller chip | not supported yet: stay on 1.x there | |
+| Laptops of other makers (Asus, Dell, HP, MSI, Acer, other Lenovos) | not supported: temperatures are shown, nothing is written | |
+
+- Why nothing is written on other laptops: each maker has its own hidden way to the fan, and it differs from model to model.
+  A wrong byte there can stop a fan or change the charging of the battery. So a laptop comes on the list only when its way is
+  known, and until then its own firmware keeps the fan. Of the Razer models on it the Blade 17 (2022) is the one this app is
+  tried on; the others are the ones razer-cli drives by the same commands.
 - Temps: AMD Ryzen and Intel Core CPUs, the board's sensors, NVIDIA and AMD GPUs. Intel GPUs are not read.
 - `throttlestop`, `hwinfo` and `lhm` as `cpuSource` work as in 1.x; `lhm` means the CPU's own sensor.
 
-It needs the PawnIO driver (the same as 1.x) and its modules in the folder `pawnio` next to `fan-curve.exe`:
+For the CPU temperature, board fan headers and ThinkPads it needs the PawnIO driver (the same as 1.x; the app installs it on a click) and its modules in the folder `pawnio` next to `fan-curve.exe`:
 `LpcIO.bin`, `AMDFamily17.bin` (AMD) or `IntelMSR.bin` (Intel), `IsaBridgeEc.bin` (some Gigabyte boards), `LpcACPIEC.bin`
 (ThinkPads, from PawnIO.Modules 0.2.12). The release zip holds them; all but the last are the ones 1.x runs. For a build of your own take them from that zip or from the
 [PawnIO.Modules releases](https://github.com/namazso/PawnIO.Modules/releases) (LGPL 2.1); they are not in this repo.
+
+### Razer laptops
+
+The program talks to the fan device of the laptop itself. No `razer-cli`, no Razer Synapse and no driver is needed; Synapse may
+be installed.
+
+A laptop can have a limit of its own below the speed that is set. The Blade 17 (2022) takes 5000 rpm and says so, but in its
+Balanced power mode its fans stop at 3700 rpm, with razer-cli too. They also need up to a minute for a big change. The window
+and the log show the speed the fans really have.
+
+- It drives the fans by itself when Windows says that the PC is a Razer laptop (maker Razer, SKU RZ09...), the model is one of
+  those in the table, and the device answers every question for both fans.
+- Another Razer laptop that answers shows its fan speed and is left alone; the app says so in one line. Put
+  `"backend": "razer"` into `fan-curve.json` to have it driven too. A Razer mouse or keyboard is never asked or written.
+- The speed is 2000 to 5000 rpm, the same for both fans. The window, the log (`fan=`), `fan-auto.json` and Paceline have the
+  speed the fan really has (the faster of the two), and the warning about a fan that gets slower works on it.
+- The power mode of the laptop (balanced, performance, silent ...) stays as it is: it is read and written back unchanged, as
+  the device takes it together with the fan mode. Nothing else is written.
+- When another program (Synapse) puts the fan back to automatic it is set again at the next check, every time; the log says so
+  three times in 10 minutes at most.
+- `fan-curve.exe -RazerInfo` shows the device, its modes, the speeds set and real and how long each answer takes. It writes
+  nothing and may run beside the fan task.
+- One that says no to a question (its real speed, for example) is not driven either; it is asked again now and then.
+- On the models in the table, and with `"backend": "razer"` on the others, `razer-cli` is still used where the own way finds no device or gets no answer at the start, when there is a `razer-cli.exe`
+  (`razerCli` in the config, beside the program, on PATH). A run keeps the way it began with. `"razerVia"` in the config forces
+  one: `"direct"`, `"cli"`, or `"auto"` (the default). An old config with `razerCli` and `pid` needs no change. Through
+  `razer-cli` no real speed is read; the window then says "Set, not read".
 
 ### ThinkPads
 
@@ -40,6 +78,9 @@ It needs the PawnIO driver (the same as 1.x) and its modules in the folder `pawn
   (an X1 Carbon Gen 11; steps 1 to 7, each at least 100 rpm over the one before) with `minRpm` 3300 and `maxRpm` 7600. The
   slowest step that reaches the speed asked for is set, to the nearest 100 rpm (5400 gets the 5370 step). Read them off the window, one step at a time. `minRpm`, `maxRpm`
   and the curve go up to 8000 on a ThinkPad, to 5000 on a Razer laptop.
+- On the few models with two fans the first one follows the curve, the other stays with the firmware. Models whose fan works
+  another way (L13 Yoga, X13 Yoga, L380, L390, L480, 11e Gen 5, E330, L440, L540, X1 Tablet Gen 2, X9 Gen 1) are recognised and
+  left to the firmware.
 - The fan goes back to the ThinkPad's own firmware on a stop, a crash or a hang, before a sleep, a sign-out and a shutdown,
   and also at the hard ceiling and when no temperature can be read: the firmware has sensors of its own, and on some models
   it runs the fan faster than step 7. The hand-back is read back and tried again; the log says WARNING when it does not take.
@@ -99,6 +140,8 @@ Back to 1.x: turn off, exit, run `install-task.ps1` in an admin PowerShell, star
 `src/fanwrite.rs` is the only module that can write a fan. It writes board fan headers only: never a GPU fan, never a
 pump (unless you set `pumpFixedPct`, and then never under 60%), and only the names in `lhmControls` when that list is set.
 On a ThinkPad it writes one fan register only, with a step from 1 to 7 or the value that gives the fan back to the firmware.
+On a Razer laptop it writes two commands only: who runs the fan (with the power mode the laptop is in) and a speed from 2000
+to 5000 rpm.
 
 | What goes wrong | What happens |
 |---|---|
@@ -106,7 +149,7 @@ On a ThinkPad it writes one fan register only, with a step from 1 to 7 or the va
 | the control loop hangs | after 10 s without a sign of life it is ended, then as above. The hand-back is a short program of its own with a time limit and reads no sensor, so a driver that hangs does not hold it up. `-Calibrate` is guarded the same way |
 | the watcher is ended | what it started (the loop, or a `-Calibrate`) notices within a second, hands the fans back and ends; when it is stuck in a driver call it is ended after 10 s more and a short program hands them back |
 | the control loop cannot be started | the fans are with the board; tried again after the growing pause |
-| both are ended at once | the next start, or `fan-curve.exe -RestoreAuto`, hands the headers back from `fan-defaults.json`, where the board's own settings were kept before the first write (the record belongs to one start of Windows, whatever the clock does). Until then they hold the last speed. A Razer fan is on that record too, so it goes back to auto, or is driven on, also when `razer-cli` cannot read its state |
+| both are ended at once | the next start, or `fan-curve.exe -RestoreAuto`, hands the headers back from `fan-defaults.json`, where the board's own settings were kept before the first write (the record belongs to one start of Windows, whatever the clock does). Until then they hold the last speed. A Razer fan is on that record too, so it goes back to auto, or is driven on, also when its state cannot be read; it is handed back by whichever way works, the program's own or `razer-cli`, whoever drove it |
 | no CPU temp for two polls, no temp at all, or the hard ceiling | every driven fan at 100% |
 | a sensor that caused the ceiling is not read any more (its helper hangs, fails or prints nothing) | 100% stays until a real reading is under the release line, however long that takes, also when the loop breaks or Save restarts the task (within 15 min); `fan-auto.json` (`ceiling.why`) and the log say since when it is not read and what it read last |
 | one of several GPUs is not read any more | every GPU counts by itself: a lost one with its last value, and a ceiling ends when each GPU that caused it has really read under the line. `nvidia-smi` answers for a lost NVIDIA card only when it names all of them with a temp |
@@ -114,6 +157,11 @@ On a ThinkPad it writes one fan register only, with a step from 1 to 7 or the va
 | any other temp, the GPU load or a fan's rpm is not read any more | its last reading goes on counting: no fan is slower than with the reading there. The learner still steps back when a temp that reads is over its target; only what would make a fan slower waits |
 | a reading is gone and still counts | the app, `fan-auto.json` (`lost`), the note of the fan and `--profile show` name it: which one, since when, its last value. Turning fan control off and on ends it |
 | `razer-cli` hangs while the fan has to get faster (ceiling, fallback, a rising curve) | tried again at every poll, also in the growing pause: at most 3 s each, never two at once |
+| the fan device of a Razer laptop does not answer or its driver hangs | a call is given up after 0.6 s and cancelled; it has a thread of its own, so the loop goes on. While it still hangs no second one is made and `razer-cli` is not started either; when it hung at the start, the way is chosen once it has come back. A hand-back waits up to 8 s for it. When it has come back by then and the hand-back fails, `razer-cli` has its turn; when it has not, nothing can reach the fan: it stays on record and is handed back at the next try. Then a pause of 5, 10, 20 s, at most 60 s, but none for a faster fan |
+| it is gone (a sleep, a driver that starts again) | looked for again by itself, after 10 s at the latest |
+| it is busy, or its answer is for another program that asked at the same time | asked again at once, a few times within 0.25 s |
+| a Razer laptop does not take its fan back | 5000 rpm, as a board header gets 100%; it stays on record and is tried again |
+| a Razer laptop answers but takes no speed | after 3 tries its own automatic gets the fan back; a speed is tried again every 30 s |
 | the state of the fan cannot be read, or another tool has taken the fan | the write goes out all the same, again at every poll until one gets through |
 | three failed writes in a row to one header | that header back to the board, tried again at every poll; the others go on (per header and on the single curve) |
 | the board does not take a header back | that header at 100% |
@@ -153,6 +201,7 @@ settings are found through the Start with Windows entry, or name them with `"arg
 - A header the board does not take back is run at 100%. 1.x only logs it.
 - A lost reading never slows a fan and never ends the ceiling it caused, until fan control is turned off and on; a write for a faster fan does not wait for the
   pause after a hung `razer-cli`; the restart of the fan task outlives its window (all three: see Safety).
+- A Razer laptop needs no `razer-cli`, and its real fan speed is shown (see [Razer laptops](#razer-laptops)).
 - Setting the PC's clock (summer time, a correction, another time zone) changes no wait a fan depends on. In 1.x a clock set back
   by an hour stops the learner and the automatic profile switch for that hour; the hard ceiling works in both.
 - The fast walk down after a raised target belongs to one fan and one profile: a profile switch ends it, and the profile
@@ -183,6 +232,10 @@ py -3 tests\rust_app.py --exe rust\target\release\FanCurveApp.exe      # tray, w
 did not start is ended or counted. `rust_compare.py --day <thermal-log.csv>` replays a recorded day as well (about an hour: the script is slow).
 
 ## Licences
+
+What the reports to a Razer laptop's fan device mean was learned from [razer-ctl](https://github.com/tdakhran/razer-ctl) (MIT,
+Copyright (c) 2024 Tarek Dakhran) and its [fork by blauzim](https://github.com/blauzim/razer-ctl), and measured on a Blade 17
+(2022); the code here is our own.
 
 This code is MIT, but for two files that come from LibreHardwareMonitor and stay under MPL 2.0, as their first lines say:
 `src/board.rs` (how the chips are read and set) and `src/boards.tsv` (board header names, made by

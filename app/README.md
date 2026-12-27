@@ -23,10 +23,10 @@ The fan backend is picked at run time behind one interface; the script logs whic
 
 | Backend | Hardware | Fan control | Auto mode on exit |
 |---|---|---|---|
-| Razer | Razer Blade laptops through razer-ctl (`razer-cli`), USB id detected | yes, inside the laptop's min/max rpm | yes |
+| Razer | Razer Blade laptops: the Rust version (`rust/`) by itself, nothing to download; 1.x through razer-ctl (`razer-cli`), USB id detected | yes, inside the laptop's min/max rpm | yes |
 | ThinkPad (the Rust version only, `rust/`) | Lenovo ThinkPads, through their embedded controller; of two fans the first one | yes, in 7 steps from minRpm to maxRpm | yes |
 | LibreHardwareMonitor | desktop boards whose fan controller LibreHardwareMonitor can write | yes, where the board allows it | yes, where the controller has auto |
-| Monitor only | anything else, or no writable fan found | no: temps, fan rpm and room temp are shown, the fan is left alone | not needed |
+| Monitor only | anything else, or no writable fan found; laptops of other makers (Asus, Dell, HP, MSI) too: each has a hidden way of its own to the fan, and a wrong byte there can stop it | no: temps, fan rpm and room temp are shown, the fan is left alone | not needed |
 
 No writable fan is never a crash: the app and the script fall back to monitor only and say so. The app's Settings panel
 (see App below) shows the fan
@@ -459,7 +459,7 @@ Run these from the repo root (any drive):
    one too). Undo: same command with `-Remove`.
 3. Run "Fan Curve" from the Start Menu. No admin prompt.
 
-The fan task and the app also exist in Rust (`rust/`, 2.1.3, a preview: a pre-release of its own, tag `rust-v2.1.3`): the same settings and files, a
+The fan task and the app also exist in Rust (`rust/`, 2.2.0, a preview: a pre-release of its own, tag `rust-v2.2.0`): the same settings and files, a
 fraction of the memory. Build, shadow mode, switching and what it supports: `rust/README.md` in the repo.
 
 ## Driving it from Claude Code / scripts
@@ -499,7 +499,7 @@ Key schema (fan-curve.json; a missing key takes the default):
 | `targetGainRpmPerC`, `targetMaxStepRpm`, `targetDownStepRpm` | number | 100, 400, 200 | target mode: rpm step up per C over target (capped), step down |
 | `curve` | [[temp C, rpm], ...] | 6 points 50..86 C | temps rising, rpm never dropping, inside minRpm..maxRpm |
 | `minRpm`, `maxRpm`, `fallbackRpm` | number | 2600, 5000, 4000 | fan limits (clamped to the backend: razer 2000..5000, lhm 500..10000); fallbackRpm after 3 failed polls in a row (a fan or read error), never slower than the fan runs or should run (v1.2.5), never in monitor only; it is held to the backend range only, not to minRpm..maxRpm |
-| `intervalSec`, `avgSamples`, `hysteresisC`, `verifyEveryLoops` | number | 3, 4, 3, 5 | in that order: intervalSec 3 = seconds between two polls; avgSamples 4 = readings averaged into the value the curve reads; hysteresisC 3 = the hysteresis band in °C (see hysteresisHoldSec); verifyEveryLoops 5 = razer backend only: every 5th poll the script reads the fan back and writes the rpm again when it is not in manual mode at the set rpm (another tool took over; the log line carries `(re-assert)`). On lhm the check compares only the value the script itself set, so it cannot see an outside write (another fan tool such as GIGABYTE Control Center, GCC; HOW-TO-TUNE.md section 2): watch the rpm instead |
+| `intervalSec`, `avgSamples`, `hysteresisC`, `verifyEveryLoops` | number | 3, 4, 3, 5 | in that order: intervalSec 3 = seconds between two polls; avgSamples 4 = readings averaged into the value the curve reads; hysteresisC 3 = the hysteresis band in °C (see hysteresisHoldSec); verifyEveryLoops 5 = razer backend only: every 5th poll the script reads the fan back and writes the rpm again when it is not in manual mode at the set rpm (another tool took over; the log line carries `(re-assert)`, in the Rust version at most three times in 10 minutes). On lhm the check compares only the value the script itself set, so it cannot see an outside write (another fan tool such as GIGABYTE Control Center, GCC; HOW-TO-TUNE.md section 2): watch the rpm instead |
 | `hysteresisHoldSec` (s) | number, 0..600 | 60 | the hysteresis band holds the last curve step at most this long, then the curve value at the temp is followed |
 | `boostEnabled`, `riseC`, `boostMinTempC`, `boostRpm`, `boostHoldSec` | bool, number | true, 2, 65, 400, 15 | rise boost: a rise of riseC C held for 2 polls, only when the averaged temp is at least boostMinTempC (app: Boost from, 40..100); a boost under 20 s drops at once when it ends |
 | `rampDownEnabled`, `rampDownStep`, `rampDownEverySec` | bool, number | true, 200, 15 | slow ramp-down |
@@ -512,8 +512,9 @@ Key schema (fan-curve.json; a missing key takes the default):
 | `calibrateMaxC`, `calibrateHoldSec` | number | 90, 60 | -Calibrate safety cap and hold per level |
 | `calibrateNullMax` | number, 1.. | 3 | -Calibrate aborts and restores auto after this many temp reads in a row with no CPU and no GPU temp (sensor loss) |
 | `cpuSource` | string | `lhm` | CPU temp source: `lhm` = LibreHardwareMonitor (needs the PawnIO driver); an older config may name another source, see Legacy below |
-| `razerCli` | path | detected when missing | razer-ctl's razer-cli.exe (razer backend) |
-| `pid` | string | none | USB product id of the Razer laptop (e.g. `0x028b`): set = razer-cli drives that device, none = razer-cli finds the device itself |
+| `razerCli` | path | detected when missing | razer-ctl's razer-cli.exe (razer backend); the Rust version needs none and uses it only when its own way finds no device |
+| `razerVia` | string | `auto` | the Rust version only: how a Razer laptop's fan is driven. `auto` = by the program itself, razer-cli only when that finds no device or gets no answer at the start; `direct`, `cli` = that way only. A model nobody tried yet is driven by neither until `backend` is `razer` |
+| `pid` | string | none | USB product id of the Razer laptop (e.g. `0x028b`): set = razer-cli drives that device, none = razer-cli finds the device itself. The Rust version finds it either way |
 | `perHeader` | true | none | `true` runs per-header control even with Razer keys (`razerCli`, `pid`) or a battery (a desktop on a UPS that Windows lists as a battery); never on the razer backend. Without it those machines keep the single curve and nothing writes `"headers"` or `hardware.json` |
 | `lhmDll` | path | detected when missing | LibreHardwareMonitorLib.dll |
 | `lhmMinPct` | number, 0..100 | 30 | lhm backend: the rpm is sent as a percent of maxRpm, never below this percent |
@@ -743,7 +744,7 @@ LibreHardwareMonitor once the CPU temp driver is installed.
 - 1.2.2 (health warnings): the fan task warns about slow cooling problems, deterministic, no LLM (HOW-TO-TUNE.md
   section 2c). Four checks against baselines it builds from your own readings over the first days (`fan-health.json`):
   `fan-wear` (a fan 10% slower at the same setting; laptop: rpm read back against rpm set, skipped when razer-cli reads
-  none), `thermal` (the CPU 5 °C hotter over the room at the same power and fan setting, per profile), `pump` (the pump 10% slower) and
+  none; the Rust version reads it itself), `thermal` (the CPU 5 °C hotter over the room at the same power and fan setting, per profile), `pump` (the pump 10% slower) and
   `learn-pinned` (a learner trim at the profile's limit). A warning comes after its 30 min average has stayed over the
   threshold for 4 h, goes after 1 h under half of it, never during the hard ceiling, a profile switch, a stall or a
   sensor dropout; one log line each way; `"health"` in fan-status.json and fan-auto.json lists the raised ones (an empty

@@ -11,4 +11,5 @@ pub mod files;
 pub mod hw;
 pub mod json;
 pub mod net;
+pub mod razer;
 pub mod win;

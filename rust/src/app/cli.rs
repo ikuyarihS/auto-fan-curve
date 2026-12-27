@@ -165,7 +165,9 @@ fn tail(p: &Path) -> i32 {
     if l.time.is_empty() {
         println!("reading none");
     } else {
-        println!("reading cpu={} gpu={} avg={} rpm={} time={}{}", l.cpu, l.gpu, l.avg, l.rpm, l.time, if l.state.is_empty() { String::new() } else { format!(" state={}", l.state) });
+        // a Razer laptop through razer-cli: the speed set, nobody read it
+        let set = if l.rpm_set && l.backend == "razer" { " rpm-is=set" } else { "" };
+        println!("reading cpu={} gpu={} avg={} rpm={} time={}{}{set}", l.cpu, l.gpu, l.avg, l.rpm, l.time, if l.state.is_empty() { String::new() } else { format!(" state={}", l.state) });
     }
     println!("source now={} at={} was={} pref={} hwinfo={} stopped={}", l.source, l.source_at, l.source_was, l.pref, l.hwinfo, l.stopped);
     println!("last {}", state::clean_line(&l.last));

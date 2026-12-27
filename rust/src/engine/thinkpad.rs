@@ -155,7 +155,7 @@ impl Engine {
     }
     /// how often the search for a fan looks again, in polls: soon where there is one that was only busy
     pub fn look_again(&self) -> i64 {
-        if self.tp.ec.is_some() && !self.tp.gave_up { 10 } else { 100 }
+        if self.tp.ec.is_some() && !self.tp.gave_up || self.razer_near() { 10 } else { 100 }
     }
     pub fn find_thinkpad(&mut self) -> bool {
         // read too where another backend is asked for: the speed is shown in any case

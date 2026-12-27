@@ -1,7 +1,8 @@
 //! The only place that writes a fan control. Every write passes `allowed`: board fan headers only, never a GPU fan, never
 //! a pump (by name, by the config, by an earlier detection) unless the owner opted that pump in with pumpFixedPct, and
 //! then never under 60%; never a control outside "lhmControls". A ThinkPad's fan takes a level from 1 to 7 or goes back to its
-//! firmware (`think`, `think_back`): never level 0, never "no limit", no other register.
+//! firmware (`think`, `think_back`): never level 0, never "no limit", no other register. A Razer laptop's fan takes 2000 to 5000
+//! rpm or goes back to the laptop (`blade`, `blade_back`): its power mode is read and written back as it is, nothing else.
 //!
 //! Before the first write of a header its own registers are read and kept in fan-defaults.json, so any later process (the
 //! watcher after a crash, -RestoreAuto after a forced end) can hand the header back exactly as the board had it.
@@ -9,12 +10,13 @@
 use crate::ec::{self, Ec};
 use crate::hw::{At, Do, Kind, Machine};
 use crate::json::J;
+use crate::razer::{Blade, Fail, RPM_MAX, RPM_MIN, ZONES};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-/// the key to `Machine::write`: its field is private, so no other module can make one
+/// the key to every write (`Machine::write`, `Ec::set_fan`, `Blade::put_mode`, `Blade::put_rpm`): its field is private, so no other module can make one
 pub struct Permit(());
 
 /// a name that means a pump or a cooler: pump|aio|liquid|coolant|cooler|water
@@ -60,8 +62,8 @@ pub fn allowed(m: &dyn Machine, at: At, r: &Rules, fixed_pump: Option<i32>) -> R
 pub struct Defaults {
     path: Option<PathBuf>,
     map: Vec<(String, Vec<u8>)>,
-    /// the razer-cli this program drives a laptop fan with: whoever hands back or goes on knows it from here, not from a
-    /// state that may not read
+    /// Some = this program drives a Razer laptop's fan: whoever hands back or goes on knows it from here, not from a state
+    /// that may not read. The text is the razer-cli of this PC, "" when there is none (then `razerDirect` stands in the file)
     pub razer: Option<String>,
     /// the fan register of a ThinkPad's embedded controller before the first write
     pub thinkpad: Option<u8>,
@@ -89,7 +91,7 @@ impl Defaults {
             // whatever start of Windows wrote it: giving a ThinkPad's fan back to its firmware is right at any time
             d.thinkpad = j.get("thinkpad").str().and_then(unhex).and_then(|b| b.first().copied());
             if same_start((j.get("bootId").num(), j.get("up").num()), crate::win::boot_id(), crate::win::up_ms()) {
-                d.razer = j.get("razer").str().map(String::from);
+                d.razer = j.get("razer").str().map(String::from).or((j.get("razerDirect").bool() == Some(true)).then(String::new));
                 for (k, v) in j.get("headers").entries() {
                     if let Some(b) = v.str().and_then(unhex) {
                         d.map.push((k.clone(), b));
@@ -106,8 +108,13 @@ impl Defaults {
     pub fn is_empty(&self) -> bool {
         self.map.is_empty() && self.razer.is_none() && self.thinkpad.is_none()
     }
-    /// before the first write of a razer fan
+    /// before the first write of a razer fan, whichever way it goes. `cli`: razer-cli, "" = there is none
     pub fn take_razer(&mut self, cli: &str) -> Result<(), String> {
+        if self.razer.as_deref() == Some("") && !cli.is_empty() {
+            // on record already, and by now there is a razer-cli
+            self.razer = Some(cli.into());
+            let _ = self.save();
+        }
         if self.razer.is_none() {
             self.razer = Some(cli.into());
             if let Err(e) = self.save() {
@@ -151,7 +158,11 @@ impl Defaults {
             return Ok(());
         }
         let h = J::Obj(self.map.iter().map(|(k, v)| (k.clone(), J::Str(hex(v)))).collect());
-        let mut j = crate::obj! { "note" => "the board's own fan header settings, read before the first write; used to hand the headers back after a crash. Removed on a normal exit", "bootId" => crate::win::boot_id(), "up" => crate::win::up_ms() as f64, "razer" => self.razer.clone(), "headers" => h };
+        let mut j = crate::obj! { "note" => "the board's own fan header settings, read before the first write; used to hand the headers back after a crash. Removed on a normal exit", "bootId" => crate::win::boot_id(), "up" => crate::win::up_ms() as f64, "razer" => self.razer.clone().filter(|p| !p.is_empty()), "headers" => h };
+        if self.razer.as_deref() == Some("") {
+            // up to 2.1.3 any text in "razer" is started as a program
+            j.set("razerDirect", true.into());
+        }
         if let Some(r) = self.thinkpad {
             j.set("thinkpad", J::Str(hex(&[r])));
         }
@@ -168,8 +179,82 @@ pub enum Razer {
 pub fn razer(what: Razer) -> Vec<String> {
     match what {
         Razer::Manual => vec!["fan".into(), "manual".into()],
-        Razer::Rpm(r) => vec!["fan".into(), "rpm".into(), r.clamp(2000, 5000).to_string()],
+        Razer::Rpm(r) => vec!["fan".into(), "rpm".into(), r.clamp(RPM_MIN, RPM_MAX).to_string()],
         Razer::Auto => vec!["fan".into(), "auto".into()],
+    }
+}
+
+/// A Razer laptop's fan to a speed, the program's own way: the mode it is in first, on record before the first write, manual
+/// where it is not, then the speed to both zones, then read back. false = it did not stay: another program has it. A fan taken
+/// out of automatic here that then takes no speed goes back to it at once: manual without a speed of ours is no state to leave
+pub fn blade(b: &Blade, rpm: i32, d: &mut Defaults, cli: &str) -> Result<bool, Fail> {
+    let rpm = rpm.clamp(RPM_MIN, RPM_MAX) / 100 * 100;
+    for _ in 0..2 {
+        let was = b.last();
+        let now = match b.modes() {
+            Ok(m) => Some(m),
+            // it was in manual mode a moment ago: the speed alone does it. Also while the mode does not read: a fan that is
+            // needed faster never waits for a reading. Only a call that still hangs, or a device that is gone, takes no write
+            Err(Fail::Refused(_) | Fail::Slow(_)) if !b.stuck() && was.is_some_and(|m| m.iter().all(|m| m.manual)) => None,
+            Err(e) => return Err(e),
+        };
+        d.take_razer(cli).map_err(Fail::Refused)?;
+        let mut bad = None;
+        let auto: Vec<_> = ZONES.into_iter().zip(now.into_iter().flatten()).filter(|x| !x.1.manual).collect();
+        for (z, m) in &auto {
+            bad = bad.or(b.put_mode(*z, m.power, true, Permit(())).err());
+        }
+        if bad.is_none() {
+            // one zone that does not take it never stops the other
+            for z in ZONES {
+                bad = bad.or(b.put_rpm(z, rpm, Permit(())).err());
+            }
+        }
+        if let Some(e) = bad {
+            if !auto.is_empty() && !b.stuck() {
+                let _ = blade_back(b, crate::win::beat);
+            }
+            return Err(e);
+        }
+        match b.holds(rpm) {
+            // taken by the laptop, only not to be read
+            Ok(true) | Err(Fail::Refused(_) | Fail::Slow(_)) => return Ok(true),
+            Ok(false) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(false)
+}
+/// A Razer laptop's fan back to the laptop, read back. One that is there already is not written. For up to 3 s while the
+/// device gives no answer; Err(Refused) only when it is certain that the fan did not go back
+pub fn blade_back(b: &Blade, beat: fn()) -> Result<(), Fail> {
+    let t0 = Instant::now();
+    let auto = |m: &[crate::razer::Mode; 2]| m.iter().all(|m| !m.manual);
+    let mut n = 0;
+    loop {
+        n += 1;
+        let read = b.modes();
+        if read.as_ref().is_ok_and(auto) {
+            return Ok(());
+        }
+        let mut why = read.as_ref().err().cloned();
+        // the state does not read: written all the same, with the power mode it had
+        for (z, m) in ZONES.into_iter().zip(read.as_ref().ok().copied().or(b.last()).into_iter().flatten()) {
+            if m.manual || read.is_err() {
+                // one zone that does not take it never stops the other
+                why = b.put_mode(z, m.power, false, Permit(())).err().or(why);
+            }
+        }
+        let e = match b.modes() {
+            Ok(m) if auto(&m) => return Ok(()),
+            Ok(_) => Fail::Refused(format!("the fan is still in manual mode after auto was written{}", why.map(|w| format!(" ({w})")).unwrap_or_default())),
+            Err(e) => Fail::Slow(why.unwrap_or(e).to_string()),
+        };
+        beat();
+        if n >= 3 && (matches!(e, Fail::Refused(_)) || t0.elapsed() >= Duration::from_secs(3)) {
+            return Err(e);
+        }
+        std::thread::sleep(Duration::from_millis(100));
     }
 }
 

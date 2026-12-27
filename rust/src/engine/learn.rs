@@ -302,6 +302,7 @@ impl Engine {
             "thinkpad" if self.tp_level().is_none_or(|l| l == 0) => "off while the ThinkPad's firmware runs the fan",
             "lhm" if self.per_header && !self.hdrs.iter().any(|h| h.ours()) => "off while the board runs the fans",
             "lhm" if !self.per_header && !self.legacy.is_empty() && self.legacy.iter().all(|a| self.legacy_bad.iter().any(|b| b.0 == *a && b.1 >= 3)) => "off while the board runs the fans",
+            "razer" if self.razer.lost => "off while another program or the laptop runs the fan",
             // the first write has not gone through yet
             _ if !self.drove => "off while the fan does not take a speed",
             _ => "",

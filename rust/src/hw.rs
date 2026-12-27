@@ -4,6 +4,7 @@
 use crate::ec::{self, Ec};
 use crate::fanwrite::Permit;
 use crate::json::J;
+use crate::razer::{self, Pipe, Report};
 use std::path::PathBuf;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -441,5 +442,161 @@ impl ec::Ports for FakeEc {
             _ => {}
         }
         true
+    }
+}
+
+/// The fan device of a simulated Razer laptop (same folder, `pc.json`: "maker", "sku" and "razer"), report by report. What it
+/// holds is the file `razer.state` ("<power mode> <auto|manual> <speed set / 100>" for zone 1, then zone 2) and outlives the
+/// program as the laptop does; a test that writes it is another program that changes the fan. `razer.log` has every question
+/// ("<pid> ask 0d82 00 01 00 00"), every write ("<pid> write 0d01 00 01 1e record=1", 1 = the fan was on record by then) and
+/// every call that hangs ("<pid> hangs"). "razer": { "pid": "028b", "outside": true (plugged in, not a part of the PC),
+/// "power": [0, 0] at first, "auto": the real speed in auto mode (3200), "real": [the real speeds, whatever is set],
+/// "busy": true or for how many looks at each answer, "wrongId" / "wrongCmd" / "badCrc": true or every so many answers (another
+/// program asked at the same time), "slow": ms per call, "hang": true (until it is false; then the call fails), "absent": true,
+/// "status": {"0d82": 5} answered to that command, "refuseAuto": true (status 3) or "quietly" (done, it says, and is not),
+/// "takesBack": true (another program puts auto back right after every speed) }
+pub struct FakeRazer {
+    dir: PathBuf,
+    spec: J,
+    answer: Report,
+    looks: u32,
+    answers: u32,
+}
+impl FakeRazer {
+    fn json(dir: &std::path::Path) -> J {
+        // a test may be writing it now
+        for _ in 0..50 {
+            if let Some(j) = std::fs::read_to_string(dir.join("pc.json")).ok().and_then(|t| J::parse(&t).ok()) {
+                return j;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        J::Null
+    }
+    /// (maker, SKU) of the simulated PC
+    pub fn who(dir: &str) -> (String, String) {
+        let j = Self::json(dir.as_ref());
+        (j.get("maker").text(), j.get("sku").text())
+    }
+    /// as `razer::hid::find` does it: a model that is not known only when it is a part of the PC
+    pub fn find(dir: &str, only: Option<u16>) -> Option<razer::Found> {
+        let dir = PathBuf::from(dir);
+        let spec = Self::json(&dir).get("razer").clone();
+        let on = |k: &str| spec.get(k).bool() == Some(true);
+        if !spec.is_obj() || on("absent") {
+            return None;
+        }
+        let pid = spec.get("pid").num().map(|n| n as u16).or_else(|| u16::from_str_radix(spec.get("pid").text().trim_start_matches("0x"), 16).ok()).unwrap_or(0x028b);
+        if only.is_some_and(|o| o != pid) || razer::model(pid).is_none() && on("outside") {
+            return None;
+        }
+        let f = dir.join("razer.state");
+        if !f.exists() {
+            let p = |i: usize| spec.get("power").items().get(i).and_then(|x| x.num()).unwrap_or(0.0);
+            let _ = std::fs::write(f, format!("{} auto 32 {} auto 32", p(0), p(1)));
+        }
+        Some((pid, Box::new(FakeRazer { dir, spec, answer: [0; razer::LEN], looks: 0, answers: 0 })))
+    }
+    fn log(&self, t: &str) {
+        let _ = crate::files::append(&self.dir.join("razer.log"), &format!("{} {t}\n", std::process::id()));
+    }
+    /// (power mode, manual?, speed set / 100) per zone
+    fn state(&self) -> [(u8, bool, u8); 2] {
+        let read = || {
+            let t = std::fs::read_to_string(self.dir.join("razer.state")).ok()?;
+            let w: Vec<&str> = t.split_whitespace().collect();
+            let z = |i: usize| Some((w.get(i)?.parse().ok()?, *w.get(i + 1)? == "manual", w.get(i + 2)?.parse().ok()?));
+            Some([z(0)?, z(3)?])
+        };
+        (0..50).find_map(|_| read().or_else(|| { std::thread::sleep(std::time::Duration::from_millis(2)); None })).unwrap_or_default()
+    }
+    fn keep(&self, s: [(u8, bool, u8); 2]) {
+        let t = s.map(|z| format!("{} {} {}", z.0, if z.1 { "manual" } else { "auto" }, z.2)).join(" ");
+        let _ = std::fs::write(self.dir.join("razer.state"), t);
+    }
+    fn on(&self, k: &str) -> bool {
+        self.spec.get(k).bool() == Some(true)
+    }
+    /// every so many answers, or each of them
+    fn nth(&self, k: &str) -> bool {
+        self.on(k) || self.spec.get(k).num().is_some_and(|n| self.answers % (n as u32).max(1) == 0)
+    }
+    fn wait(&mut self) -> Result<(), String> {
+        let read = |s: &mut Self| s.spec = Self::json(&s.dir).get("razer").clone();
+        read(self);
+        if self.on("hang") {
+            self.log("hangs");
+            while self.on("hang") {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                read(self);
+            }
+            return Err("Windows error 995".into());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(self.spec.get("slow").num().unwrap_or(0.0) as u64));
+        if self.on("absent") || !self.spec.is_obj() { Err("Windows error 1167".into()) } else { Ok(()) }
+    }
+}
+impl Pipe for FakeRazer {
+    fn set(&mut self, r: &Report) -> Result<(), String> {
+        self.wait()?;
+        let cmd = (r[7] as u16) << 8 | r[8] as u16;
+        let args = r[9..9 + r[6] as usize].iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(" ");
+        let write = cmd & 0x80 == 0;
+        if write {
+            let j = self.dir.parent().and_then(|p| std::fs::read_to_string(p.join("fan-defaults.json")).ok()).and_then(|t| J::parse(&t).ok()).unwrap_or_default();
+            self.log(&format!("write {cmd:04x} {args} record={}", (j.get("razer").str().is_some() || j.get("razerDirect").bool() == Some(true)) as i32));
+        } else {
+            self.log(&format!("ask {cmd:04x} {args}"));
+        }
+        let mut s = self.state();
+        let i = (r[10] as usize).clamp(1, 2) - 1;
+        let refuse = cmd == razer::PUT_MODE && r[12] == 0 && !self.spec.get("refuseAuto").is_null() && self.spec.get("refuseAuto").bool() != Some(false);
+        let bad = self.spec.get("status").get(&format!("{cmd:04x}")).num().map(|n| n as u8).or((refuse && self.on("refuseAuto")).then_some(3));
+        let mut a = *r;
+        a[1] = bad.unwrap_or(2);
+        if bad.is_none() {
+            match cmd {
+                razer::GET_MODE => (a[11], a[12]) = (s[i].0, s[i].1 as u8),
+                razer::GET_SET => a[11] = s[i].2,
+                razer::GET_REAL => {
+                    let own = self.spec.get("real").items().get(i).and_then(|x| x.num());
+                    a[11] = (own.unwrap_or(if s[i].1 { s[i].2 as f64 * 100.0 } else { self.spec.get("auto").num().unwrap_or(3200.0) }) / 100.0) as u8;
+                }
+                razer::PUT_MODE if !refuse => (s[i].0, s[i].1) = (r[11], r[12] == 1),
+                razer::PUT_SPEED => s[i].2 = r[11],
+                razer::PUT_MODE => {}
+                _ => a[1] = 5,
+            }
+            if cmd == razer::PUT_SPEED && self.on("takesBack") {
+                (s[0].1, s[1].1) = (false, false);
+            }
+            if write {
+                self.keep(s);
+            }
+        }
+        a[89] = a[3..89].iter().fold(0, |x, b| x ^ b);
+        self.answers += 1;
+        self.looks = 0;
+        if self.nth("wrongId") {
+            a[2] = a[2].wrapping_add(77);
+        }
+        if self.nth("wrongCmd") {
+            // a right answer to another question
+            (a[8], a[89]) = (a[8] ^ 1, a[89] ^ 1);
+        }
+        if self.nth("badCrc") {
+            a[89] ^= 0x55;
+        }
+        self.answer = a;
+        Ok(())
+    }
+    fn get(&mut self) -> Result<Report, String> {
+        self.wait()?;
+        self.looks += 1;
+        let mut a = self.answer;
+        if self.on("busy") || self.spec.get("busy").num().is_some_and(|n| self.looks as f64 <= n) {
+            a[1] = 1;
+        }
+        Ok(a)
     }
 }

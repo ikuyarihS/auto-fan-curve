@@ -366,7 +366,7 @@ dependencies = [
 
 [[package]]
 name = "auto-fan-curve"
-version = "2.1.3"
+version = "2.2.0"
 dependencies = [
  "egui",
  "egui-winit",

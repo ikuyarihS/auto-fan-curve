@@ -1,6 +1,7 @@
 //! The control loop: the decisions of fan-curve.ps1, poll by poll, with its files, its log lines and its order.
 //! HOW-TO-TUNE.md explains the rules; the script's own comments say why each one is there.
 
+pub mod blade;
 pub mod headers;
 pub mod health;
 pub mod learn;
@@ -115,7 +116,7 @@ pub struct Engine {
     pub lhm_min: f64,
     pub allow: Vec<String>,
     pub pump_names: Vec<String>,
-    pub razer: sensors::Razercli,
+    pub razer: blade::RazerFan,
     pub tp: thinkpad::ThinkPad,
     pub nv: sensors::Pause,
     pub nv_bad: String,
@@ -450,8 +451,9 @@ fn why_plain(w: Why) -> String {
         p.push(format!("slow ramp-down: easing down from {} rpm, -{} rpm every {} s", w.fan, w.step, net::g(w.every)));
     }
     if down {
-        let to = if w.settle == w.curve { "the curve value" } else { "the curve value plus the room floor or target mode" };
-        p.push(format!("{} -> {} rpm ({to}) in about {} s", w.fan, w.settle, (t / poll).ceil() * poll));
+        // no "the curve value" here: the chart names the curve at this second, and this is where the fan is heading
+        let to = if w.settle == w.curve { "" } else { " (the curve plus the room floor or target mode)" };
+        p.push(format!("{} -> {} rpm{to} in about {} s", w.fan, w.settle, (t / poll).ceil() * poll));
     }
     if p.is_empty() {
         p.push(format!("fan {} rpm, curve {} rpm", w.fan, w.curve));
@@ -1170,8 +1172,11 @@ impl Engine {
         let note = std::iter::once(note).chain(self.lost_rows().into_iter().map(|r| r.text)).filter(|s| !s.is_empty()).collect::<Vec<_>>().join("; ");
         let mut row = obj! { "name" => "fan", "role" => "laptop", "mode" => self.fan, "rpm" => self.current, "trimRpm" => self.lap_trim, "learnWhy" => self.lap_lr.as_ref().map(|l| l.why.clone()).unwrap_or_default(),
             "gainC10" => r1(self.lap_lr.as_ref().and_then(|l| l.gain)), "settleSec" => self.learn.tau.get("fan").map(|t| net::rint(*t)), "floorPct" => r1(self.floor("fan")), "pinnedRpm" => self.ctl.pin_rpm, "note" => note };
-        if self.on_thinkpad() {
+        if self.on_thinkpad() || self.razer_reads() {
             row.set("rpm", read.into());
+        }
+        if self.fan == "razer" && self.razer_reads() {
+            row.set("setRpm", self.current.into());
         }
         if let Some(l) = self.tp_level() {
             // 1 to 7, 0 = the firmware runs it
@@ -1516,7 +1521,7 @@ impl Engine {
         if self.fan == "none" {
             why += " monitor-only";
             let every = self.look_again();
-            if ["auto", "thinkpad"].contains(&self.backend_pref.as_str()) && self.loop_n % every == every - 1 {
+            if ["auto", "thinkpad", "razer"].contains(&self.backend_pref.as_str()) && self.loop_n % every == every - 1 {
                 self.select_backend(false);
                 if self.fan != "none" {
                     self.log(&format!("fan backend: {} ({})", self.fan, self.fan_why));
@@ -1538,7 +1543,13 @@ impl Engine {
         } else if target != self.current || re {
             self.set_rpm(target, re)?;
             let tok = tok + &self.tp_word();
-            self.log(&format!("{head} -> {target} rpm{tok}{} | {why}", if re && target == self.current { " (re-assert)" } else { "" }));
+            let again = re && target == self.current;
+            if self.razer_rests() {
+                // the speed was not taken: a "->" line would say it was
+                self.log(&format!("{head} target={target} not set, the laptop's own automatic has the fan{tok} | {why}"));
+            } else if !(again && self.razer_hush()) {
+                self.log(&format!("{head} -> {target} rpm{tok}{} | {why}", if again { " (re-assert)" } else { "" }));
+            }
             if target != self.current {
                 self.last_change = now;
             }
@@ -1551,15 +1562,19 @@ impl Engine {
         }
         self.last_sig = sig;
         if !self.per_header {
-            let lap = if self.on_thinkpad() { self.tp_lap(fr) } else { Some(health::Lap { cmd: self.current as f64, read: fr.map(|r| r as f64), min: self.min_rpm as f64, max: self.max_rpm as f64 }) };
+            let lap = if self.on_thinkpad() { self.tp_lap(fr) } else if self.razer_reads() { self.razer_lap() } else { Some(health::Lap { cmd: self.current as f64, read: fr.map(|r| r as f64), min: self.min_rpm as f64, max: self.max_rpm as f64 }) };
             self.update_health(cpu, lap);
         }
         self.avg_now = Some(tavg);
         self.poll_files(wall, cpu, gpu, fr, Some(tmax));
         Ok(())
     }
+    /// is the speed read back here? Not of a Razer laptop through razer-cli, and not in a simulated run
+    fn reads_fan(&self) -> bool {
+        ["none", "lhm", "thinkpad"].contains(&self.fan) || self.razer_reads()
+    }
     fn fan_token(&mut self) -> (String, Option<i32>) {
-        if !["none", "lhm", "thinkpad"].contains(&self.fan) {
+        if !self.reads_fan() {
             return (String::new(), None);
         }
         let r = self.read_fan_rpm();
@@ -1569,11 +1584,16 @@ impl Engine {
         let (txt, rows) = self.fan_rows(fr, tmax);
         self.thermal_row(now, cpu, gpu, &txt);
         // what the window shows as the reading of now: the log has a line only when something changes
-        // razer: no reading of the fan, the speed set is all there is. A board fan that gives none has none, as in the log
-        let rpm = if ["none", "lhm", "thinkpad"].contains(&self.fan) { fr.map(f64::from) } else { Some(self.current as f64) };
+        // through razer-cli there is no reading of the fan, the speed set is all there is, and "measured" says so. A fan that
+        // gives none has none, as in the log
+        let rpm = if self.reads_fan() { fr.map(f64::from) } else { Some(self.current as f64) };
         let n = |v: Option<f64>| -> J { v.map(|v| net::rd(v, 1)).into() };
-        let why = if self.why_now.is_empty() { self.tp_why() } else { self.why_now.clone() };
-        self.auto_status(now, rows, obj! { "cpu" => n(cpu), "gpu" => n(gpu), "avg" => n(self.avg_now), "rpm" => n(rpm), "why" => why });
+        let why = if self.razer_rests() { "the laptop takes no speed now, so its own automatic has the fan; it is tried again every 30 s".into() } else if self.why_now.is_empty() { self.tp_why() } else { self.why_now.clone() };
+        let mut o = obj! { "cpu" => n(cpu), "gpu" => n(gpu), "avg" => n(self.avg_now), "rpm" => n(rpm), "why" => why };
+        if self.fan == "razer" || self.razer_reads() {
+            o.set("measured", self.razer_reads().into());
+        }
+        self.auto_status(now, rows, o);
         if self.learn_dirty && self.let_go().is_empty() && self.steady().since(self.learn_saved) >= 300.0 {
             self.save_learn_file();
         }
@@ -1600,7 +1620,12 @@ impl Engine {
         } else if target != self.current || re {
             self.set_rpm(target, true)?;
             let tok = tok + &self.tp_word();
-            self.log(&format!("cpu=- gpu=- -> {target} rpm{tok}{} | {why}", if re && target == self.current { " (re-assert)" } else { "" }));
+            let again = re && target == self.current;
+            if self.razer_rests() {
+                self.log(&format!("cpu=- gpu=- target={target} not set, the laptop's own automatic has the fan{tok} | {why}"));
+            } else if !(again && self.razer_hush()) {
+                self.log(&format!("cpu=- gpu=- -> {target} rpm{tok}{} | {why}", if again { " (re-assert)" } else { "" }));
+            }
         } else if self.opt.once || self.sim || sig != self.last_sig {
             self.log(&format!("cpu=- gpu=- target={target} unchanged{tok} | {why}"));
         }
@@ -1669,7 +1694,10 @@ impl Engine {
                         if self.set_rpm(f, true).is_ok() {
                             self.current = f;
                             self.last_change = self.steady();
-                            self.log(&format!("fallback {f} rpm"));
+                            // a laptop that took no speed has its own automatic now, and the log says so already
+                            if !self.razer_rests() {
+                                self.log(&format!("fallback {f} rpm"));
+                            }
                         }
                     }
                 }
@@ -1829,6 +1857,10 @@ impl Engine {
                 self.log("restore-auto: fan back to auto (fan backend razer)");
                 return 0;
             }
+        }
+        if self.fan == "none" && !self.razer.watch.is_empty() && left.is_empty() {
+            self.log("restore-auto: nothing left to do: the fans of this Razer laptop were only watched");
+            return 0;
         }
         if self.fan == "none" && self.backend_pref != "none" && left.is_empty() {
             match self.exit_restored() {

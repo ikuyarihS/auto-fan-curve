@@ -1878,6 +1878,591 @@ def dry_run_drops_its_console(mk):
     ok('would set CPU Fan' in r.stdout, 'console, -DryRun with its output taken: it is all there')
 
 
+class Blade:
+    """a simulated Razer laptop: its fan device is the file razer.state, razer.log has every question and every write (hw.rs)"""
+
+    def __init__(self, mk, cfg=None, env=None, cli=False, **hw):
+        # no razer-cli of the PC the tests run on
+        root = os.environ['SystemRoot'] + '\\System32'
+        self.pc = mk(dict({'backend': 'auto', 'perHeader': False, 'verifyEveryLoops': 2}, **(cfg or {})), dict({'FANCURVE_TEST_BATTERY': '1', 'FANCURVE_TEST_HANGMS': '6000', 'PATH': '%s;%s\\WindowsPowerShell\\v1.0' % (root, root)}, **(env or {})))
+        self.cli = os.path.join(self.pc.dir, 'razer-cli.ps1')
+        if cli:
+            open(self.cli, 'w').write(RAZER)
+            json.dump(dict(json.load(open(self.pc.cfg)), razerCli=self.cli), open(self.pc.cfg, 'w'))
+        self.pc.set(**dict(dict(maker='Razer', sku='RZ09-0423NEG3', razer={}, headers=[]), **hw))
+
+    def file(self, n, d=None):
+        for _ in range(100):
+            try:
+                return open(os.path.join(d or self.pc.hw, n), encoding='utf-8').read()
+            except FileNotFoundError:
+                return ''
+            except OSError:
+                time.sleep(0.01)
+        return ''
+
+    def put(self, n, t):
+        f = os.path.join(self.pc.hw, n)
+        for _ in range(100):
+            try:
+                open(f, 'w').write(t)
+                return
+            except OSError:
+                time.sleep(0.01)
+
+    state = lambda s: s.file('razer.state').split()
+    manual = lambda s: s.state()[1::3] == ['manual', 'manual']
+    rpm = lambda s: int(s.state()[2]) * 100 if s.manual() and s.state()[2] == s.state()[5] else 0
+    writes = lambda s: [l.split(' write ')[1] for l in s.file('razer.log').splitlines() if ' write ' in l]
+    calls = lambda s: s.file('calls.txt', s.pc.dir)
+    record = lambda s: rd(os.path.join(s.pc.dir, 'fan-defaults.json'))
+    auto = lambda s: rd(os.path.join(s.pc.dir, 'fan-auto.json'))
+    now = lambda s: s.auto().get('now') or {}
+    hot = lambda s, t: s.pc.set(cpu={'name': 'Fake CPU', 'temps': {'Core (Tctl/Tdie)': t}})
+    driven = lambda s, sec=15: s.pc.until(lambda: len(s.state()) == 6 and s.rpm() > 0, sec)
+
+    def stop(self, sec=20):
+        self.pc.loop()
+        open(os.path.join(self.pc.dir, 'fan-curve.stop'), 'w').close()
+        return self.pc.until(lambda: not self.pc.left(), sec) is not None
+
+    def restarted(self):
+        """how often the watcher had to start the loop again"""
+        return self.pc.log().count('watcher: started again')
+
+
+@test
+def razer_direct(mk):
+    """the owner's own config (razerCli and pid): the app sets the fan itself, razer-cli is never started"""
+    t = Blade(mk, {'pid': '0x028b', 'backend': 'razer'}, cli=True, razer={'pid': '028b', 'power': [4, 4], 'real': [2700, 2900]})
+    pc = t.pc
+    pc.start()
+    ok(t.driven() is not None and 'fan backend: razer (direct, Razer Blade 17 (2022), USB id 028b)' in pc.log(), 'razer direct: driven, the log says how')
+    ok(t.writes()[:4] == ['0d02 01 01 04 01 record=1', '0d02 01 02 04 01 record=1', '0d01 00 01 1e record=1', '0d01 00 02 1e record=1'], 'razer direct: on record first, the power mode as it was, then both speeds (%s)' % t.writes()[:4])
+    ok(t.record().get('razer') == t.cli, 'razer direct: 2.1.3 would find its razer-cli in the record')
+    ok(pc.until(lambda: t.now().get('rpm') == 2900 and t.now().get('measured') is True, 8) is not None, 'razer direct: fan-auto.json has the speed the fan has, not the one set (%s)' % t.now())
+    f = (t.auto().get('fans') or [{}])[0]
+    ok(f.get('rpm') == 2900 and f.get('setRpm') == 3000 and f.get('mode') == 'razer', 'razer direct: and the fan\'s row both (%s)' % f)
+    t.hot(74)
+    ok(pc.until(lambda: t.rpm() == 4000, 12) is not None and ' -> ' in pc.log() and ' rpm fan=2900 ' in pc.log(), 'razer direct: follows the curve, the real speed in the log')
+    kill(pc.loop())
+    ok(pc.until(lambda: any(w.startswith('0d02 01 02 04 00') for w in t.writes()), 8) is not None and pc.until(lambda: t.rpm() == 4000, 15) is not None, 'razer direct, loop ended: handed back by the watcher, then driven on')
+    ok(t.stop() and t.state()[:2] == ['4', 'auto'] and t.state()[4] == 'auto' and not t.record() and 'exit: fan back to auto (razer)' in pc.log(), 'razer direct: stopped, the fan with the laptop, no record')
+    ok(t.calls() == '', 'razer direct: razer-cli was never started')
+    ok(set(w[:4] for w in t.writes()) == {'0d01', '0d02'} and pc.ctl() == ['?'] * 4, 'razer direct: no other command is ever written')
+
+
+@test
+def razer_direct_state_unread(mk):
+    """the mode does not read: a hotter CPU gets its faster fan all the same, at once (the direct twin of razer_state_unread)"""
+    ts = []
+    for name, spec in (('no answer', {'status': {'0d82': 4}}), ('refused', {'status': {'0d82': 3}}), ('busy', {'busy': True}), ('answers of others', {'wrongId': True})):
+        for temp, want in ((79, 4000), (95, 5000)):
+            t = Blade(mk, {'pid': '0x028b', 'verifyEveryLoops': 1})
+            t.name, t.spec, t.temp, t.want = '%s, %d C' % (name, temp), spec, temp, want
+            t.pc.start()
+            ts.append(t)
+    for t in ts:
+        # the first write must be over, as the report says: one that is cut off rightly leaves the fan in automatic
+        ok(t.pc.until(lambda: t.rpm() == 3000 and (t.auto().get('fans') or [{}])[0].get('setRpm') == 3000, 15) is not None, 'razer unread, %s: driven at first' % t.name)
+        t.pc.set(razer=t.spec)
+        t.hot(t.temp)
+    for t in ts:
+        ok(t.pc.until(lambda: t.rpm() >= t.want, 30) is not None, 'razer unread, %s: the faster speed goes out (%s)' % (t.name, t.state()))
+    for t in ts:
+        t.pc.set(razer={})
+        ok(t.stop(30) and t.state()[1::3] == ['auto', 'auto'] and not t.record(), 'razer unread, %s: stopped, the fan with the laptop' % t.name)
+
+
+@test
+def razer_direct_no_speed(mk):
+    """a laptop that takes manual but no speed: never left in manual at an old speed while it is hot"""
+    ts = []
+    for code in (3, 4):
+        for late in (False, True):
+            t = Blade(mk, {'pid': '0x028b', 'verifyEveryLoops': 1}, razer={} if late else {'status': {'0d01': code}})
+            t.name, t.late, t.code = 'status %d %s' % (code, 'later' if late else 'from the start'), late, code
+            if not late:
+                t.put('razer.state', '0 auto 26 0 auto 26')
+                t.hot(95)
+            t.pc.start()
+            ts.append(t)
+    for t in [t for t in ts if t.late]:
+        ok(t.driven() is not None, 'razer no speed, %s: driven at first' % t.name)
+        t.pc.set(razer={'status': {'0d01': t.code}})
+        t.hot(95)
+    for t in ts:
+        ok(t.pc.until(lambda: 'its own automatic has the fan' in t.pc.log(), 40) is not None and t.state()[1::3] == ['auto', 'auto'], 'razer no speed, %s: the laptop has its fan back (%s)' % (t.name, t.state()))
+    seen = [set() for _ in ts]
+    end = time.time() + 12
+    while time.time() < end:
+        for t, s in zip(ts, seen):
+            s.add(tuple(t.state()[1::3]))
+        time.sleep(0.05)
+    for t, s in zip(ts, seen):
+        ok(s == {('auto', 'auto')}, 'razer no speed, %s: and keeps it (%s)' % (t.name, s))
+        ok('its own automatic has the fan' in (t.now().get('why') or ''), 'razer no speed, %s: the window says so (%s)' % (t.name, t.now().get('why')))
+        ok(t.restarted() == 0, 'razer no speed, %s: the loop runs on' % t.name)
+        log = t.pc.log().split('its own automatic has the fan', 1)[1]
+        ok(' rpm fan=' not in log and 'keeps taking' not in log and not re.search(r'fallback \d+ rpm', log), 'razer no speed, %s: the log does not say that a speed was set (%s)' % (t.name, log[-300:]))
+        t.pc.set(razer={})
+    for t in ts:
+        ok(t.pc.until(lambda: t.rpm() == 5000, 45) is not None, 'razer no speed, %s: takes speeds again: driven again (%s)' % (t.name, t.state()))
+        ok(t.stop() and t.state()[1::3] == ['auto', 'auto'] and not t.record(), 'razer no speed, %s: stopped, handed back' % t.name)
+
+
+@test
+def razer_direct_bad_answers(mk):
+    """busy, answers for others, garbled, slow: it costs time, not the fan"""
+    ts = [(n, Blade(mk, razer=dict(r, real=[2500, 2500]))) for n, r in [('busy', {'busy': 2}), ('another id', {'wrongId': 3}), ('another command', {'wrongCmd': 4}), ('a bad sum', {'badCrc': 3}), ('slow', {'slow': 40}), ('the real speed is not known', {'status': {'0d88': 5}})]]
+    for _, t in ts:
+        t.pc.start()
+    for n, t in ts:
+        last = n.startswith('the real')
+        if last:
+            # not at the start: a device that does not answer every question is not driven by itself
+            ok(t.pc.until(lambda: 'monitor-only' in t.pc.log(), 12) is not None and not t.writes(), 'razer direct, %s: not driven, nothing written' % n)
+            t.pc.set(razer={'real': [2500, 2500]})
+            ok(t.driven(25) is not None and t.pc.until(lambda: t.now().get('rpm') == 2500, 6) is not None, 'razer direct: it answers now: found and driven soon after')
+            t.pc.set(razer={'status': {'0d88': 5}})
+            ok(t.pc.until(lambda: 'rpm' in t.now() and t.now()['rpm'] is None, 6) is not None, 'razer direct, %s: none is shown, never the one set (%s)' % (n, t.now()))
+        ok(t.driven() is not None, 'razer direct, %s: driven' % n)
+        t.hot(79)
+        ok(t.pc.until(lambda: t.rpm() >= 4500, 20) is not None, 'razer direct, %s: follows the temp (%d)' % (n, t.rpm()))
+    time.sleep(4)
+    for n, t in ts:
+        ok(' error: ' not in t.pc.log() and t.restarted() == 0, 'razer direct, %s: no error, no restart' % n)
+        ok(t.stop() and not t.manual() and not t.record(), 'razer direct, %s: stopped, handed back' % n)
+
+
+@test
+def razer_direct_hangs(mk):
+    """the driver does not come back: the loop goes on, asks once at a time, and has the fan again when it answers"""
+    t = Blade(mk)
+    pc = t.pc
+    pc.start()
+    t.driven()
+    lp = pc.loop()
+    was = t.rpm()
+    pc.set(razer={'hang': True})
+    pc.until(lambda: 'hangs' in t.file('razer.log'), 8)
+    t.hot(61)
+    ok(pc.until(lambda: t.now().get('cpu') == 61 and t.now().get('rpm') is None, 8) is not None, 'razer hangs: the temps go on, no speed is made up (%s)' % t.now())
+    t.hot(95)
+    time.sleep(9)
+    ok(pc.loop() == lp and t.restarted() == 0, 'razer hangs for 10 s at 95 C: the loop was never held up, no restart by the watcher')
+    ok(t.file('razer.log').count(' hangs') == 1, 'razer hangs: one call, no second one beside it')
+    ok('next try in 5 s' in pc.log() and 'a faster fan does not wait: tried again at the next poll' in pc.log(), 'razer hangs: a pause for the others, none for a faster fan')
+    pc.set(razer={})
+    s = pc.until(lambda: t.rpm() == 5000, 10)
+    ok(was < 5000 and s is not None and s < 5, 'razer answers again: 5000 rpm at the next poll (%.1f s)' % (s or 99))
+    # gone and back, twice: a sleep, a driver that starts again
+    for _ in range(2):
+        pc.set(razer={'absent': True})
+        time.sleep(4)
+        t.put('razer.state', '0 auto 32 0 auto 32')
+        pc.set(razer={})
+        ok(pc.until(lambda: t.rpm() == 5000, 14) is not None, 'razer gone for 4 s: found again by itself')
+    # Turn off while it hangs: ended in time, still on record; the next hand-back gets through
+    pc.set(razer={'hang': True})
+    time.sleep(1.5)
+    t0 = time.time()
+    ok(t.stop(25) and t.record(), 'razer hangs, stopped: ended after %.0f s, still on record' % (time.time() - t0))
+    r = pc.run('-RestoreAuto').returncode
+    ok(r == 1 and t.record(), 'razer hangs, -RestoreAuto: says that it failed (%d)' % r)
+    pc.set(razer={})
+    ok(pc.run('-RestoreAuto').returncode == 0 and not t.manual() and not t.record(), 'razer answers again, -RestoreAuto: handed back, no record')
+
+
+@test
+def razer_direct_taken_back(mk):
+    """another program (Synapse) puts the fan back to auto, or changes the power mode with it"""
+    t = Blade(mk, {'verifyEveryLoops': 1})
+    pc = t.pc
+    pc.start()
+    t.driven()
+    n = 0
+    for i in range(8):
+        t.put('razer.state', '%d auto 26 %d auto 26' % (i % 3, i % 3))
+        n += pc.until(lambda: t.rpm() == 3000, 6) is not None and t.state()[0] == str(i % 3)
+        time.sleep(0.6)
+    said = pc.log().count('(re-assert)')
+    ok(n == 8, 'razer taken back 8 times: taken again each time, in the power mode it has then (%d)' % n)
+    ok(said == 3 and pc.log().count('keeps taking the fan back') == 1, 'razer taken back 8 times: 3 lines and one that says so (%d)' % said)
+    ok(t.stop() and not t.manual(), 'razer taken back: stopped')
+    # so fast that a speed never stays
+    t = Blade(mk, {'verifyEveryLoops': 5}, razer={'takesBack': True})
+    pc = t.pc
+    pc.start()
+    pc.until(lambda: len(t.writes()) > 40, 20)
+    a, l = t.auto(), len(pc.log().splitlines())
+    ok(len(t.writes()) > 40 and pc.log().count('did not take its speed') == 1 and pc.log().count('(re-assert)') <= 3, 'razer taken back at once: tried at every poll, said once')
+    time.sleep(4)
+    ok(len(pc.log().splitlines()) - l <= 1 and t.now().get('rpm') == 3200, 'razer taken back at once: a quiet log, the real speed is shown (%s)' % t.now())
+    ok((a.get('learning') or {}).get('on') is False, 'razer taken back at once: nothing is learned from it')
+    ok(t.stop() and not t.record(), 'razer taken back at once: stopped, no record left')
+
+
+@test
+def razer_direct_refuses_auto(mk):
+    # the device far too slow, razer-cli runs and says no: then it sets the full speed
+    t = Blade(mk, cli=True, razer={'slow': 1200})
+    t.put('razer.state', '0 manual 26 0 manual 26')
+    json.dump({'razer': t.cli, 'headers': {}}, open(os.path.join(t.pc.dir, 'fan-defaults.json'), 'w'))
+    open(t.cli, 'w').write(RAZER.replace("if ($l -match 'fan auto') {", "if ($l -match 'fan auto') { exit 3;"))
+    ok(t.pc.run('-RestoreAuto').returncode == 1 and t.calls().split('\n') == ['auto fan auto', 'auto fan manual', 'auto fan rpm 5000', ''] and t.record(), 'razer, the device too slow and razer-cli says no to auto: 5000 rpm by razer-cli, on record (%s)' % t.calls().split('\n'))
+    # nobody drove it here, and it does not go back: the record of the full speed names razer-cli for an older version
+    t = Blade(mk, {'pid': '0x028b'}, cli=True, razer={'refuseAuto': True})
+    t.put('razer.state', '0 manual 26 0 manual 26')
+    ok(t.pc.run('-RestoreAuto').returncode == 1 and t.rpm() == 5000 and t.record().get('razer') == t.cli, 'razer refuses auto, -RestoreAuto: full speed, razer-cli on record (%s)' % t.record().get('razer'))
+    for how in (True, 'quietly'):
+        t = Blade(mk, razer={'refuseAuto': how})
+        t.pc.start()
+        t.driven()
+        ok(t.stop(40) and t.rpm() == 5000 and t.record() and 'run at 5000 rpm instead' in t.pc.log(), 'razer refuses auto (%s): at full speed, still on record, the log says so (%d)' % (how, t.rpm()))
+        t.pc.set(razer={})
+        ok(t.pc.run('-RestoreAuto').returncode == 0 and not t.manual() and not t.record(), 'razer refuses auto (%s): later handed back by -RestoreAuto' % how)
+
+
+@test
+def razer_which_laptops(mk):
+    """driven by itself: a Razer laptop on the list that answers. Everything else is only looked at, or not even that"""
+    mouse = {'pid': '009c', 'outside': True}
+    todo = [('another laptop', {}, dict(razer={'pid': '0270', 'real': [2400, 2300]}), 'watch'), ('another laptop, asked for', {'backend': 'razer'}, dict(razer={'pid': '0270'}), 'drive'), ('another laptop, its pid in the config', {'pid': '0x0270'}, dict(razer={'pid': '0270', 'real': [2400, 2300]}), 'watch'),
+            ('a mouse on a Razer laptop', {}, dict(razer=mouse), 'none'), ('a mouse on a Razer laptop, backend razer', {'backend': 'razer', 'pid': '0x009c'}, dict(razer=mouse), 'none'), ('a mouse on another PC, backend razer', {'backend': 'razer'}, dict(maker='Gigabyte', sku='', razer=mouse), 'off'),
+            ('another maker', {}, dict(maker='LENOVO'), 'off'), ('a Razer PC that is no laptop', {'backend': 'razer', 'pid': '0x028b'}, dict(sku='RZ03-0339'), 'off'), ('backend none', {'backend': 'none'}, dict(razer={'real': [2400, 2300]}), 'show'), ('razerVia cli, no razer-cli', {'razerVia': 'cli', 'backend': 'razer'}, {}, 'off'),
+            ('-DryRun', {}, dict(razer={'real': [2400, 2300]}), 'show'), ('a word nobody knows in razerVia', {'razerVia': 'usb'}, {}, 'drive')]
+    ts = [(n, how, Blade(mk, c, **hw)) for n, c, hw, how in todo]
+    for n, _, t in ts:
+        t.pc.start(*(['-DryRun'] if n == '-DryRun' else []))
+    for n, how, t in ts:
+        pc = t.pc
+        ok(pc.until(lambda: t.now().get('cpu') == 60.5 or ' error: ' in pc.log(), 15) is not None, 'razer, %s: the loop runs' % n)
+        if how == 'drive':
+            ok(t.driven() is not None, 'razer, %s: driven' % n)
+        else:
+            time.sleep(1.5)
+            ok(not t.writes() and not t.record(), 'razer, %s: nothing is written' % n)
+        if how in ('watch', 'show'):
+            ok(t.now().get('rpm') == 2400, 'razer, %s: the speed is shown (%s)' % (n, t.now()))
+        if how in ('off', 'none'):
+            ok(t.file('razer.log') == '' and not t.now().get('rpm'), 'razer, %s: not even asked' % n)
+        if how == 'watch':
+            ok(pc.log().count('put "backend": "razer" into fan-curve.json') == 1, 'razer, %s: one line says what to do' % n)
+        if n.startswith('a word'):
+            ok("razerVia 'usb' unknown (auto, direct or cli), using auto" in pc.log(), 'razer, %s: the log says so' % n)
+        ok(t.stop() and (how == 'drive' or not t.writes()) and not t.record(), 'razer, %s: stopped' % n)
+    t = ts[0][2]
+    ok(t.pc.run('-RestoreAuto').returncode == 0 and not t.writes(), 'razer, another laptop, Turn off: nothing to hand back, nothing written')
+
+
+@test
+def razer_only_the_list(mk):
+    """a model off the list is driven by nobody, by razer-cli neither, busy or not; and none that leaves a question open"""
+    pid = {'pid': '0x0270'}
+    todo = [('one read not known', pid, {'pid': '0270', 'status': {'0d88': 5}}), ('busy', pid, {'pid': '0270', 'busy': True}), ('busy, no pid in the config', {}, {'pid': '0270', 'busy': True}), ('not there', pid, {'absent': True}),
+            ('razerVia cli', dict(pid, razerVia='cli'), {'pid': '0270'}), ('razerVia cli, no pid in the config', {'razerVia': 'cli'}, {'pid': '0270'})]
+    ts = [(n, Blade(mk, c, cli=True, razer=r)) for n, c, r in todo]
+    for _, t in ts:
+        t.pc.start()
+    time.sleep(6)
+    for n, t in ts:
+        ok(' fan ' not in t.calls() and not t.writes() and not t.record() and 'fan backend: none (this Razer laptop (USB id 0270) is new' in t.pc.log(), 'razer off the list, razer-cli there, %s: not driven, the log says why' % n)
+        ok('razerVia' not in n or t.file('razer.log') == '', 'razer off the list, %s: not asked either' % n)
+        ok(t.stop() and t.pc.run('-RestoreAuto').returncode == 0 and ' fan ' not in t.calls() and not t.writes(), 'razer off the list, %s: turned off, nothing written' % n)
+    # on the list, but it says no to the real speed: with a pid, by name, left on record by an earlier run, or only later in the run
+    no = {'status': {'0d88': 5}}
+    ts = [(n, Blade(mk, c, razer=r)) for n, c, r in [('its pid in the config', {'pid': '0x028b'}, no), ('backend razer', {'backend': 'razer'}, no), ('on record', {'pid': '0x028b'}, no), ('away at the start', {'pid': '0x028b'}, {'absent': True})]]
+    for n, t in ts:
+        if n == 'on record':
+            t.put('razer.state', '4 manual 26 4 manual 26')
+            json.dump({'razer': None, 'razerDirect': True, 'headers': {}}, open(os.path.join(t.pc.dir, 'fan-defaults.json'), 'w'))
+        t.pc.start()
+    time.sleep(3)
+    ts[3][1].pc.set(razer=no)
+    time.sleep(12)
+    for n, t in ts:
+        ok(not [w for w in t.writes() if w.startswith('0d01')] and not t.manual() and not t.record() and 'does not answer every question' in t.pc.log(), 'razer, one read is refused, %s: not driven, with the laptop (%s)' % (n, t.writes()))
+        t.pc.set(razer={})
+        ok(t.driven(20) is not None and t.stop() and not t.manual(), 'razer, %s: it answers them all now: driven' % n)
+
+
+@test
+def razer_which_way(mk):
+    """razer-cli only where the own way finds nothing at the start, or by order; one way per run"""
+    todo = [('no device', {}, {'absent': True}, 'cli'), ('it does not answer', {}, {'busy': True}, 'cli'), ('razerVia cli', {'razerVia': 'cli'}, {}, 'cli'), ('razerVia direct, no device', {'razerVia': 'direct'}, {'absent': True}, 'wait'), ('both there', {}, {}, 'direct')]
+    ts = [(n, how, Blade(mk, dict({'backend': 'razer'}, **c), {'FANCURVE_TEST_HANGMS': '12000'}, cli=True, razer=r)) for n, c, r, how in todo]
+    for _, _, t in ts:
+        t.pc.start()
+    for n, how, t in ts:
+        if how == 'cli':
+            ok(t.pc.until(lambda: 'auto fan rpm' in t.calls(), 40) is not None and not t.writes(), 'razer way, %s: razer-cli drives' % n)
+            ok(t.pc.until(lambda: t.now().get('measured') is False, 15) is not None, 'razer way, %s: its speed is not called a reading (%s)' % (n, t.now()))
+            ok(n != 'razerVia cli' or t.file('razer.log') == '', 'razer way, %s: the device is not touched' % n)
+            # the device is there now: this run stays with its way
+            t.pc.set(razer={})
+        elif how == 'wait':
+            time.sleep(2)
+            ok(t.calls() == '' and ' error: ' in t.pc.log(), 'razer way, %s: razer-cli is not started' % n)
+            t.pc.set(razer={})
+            ok(t.driven(20) is not None and t.calls() == '', 'razer way, %s: found when it comes, and driven' % n)
+        else:
+            ok(t.driven() is not None and t.calls() == '', 'razer way, %s: the own way' % n)
+    time.sleep(5)
+    for n, how, t in ts:
+        ok(how != 'cli' or not t.writes(), 'razer way, %s: no change in the middle of a run' % n)
+        ok(t.stop(40) and not t.record() and (t.calls().rstrip().endswith('auto fan auto') and not t.writes() if how == 'cli' else not t.manual() and t.calls() == ''), 'razer way, %s: handed back the same way' % n)
+
+
+@test
+def razer_never_both(mk):
+    """while a call of our own is still in the driver no razer-cli is started, whoever wants it; the way is chosen when it is back"""
+    rec = {'razer': 'C:\\no-such-dir\\razer-cli.exe', 'headers': {}}
+    hang, away, fine = {'hang': True}, {'absent': True}, {}
+    # (what, config, on record?, after the hang, who drives then)
+    todo = [('backend razer', {'backend': 'razer'}, 0, fine, 'direct'), ('its pid', {'pid': '0x028b'}, 0, fine, 'direct'), ('nothing in the config', {}, 0, fine, 'direct'), ('on record', {}, 1, fine, 'direct'),
+            ('backend razer, then no device', {'backend': 'razer'}, 0, away, 'cli'), ('nothing in the config, then no device', {}, 0, away, 'cli'), ('on record, then no device', {}, 1, away, 'cli'),
+            ('then one read is refused', {'pid': '0x028b', 'razerVia': 'direct'}, 0, {'status': {'0d88': 5}}, 'none'), ('then a model off the list', {}, 0, {'pid': '0270'}, 'none')]
+    ts = []
+    for n, c, r, after, who in todo:
+        t = Blade(mk, c, cli=True, razer=dict(after if 'pid' in after else {}, **hang))
+        if r:
+            t.put('razer.state', '0 manual 26 0 manual 26')
+            json.dump(rec, open(os.path.join(t.pc.dir, 'fan-defaults.json'), 'w'))
+        t.pc.start()
+        ts.append((n, after, who, t))
+    time.sleep(9)
+    for n, after, who, t in ts:
+        ok(' hangs' in t.file('razer.log') and t.calls() == '' and t.restarted() == 0 and t.pc.loop() is not None, 'razer hangs at the start, %s: razer-cli is not started beside it, the loop runs (%s)' % (n, t.calls()[:60]))
+    for _, after, _, t in ts:
+        t.pc.set(razer=after)
+    for n, after, who, t in ts:
+        if who == 'direct':
+            good = t.driven(30) is not None and t.calls() == ''
+        elif who == 'cli':
+            good = t.pc.until(lambda: 'fan rpm' in t.calls(), 45) is not None and not t.writes()
+        else:
+            time.sleep(3)
+            good = not t.writes() and ' fan ' not in t.calls()
+        ok(good, 'razer hangs at the start, %s, the call has come back: %s' % (n, {'direct': 'the own way drives', 'cli': 'razer-cli drives', 'none': 'nobody drives'}[who]))
+    for n, _, who, t in ts:
+        ok(t.stop(40) and not t.manual() and not t.record() if who != 'cli' else t.stop(40) and not t.record() and t.calls().rstrip().endswith('fan auto'), 'razer hangs at the start, %s: stopped, handed back' % n)
+    # it hangs while the fan is driven: the loop, the watcher after a dead loop, the stop and -RestoreAuto keep to it too
+    t = Blade(mk, {'backend': 'razer'}, cli=True)
+    t.pc.start()
+    t.driven()
+    t.pc.set(razer=hang)
+    t.hot(95)
+    time.sleep(3)
+    kill(t.pc.loop())
+    time.sleep(8)
+    ok(t.calls() == '', 'razer hangs while driven at 95 C, the loop ended by force: no razer-cli beside it')
+    ok(t.stop(40) and t.pc.run('-RestoreAuto').returncode == 1 and t.calls() == '' and t.record(), 'razer hangs, stopped and -RestoreAuto: no razer-cli beside it, still on record')
+    t.pc.set(razer={})
+    ok(t.pc.run('-RestoreAuto').returncode == 0 and not t.manual() and not t.record() and t.calls() == '', 'razer hangs no more, -RestoreAuto: handed back')
+    # a driver that is only slow: each call comes back after it was given up, then razer-cli has the device alone
+    t = Blade(mk, {'backend': 'razer'}, cli=True, razer={'slow': 1200})
+    t.pc.start()
+    ok(t.pc.until(lambda: 'fan rpm' in t.calls(), 40) is not None and not t.writes() and t.restarted() == 0, 'razer, every call far too slow: razer-cli drives')
+    n = t.file('razer.log').count(' ask ')
+    time.sleep(3)
+    ok(t.file('razer.log').count(' ask ') == n and t.stop(40), 'razer, every call far too slow: nothing of ours is asked beside razer-cli')
+    # both useless for good: a quiet log
+    t = Blade(mk, cli=True, razer={'busy': True})
+    open(t.cli, 'w').write('exit 3')
+    t.pc.start()
+    time.sleep(32)
+    l = [x for x in t.pc.log().splitlines() if ' fan: ' in x]
+    ok(len(l) <= 4 and t.stop(40), 'razer, neither way answers: said once (%d lines)' % len(l))
+
+
+@test
+def razer_slow_hand_back(mk):
+    """a device whose calls all come back, only far too late: every hand-back goes on to razer-cli, after the last call has ended"""
+    rec = lambda t: json.dump({'razer': t.cli, 'headers': {}}, open(os.path.join(t.pc.dir, 'fan-defaults.json'), 'w'))
+    stands = lambda t: (t.put('razer.state', '0 manual 26 0 manual 26'), open(os.path.join(t.pc.dir, 'rpm'), 'w').write('2600'))
+    env = {'FANCURVE_TEST_HANGMS': '10000'}
+    back = lambda t: t.calls().rstrip().endswith('fan auto') and not os.path.exists(os.path.join(t.pc.dir, 'rpm')) and not t.record()
+    from concurrent.futures import ThreadPoolExecutor
+
+    def one(a):
+        how, ms = a
+        slow = {'slow': ms}
+        if how in ('-RestoreAuto', '-RestoreAuto, a model off the list', '-RestoreAuto, razerVia direct', 'the next start, backend lhm', 'the next start, a model off the list'):
+            off = {'pid': '0270'} if 'off' in how else {}
+            t = Blade(mk, {'razerVia': 'direct'} if 'direct' in how else {'backend': 'lhm'} if 'lhm' in how else {}, env, cli=True, razer=dict(slow, **off))
+            stands(t)
+            rec(t)
+            t0 = time.time()
+            if how.startswith('-R'):
+                code = t.pc.run(*['-RestoreAuto']).returncode
+                good = code == 0
+            else:
+                t.pc.start()
+                good = t.pc.until(lambda: back(t), 35) is not None
+                t.stop(45)
+        else:
+            t = Blade(mk, {'backend': 'razer'}, env, cli=True, razer=slow if 'razer-cli drove' in how else {})
+            t.pc.start()
+            drives = (lambda: 'fan rpm' in t.calls()) if 'razer-cli drove' in how else (lambda: t.manual())
+            good = t.pc.until(drives, 40) is not None
+            t.pc.loop()
+            t.pc.set(razer=slow)
+            t0 = time.time()
+            if 'ended by force' in how:
+                kill(t.pc.loop())
+                good &= t.pc.until(lambda: 'fan auto' in t.calls(), 32) is not None and t.pc.until(lambda: 'restore-auto: fan back to auto' in t.pc.log(), 5) is not None
+                # stopped in the pause of the watcher: the record is there for the next loop, Turn off clears it
+                good &= t.stop(60) and t.pc.run('-RestoreAuto').returncode == 0
+            else:
+                good &= t.stop(60)
+        return how, ms, good and back(t), time.time() - t0, t.pc.log()[-300:]
+    todo = [(h, ms) for h in ('-RestoreAuto', 'the loop ended by force, razer-cli drove', 'the loop ended by force, the own way drove', 'stopped, the own way drove') for ms in (1200, 2500, 5000)]
+    todo += [(h, 2500) for h in ('-RestoreAuto, a model off the list', '-RestoreAuto, razerVia direct', 'the next start, backend lhm', 'the next start, a model off the list', 'stopped, razer-cli drove')]
+    with ThreadPoolExecutor(6) as ex:
+        for how, ms, good, s, l in ex.map(one, todo):
+            ok(good, 'razer, %d ms per call, %s: handed back by razer-cli (%.0f s)%s' % (ms, how, s, '' if good else ' ' + l))
+    # a call that never comes back: the end in time, no razer-cli beside it. One that does while the hand-back waits: razer-cli
+    for later in (False, True):
+        t = Blade(mk, env=env, cli=True, razer={'hang': True})
+        stands(t)
+        rec(t)
+        t0 = time.time()
+        p = t.pc.start('-RestoreAuto')
+        if later:
+            time.sleep(6)
+            t.pc.set(razer={'absent': True})
+        t.pc.until(lambda: p.poll() is not None, 40)
+        s = time.time() - t0
+        ok(s < 28 and (p.poll() == 0 and back(t) if later else p.poll() == 1 and t.calls() == '' and t.record()), 'razer hangs, -RestoreAuto, %s (%.0f s)' % ('it comes back after 6 s: razer-cli hands back' if later else 'for good: given up in time, still on record', s))
+    # full speed only from a razer-cli that ran and said no: never because it could not be started, whenever the hang ends
+    def late(sec):
+        t = Blade(mk, env=env, cli=True, razer={'hang': True})
+        stands(t)
+        rec(t)
+        p = t.pc.start('-RestoreAuto')
+        time.sleep(sec)
+        t.pc.set(razer={})
+        t.pc.until(lambda: p.poll() is not None, 40)
+        return sec, 'fan rpm' not in t.calls() and (p.poll() == 0 and not t.record() and ('fan auto' in t.calls() or not t.manual()) or p.poll() == 1 and t.record()), '%s, %s' % (p.poll(), t.calls().split('\n'))
+    with ThreadPoolExecutor(6) as ex:
+        for sec, good, what in ex.map(late, (2, 4, 7, 9, 13, 17)):
+            ok(good, 'razer, a hang that ends %d s after -RestoreAuto began: auto, or still on record, never 5000 rpm (%s)' % (sec, what))
+    # Turn off while it hangs: in time, whether it began a moment ago or long before, with a razer-cli and without
+    def stop(a):
+        cli, wait = a
+        t = Blade(mk, {'backend': 'razer'}, env, cli=cli)
+        t.pc.start()
+        t.driven()
+        t.pc.set(razer={'hang': True})
+        time.sleep(wait)
+        t0 = time.time()
+        gone = t.stop(50)
+        return cli, wait, gone and t.record() and 'fan rpm' not in t.calls(), time.time() - t0
+    with ThreadPoolExecutor(4) as ex:
+        for cli, wait, good, s in ex.map(stop, ((True, 3), (True, 14), (False, 3), (False, 14))):
+            ok(good and s < 18, 'razer hangs for %d s, then Turn off, %s razer-cli: ended after %.0f s, on record' % (wait, 'with' if cli else 'no', s))
+    # the other way round: razer-cli hangs, the device answers
+    t = Blade(mk, {'razerVia': 'cli', 'pid': '0x028b'}, dict(env, FANCURVE_TEST_RAZERMS='3000'), cli=True)
+    stands(t)
+    rec(t)
+    open(os.path.join(t.pc.dir, 'hang'), 'w').close()
+    ok(t.pc.run('-RestoreAuto').returncode == 0 and not t.manual() and not t.record() and not [p for _, p in noted(t.pc.dir, '.pid') if running(p)], 'razer-cli hangs, -RestoreAuto: ended, then handed back by the own way')
+
+
+@test
+def razer_last_speed(mk):
+    """onExit "fallback" and -RestoreAuto: the way that hands the fan back sets the last speed, on record or not"""
+    def one(a):
+        n, c, hw, cli, rec, want = a
+        t = Blade(mk, dict({'pid': '0x028b', 'onExit': 'fallback', 'fallbackRpm': 4000}, **c), cli=cli, razer=hw)
+        t.put('razer.state', '0 manual 26 0 manual 26')
+        if cli:
+            open(os.path.join(t.pc.dir, 'rpm'), 'w').write('2600')
+        if rec:
+            json.dump({'razer': t.cli if cli else None, 'razerDirect': not cli, 'headers': {}}, open(os.path.join(t.pc.dir, 'fan-defaults.json'), 'w'))
+        r = t.pc.run('-RestoreAuto').returncode
+        good = r == 0 and {'direct': t.rpm() == 4000 and ' fan ' not in t.calls(), 'cli': t.calls().rstrip().endswith('fan rpm 4000') and not any(w.startswith('0d01') for w in t.writes()), 'auto': not t.manual() and 'fan rpm' not in t.calls() and not t.record()}[want]
+        return n, rec, good, '%d, %s, %s' % (r, ' '.join(t.state()), t.calls().split('\n'))
+    todo = [(n, c, hw, cli, rec, want) for rec in (True, False) for n, c, hw, cli, want in (
+        ('no razer-cli', {}, {}, False, 'direct'), ('razer-cli there', {}, {}, True, 'direct'), ('the device far too slow', {}, {'slow': 1200}, True, 'cli'), ('no device', {}, {'absent': True}, True, 'cli'),
+        ('razerVia cli', {'razerVia': 'cli'}, {}, True, 'cli'), ('onExit auto', {'onExit': 'auto'}, {}, False, 'auto'))]
+    todo += [('a model off the list', {'pid': None}, {'pid': '0270'}, True, True, 'auto'), ('a model off the list, razerVia cli', {'pid': None, 'razerVia': 'cli'}, {'pid': '0270'}, True, True, 'cli auto')]
+    from concurrent.futures import ThreadPoolExecutor
+    for x in todo[-1:]:
+        # razer-cli takes it back here: the device's own state is not its
+        t = Blade(mk, dict({'onExit': 'fallback'}, **x[1]), cli=True, razer=x[2])
+        json.dump({'razer': t.cli, 'headers': {}}, open(os.path.join(t.pc.dir, 'fan-defaults.json'), 'w'))
+        ok(t.pc.run('-RestoreAuto').returncode == 0 and t.calls().rstrip().endswith('fan auto') and not t.record(), 'razer last speed, %s: back in auto, no speed set (%s)' % (x[0], t.calls().split('\n')))
+    with ThreadPoolExecutor(5) as ex:
+        for n, rec, good, what in ex.map(one, todo[:-1]):
+            ok(good, 'razer last speed, %s, %s: as the config says (%s)' % (n, 'on record' if rec else 'no record', what))
+
+
+@test
+def razer_records(mk):
+    """a fan an earlier run left on record: handed back by whichever way works, whoever wrote the record"""
+    gone = 'C:\\no-such-dir\\razer-cli.exe'
+    old, new = {'razer': gone, 'headers': {}}, {'razer': None, 'razerDirect': True, 'headers': {}}
+    todo = [('of 2.1.3, its razer-cli gone', old, {}, {}, False), ('of this version', new, {}, {}, False), ('of this version, only razer-cli works now', new, {}, {'absent': True}, True), ('the config says razerVia cli, there is none', new, {'razerVia': 'cli'}, {}, False),
+            ('another laptop', old, {}, {'pid': '0270'}, False), ('backend lhm by now', old, {'backend': 'lhm'}, {}, False)]
+    for how in ('-RestoreAuto', 'the next start'):
+        ts = []
+        for n, r, c, hw, cli in todo:
+            t = Blade(mk, c, cli=cli, razer=hw)
+            t.put('razer.state', '4 manual 26 4 manual 26')
+            if cli:
+                open(os.path.join(t.pc.dir, 'rpm'), 'w').write('2600')
+            json.dump(r, open(os.path.join(t.pc.dir, 'fan-defaults.json'), 'w'))
+            ts.append((n, cli, t))
+        if how == '-RestoreAuto':
+            for n, cli, t in ts:
+                x = t.pc.run('-RestoreAuto').returncode
+                back = not os.path.exists(os.path.join(t.pc.dir, 'rpm')) if cli else t.state()[:2] == ['4', 'auto'] and t.state()[4] == 'auto'
+                ok(x == 0 and back and not t.record(), 'razer record %s, %s: handed back, the record gone (%d, %s)' % (n, how, x, ' '.join(t.state())))
+            continue
+        for _, _, t in ts:
+            t.pc.start()
+        for n, cli, t in ts:
+            if n.startswith(('another', 'backend')):
+                ok(t.pc.until(lambda: 'the razer fan is back in auto' in t.pc.log(), 15) is not None and not t.manual() and not t.record(), 'razer record %s, %s: handed back, then left alone' % (n, how))
+            elif cli:
+                ok(t.pc.until(lambda: 'fan rpm' in t.calls(), 40) is not None, 'razer record %s, %s: driven on' % (n, how))
+            elif 'razerVia' not in n:
+                ok(t.pc.until(lambda: t.rpm() == 3000, 15) is not None and t.state()[0] == '4', 'razer record %s, %s: driven on' % (n, how))
+            t.stop(40)
+            ok(not t.manual() if not cli else not os.path.exists(os.path.join(t.pc.dir, 'rpm')), 'razer record %s, %s: stopped, the fan in auto' % (n, how))
+
+
+@test
+def razer_fan_wear(mk):
+    """the check of a fan that gets slower works on the real speed: the slower fan of the two, at the speed set"""
+    # nothing learned: the speed set stays the one of the curve
+    t = Blade(mk, {'learning': False}, razer={'real': [2600, 2900]})
+    t.pc.start()
+    base = lambda: rd(os.path.join(t.pc.dir, 'fan-health.json')).get('base') or {}
+    # 2 min after the start and half a minute of a steady speed, then the first sample; the file is complete after a stop
+    time.sleep(170)
+    ok(t.stop() and 'reports no rpm back' not in t.pc.log(), 'razer fan wear: never called a fan without a reading')
+    b = base().get('fan-wear|fan|3000') or {}
+    ok(b.get('n') and b['sy'] == 2600 * b['n'] and b['su'] == 3000 * b['n'], 'razer fan wear: 2600 rpm read at 3000 set (%s)' % (b or list(base())))
+
+
+@test
+def razer_info(mk):
+    """-RazerInfo reads and writes nothing, on disk neither"""
+    t = Blade(mk, razer={'power': [4, 4], 'real': [2700, 2900]})
+    files = lambda: sorted(os.listdir(t.pc.dir))
+    was = files()
+    r = t.pc.run('-RazerInfo')
+    ok(r.returncode == 0 and all(x in r.stdout for x in ('RZ09-0423NEG3', '1532:028b, Razer Blade 17 (2022)', 'power mode and fan: 4 (custom), auto', 'Zone 1: real speed: 2700 rpm', 'Zone 2: real speed: 2900 rpm', 'Answers: 6 of 6', ' ms')), 'razer info: device, modes, speeds, times (%s)' % r.stdout)
+    ok(not t.writes() and files() == was, 'razer info: nothing written (%s)' % files())
+    for n, hw, says in [('another PC', dict(maker='Dell Inc.'), 'no Razer laptop'), ('no device', dict(razer={'absent': True}), 'Device: none'), ('another laptop', dict(razer={'pid': '0270'}), 'a model nobody tried yet')]:
+        t = Blade(mk, **hw)
+        r = t.pc.run('-RazerInfo')
+        ok(r.returncode == (0 if n == 'another laptop' else 1) and says in r.stdout and not t.writes(), 'razer info, %s: says so (%d)' % (n, r.returncode))
+
+
 def main():
     global bad
     ap = argparse.ArgumentParser()

@@ -465,6 +465,10 @@ pub fn cores() -> Vec<Vec<usize>> {
         b[..n as usize / sz].iter().filter(|x| x.Relationship == RelationProcessorCore).map(|x| (0..64).filter(|i| x.ProcessorMask >> i & 1 != 0).collect()).collect()
     }
 }
+/// ends the call another thread of this program waits in, when the driver lets it
+pub fn cancel_io<T>(t: &std::thread::JoinHandle<T>) {
+    unsafe { windows_sys::Win32::System::IO::CancelSynchronousIo(t.as_raw_handle() as HANDLE) };
+}
 /// a program on PATH
 pub fn on_path(exe: &str) -> Option<String> {
     std::env::split_paths(&std::env::var_os("PATH")?).map(|d| d.join(exe)).find(|p| p.is_file()).map(|p| p.to_string_lossy().into_owned())

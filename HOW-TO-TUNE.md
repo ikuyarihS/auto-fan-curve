@@ -15,7 +15,9 @@ shows the backend the script logged
 
 | App line | Meaning |
 |---|---|
+| `Fan control: Razer laptop fans, set by this app itself (...)` | razer backend of the Rust version: 2000..5000 rpm in steps of 100, the real speed is shown |
 | `Fan control: Razer laptop through razer-cli` | razer backend, 2000..5000 rpm in steps of 100 |
+| `This Razer laptop (...) is new to this app: ...` | the Rust version on a Razer laptop nobody tried yet: its speed is shown, no fan is set until the config says `"backend": "razer"` |
 | `Fan control: board fan headers through LibreHardwareMonitor` | lhm backend: board fan headers, rpm sent as a percent of maxRpm |
 | `Fan control: ThinkPad fan (...)` | thinkpad backend (the Rust version only): a Lenovo ThinkPad's fan, 7 steps from minRpm to maxRpm |
 | `Monitor only: the fan is never changed` | backend none: temps are read, nothing is written |
@@ -49,6 +51,9 @@ v1.1.0). When both are missing it falls back to `Core Max` and logs
 
 Headless check, no window: `FanCurveApp.exe --show <fan-curve.json>` shows the config and the fan backend.
 
+Razer laptops: the Rust version drives the fan itself, with no `razer-cli` to download (`rust/README.md`).
+`fan-curve.exe -RazerInfo` shows what the laptop's fan device answers and writes nothing.
+
 ThinkPads (the Rust version, `rust/README.md`): the fan has 7 steps instead of an rpm to set, and how fast a step turns
 differs per model. `minRpm` is step 1 (the slowest), `maxRpm` is step 7 (the fastest), a speed in between is rounded up to
 the next step, so read the curve as "how far between slowest and fastest" and watch the speed the window shows. Too loud at
@@ -71,7 +76,8 @@ GCC and this app both write fan speeds; only one may own the fans.
    as a percent of maxRpm: watch for drift, not for the gap.)
 5. `(re-assert)` applies to the razer backend only: every `verifyEveryLoops` polls (default 5, so every 15 s at
    `intervalSec` 3) the script reads the fan back and writes the rpm again when it is not in manual mode at the set
-   rpm; that log line carries `(re-assert)` after the rpm, before `| why...`.
+   rpm; that log line carries `(re-assert)` after the rpm, before `| why...`. The Rust version writes at most three such
+   lines in 10 minutes and says so; the fan is set again every time.
 6. If the rpm keeps drifting on lhm, do not fight it: set `"backend": "none"` (monitor only) and let GCC drive the
    fans, or turn GCC's fan control off for good.
 
@@ -90,7 +96,7 @@ Each fan curve listens to its own temperature: `headers[].source` names it (`cpu
 `fan-status.json` `temps`, or several = the hottest of them). The app's Settings, Fans shows and edits it per header.
 
 Laptops: on the razer backend (Razer Blade, e.g. the Blade 17 2022) per-header control stays off (log
-`headers: off on the razer backend`): razer-cli drives the laptop's fans as one pair from the single curve, exactly as
+`headers: off on the razer backend`): the laptop's fans are driven as one pair from the single curve, exactly as
 in v1.0, and the config gets no `"headers"` key. Same install and update path. It also stays off on any other backend
 (razer-cli stopped resolving, so auto fell back to lhm or none) when the config has a Razer key (`razerCli`, `pid`) or
 the machine has a battery (Win32_Battery present: a laptop; a failed check counts as one), log
@@ -368,7 +374,7 @@ more than 2 h old or dated more than 10 min ahead) it compares the CPU temp as i
 and says so once in the log (`health: no indoor estimate (...): the thermal check compares the CPU temp as it is, as
 before 1.2.2, so a hotter room can read as a weaker cooler until the estimate comes back`), and once when the estimate
 is back. Bins built before any estimate keep comparing the CPU temp as it is. The Rust version (2.1.3) never reads a finished bin against a colder room than the one it
-was built at (the estimate follows the weather, a heated room does not), and has no `learn-pinned` check while `learnUpPct` is under 10. A laptop fan that reports no rpm back (razer-cli gives none)
+was built at (the estimate follows the weather, a heated room does not), and has no `learn-pinned` check while `learnUpPct` is under 10. A laptop fan that reports no rpm back (razer-cli gives none; the Rust version reads it itself)
 has no `fan-wear` check (logged once: `health: the laptop fan reports no rpm back: no fan-wear check`); its thermal and
 learn-pinned checks run.
 
@@ -540,7 +546,8 @@ maxRpm the ceiling; boost, room floor and ramp-down still apply on top.
 | `cpuSource` | CPU temp source: `lhm` = LibreHardwareMonitor, which needs the CPU temp driver (section 1); an older config's other sources keep working (app/README.md, Legacy) | `lhm` | `lhm` | CPU temp missing (install the CPU temp driver, section 1) |
 | `calibrateHoldSec` | -Calibrate: seconds each of the 5 levels is held before its steady temp is logged | 60 | script: at least 5 | calibrate temps not steady yet (raise) |
 | `perHeader` | `true`: per-header control runs even with a Razer key (`razerCli`, `pid`) or a battery (section 2a); never on the razer backend | none (off on a laptop or a Razer config) | `true` only | a desktop on a UPS kept on the single curve (set it) |
-| `razerCli` | path of razer-cli.exe for the razer backend; missing or wrong = razer-cli.exe next to the script, in `razer-ctl\`, else on PATH; none found under `backend` auto = the next backend | detected | a real path | razer backend not picked (set it) |
+| `razerCli` | path of razer-cli.exe for the razer backend; missing or wrong = razer-cli.exe next to the script, in `razer-ctl\`, else on PATH; none found under `backend` auto = the next backend. The Rust version needs none | detected | a real path | razer backend not picked (set it) |
+| `razerVia` | the Rust version only: `auto` = the program drives a Razer laptop's fan itself, razer-cli only when that finds no device or gets no answer at the start; `direct` or `cli` = that way only. A model nobody tried yet is driven by neither until `backend` is `razer` | `auto` | one of the three | one way makes trouble (force the other) |
 | `lhmDll` | path of LibreHardwareMonitorLib.dll (board fans and temps); missing or wrong = next to the script or in `lhm\`; none found = no LHM fans and temps | detected | a real path | lhm backend or LHM temps missing (set it) |
 
 ## 4. Tuning procedure
@@ -622,7 +629,8 @@ Cool-first recipe:
   and on, which forgets its last reading.
 - The lhm backend never writes a pump or cooler header (pump, AIO, liquid, coolant, cooler, water) and never a GPU fan.
 - A `razer-cli` that does not answer within 10 s is ended and tried again after a growing pause (5 to 60 s, v1.2.5); the
-  log says `razer-cli ... did not answer`. The fan keeps its last speed meanwhile, as razer-cli is the only way to set it;
+  log says `razer-cli ... did not answer`. The fan keeps its last speed meanwhile, as razer-cli is the only way to set it
+  there (the Rust version sets it itself: a call ends after 0.6 s);
   a write that makes it faster (the hard ceiling, the fallback, a rising curve) does not wait: it is tried at every poll,
   3 s at most.
   `nvidia-smi` (the GPU temp when LibreHardwareMonitor reads none): the same after 5 s, with no GPU temp until it answers.

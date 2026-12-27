@@ -33,6 +33,12 @@ pub fn signals(cfg: &Path) -> J {
         None => l.filter(|_| log_fresh),
     };
     let speeds = st.as_ref().map(|s| s.j.get("headers").items().iter().filter(|h| h.get("role").text() != "empty").filter_map(|h| Some((h.get("name").text(), net::rint(h.get("rpm").num()?).into()))).collect()).unwrap_or_default();
+    // a Razer laptop's fan, only where its real speed is read
+    let speeds: Vec<(String, J)> = match now[3] {
+        Some(r) if st.is_none() && crate::app::state::reported(&auto, &log) && auto.j.get("now").get("measured").bool() == Some(true) => vec![("Laptop fan".into(), net::rint(r).into())],
+        _ => speeds,
+    };
+    let razer = auto.fresh && auto.j.get("fans").items().first().is_some_and(|f| f.get("mode").text() == "razer");
     let health = st.as_ref().map(|s| s.j.get("health")).unwrap_or(auto.j.get("health"));
     let warnings: Vec<J> = health.items().iter().filter(|h| h.is_obj() && (st.is_some() || auto.fresh)).map(|h| obj! { "level" => "warn", "message" => h.get("message").text() }).chain(auto.lost().into_iter().map(|t| obj! { "level" => "warn", "message" => t })).collect();
     let control = match (Control::read(cfg).pin_rpm, now[3]) {
@@ -40,6 +46,8 @@ pub fn signals(cfg: &Path) -> J {
         (Some(r), _) if log_fresh || st.is_some() => obj! { "by" => "app", "rpm" => r, "pinned" => true },
         (_, Some(r)) if log_fresh && log.state.is_empty() => obj! { "by" => "app", "rpm" => net::rint(r) },
         _ if st.as_ref().is_some_and(|s| s.j.get("headers").items().iter().any(|h| h.get("mode").text() == "software")) => obj! { "by" => "app" },
+        // driven, but its speed cannot be read now
+        _ if razer && log.state.is_empty() => obj! { "by" => "app" },
         _ => obj! { "by" => "firmware" },
     };
     let profile = if auto.fresh { auto.j.get("profile").clone() } else { J::Null };
@@ -129,6 +137,22 @@ mod tests {
         std::fs::write(d.join("fan-curve.log"), format!("{l}2026-01-05 08:00:03 exit: fan back to auto (razer)\n")).unwrap();
         let s = signals(&c);
         assert_eq!((s.get("fans.control").get("by").text().as_str(), s.get("fans.app_running").bool()), ("firmware", Some(false)));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+    #[test]
+    fn a_razer_laptop_sends_the_real_speed_only() {
+        let d = dir("razer");
+        let c = d.join("fan-curve.json");
+        std::fs::write(d.join("fan-curve.log"), "2026-01-05 08:00:00 fan backend: razer (direct, x)\n2026-01-05 08:00:00 cpu=70 gpu=50 avg=70.0 -> 3500 rpm fan=3400 | curve=3500\n").unwrap();
+        let say = |now: &str| {
+            std::fs::write(d.join("fan-auto.json"), format!(r#"{{"at":"{}","fans":[{{"name":"fan","mode":"razer","setRpm":3500}}],"now":{{"cpu":70,{now}}}}}"#, win::now().iso())).unwrap();
+            let s = signals(&c);
+            (s.get("fans.speeds").compact(), s.get("fans.control").compact())
+        };
+        assert_eq!(say(r#""rpm":3400,"measured":true"#), (r#"{"Laptop fan":3400}"#.into(), r#"{"by":"app","rpm":3400}"#.into()));
+        // not read: nothing is made up, and the app still has the fan
+        assert_eq!(say(r#""rpm":null,"measured":true"#), ("{}".into(), r#"{"by":"app"}"#.into()));
+        assert_eq!(say(r#""rpm":3500,"measured":false"#), ("{}".into(), r#"{"by":"app","rpm":3500}"#.into()));
         let _ = std::fs::remove_dir_all(&d);
     }
 }

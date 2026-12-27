@@ -40,6 +40,9 @@ def norm(line, d):
     # the Rust program knows one backend more
     s = s.replace('unknown (auto, razer, thinkpad, lhm or none)', 'unknown (auto, razer, lhm or none)')
     s = flat(s)
+    # since 2.2.0 the Rust program does not call a speed "the curve value" when it is only a step on the way there
+    s = s.replace(' rpm (the curve value) in about ', ' rpm in about ')
+    s = s.replace('(the curve value plus the room floor or target mode)', '(the curve plus the room floor or target mode)')
     # the two JSON readers word the same refusal differently
     s = re.sub(r'(reload refused, the last good headers keep running \(read again each poll until fixed\): )(?!headers not valid|the config is not).*', r'\1<json error>', s)
     s = re.sub(r'(unreadable \().*(\): (?:learning|every header|the baselines))', r'\1<json error>\2', s)

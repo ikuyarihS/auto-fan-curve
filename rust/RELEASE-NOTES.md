@@ -3,6 +3,16 @@
 - Two programs of 1.2 and 4.7 MB; no .NET, no browser engine, no graphics driver. About 10 MB of private memory for all three processes with the window closed.
 - If the control loop crashes or hangs, a watcher hands the fans back to the board and starts it again. Helper programs end with it.
 
+**New in 2.2.0: Razer laptops need no razer-cli and nothing else from Razer.** The app talks to the laptop's fan device itself: no download, no driver. Your settings need no change; a config that names `razerCli` and `pid` takes the new way by itself. A device that does not answer no longer stops fan control: a call ends after 0.6 s, where a hanging razer-cli cost 10 s each time. It drives the Blade 14 (2023), 15 (2022), 16 (2023 to 2025) and 17 (2022) by itself; another Razer laptop shows its speed and is driven once the config says `"backend": "razer"`. Mice and keyboards are never touched.
+
+**New in 2.2.0:** on a Razer laptop the window, the log and Paceline show the speed the fan really has, not the one that was set, and the warning about a fan that gets slower works there too. `fan-curve.exe -RazerInfo` shows the device and its answers and writes nothing. razer-cli is only used where the new way finds no device; `"razerVia"` in the config forces one way (`direct` or `cli`).
+
+**New in 2.2.0:** a Razer laptop that answers but takes no speed gets its own automatic back, so its fan never stays at an old speed. A speed is tried again every 30 s, and the window says so. Tested on one real laptop, a Blade 17 (2022): there the fans stop at 3700 rpm in the Balanced power mode, whatever is set.
+
+**Fixed in 2.2.0:** when another program keeps putting a Razer fan back to automatic, it is set again each time but the log no longer fills up.
+
+**Fixed in 2.2.0:** when the fan control does not answer, the text under the chart says so. Before, it went on showing the last countdown ("in about 3 s"). It also no longer calls the speed the fan is heading for "the curve value", because the chart can show another one for the curve at that second.
+
 **Fixed in 2.1.3:** "The CPU runs hotter than it used to" came up after a cold night. The room is not measured but estimated from the weather, so a cold night looked like a cold room and the CPU as too hot for it. The warning now also needs a CPU that is hotter in real degrees. The other side of it: when your room really is colder than in the first days, a weaker cooler is noticed later.
 
 **Fixed in 2.1.3:** the warning "has needed its full learned boost" no longer comes up when the profile allows the learner less than +10%. With so small a limit a fan at it says nothing about your cooling.
@@ -49,6 +59,6 @@
 
 **New on real hardware.** Every decision was compared with 1.x on recorded and made-up readings. It has driven real fans on two machines, since 25 December 2026: a PC (Gigabyte, ITE IT8689E, Ryzen 7 7800X3D, RTX 5070: a case fan, a CPU fan and a pump) and a Razer Blade laptop through razer-cli. Before that, in the shadow mode on the PC, it found the same fan headers and read the same temperatures as 1.x within normal noise. Start with the read-only shadow mode yourself: it reads, decides and logs next to your running 1.x and never writes a fan. The steps are in the README, "Try it beside 1.x".
 
-- Works with boards that have an ITE Super I/O chip (most Gigabyte boards, some ASRock, MSI and Biostar), with Razer laptops through razer-cli and with Lenovo ThinkPads. On other boards stay on 1.x.
+- Works with boards that have an ITE Super I/O chip (most Gigabyte boards, some ASRock, MSI and Biostar), with Razer laptops and with Lenovo ThinkPads. On other boards stay on 1.x. Laptops of other makers (Asus, Dell, HP, MSI) are not supported: temperatures are shown and nothing is written to them, as each has a hidden way of its own to the fan.
 - Needs the PawnIO driver, as 1.x does, and an installed 1.x for its settings file.
 - It does not update itself, and 1.x does not offer it as an update.

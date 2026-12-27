@@ -99,8 +99,18 @@ fn polled<'a>(a: &'a Auto, l: &Log) -> Option<&'a J> {
     let n = a.j.get("now");
     (a.fresh && n.is_obj() && !matches!(l.state.as_str(), "exit" | "fallback")).then_some(n)
 }
+/// the last thing in the log is a fan that did not answer, later than the last report: a countdown in that one is no longer true
+pub fn no_answer(a: &Auto, l: &Log, now: T) -> bool {
+    // whoever drives the fan says so at every poll: an old line is from one that has ended
+    let new = |t: T| now.since(t) <= 90.0 && T::parse(&a.j.get("at").text()).is_none_or(|at| t.since(at) > 0.0);
+    let fan = ["fan device", "razer-cli", "the laptop refused the command", "the laptop does not know the command"];
+    l.last.contains(" error: ") && fan.iter().any(|t| l.last.contains(t)) && l.last.get(..19).and_then(|t| T::parse(&t.replace(' ', "T"))).is_some_and(new)
+}
 /// why the fan is not on the curve, as the fan task says it; "" = it says nothing
 pub fn why(a: &Auto, l: &Log) -> String {
+    if l.state != "exit" && no_answer(a, l, win::now()) {
+        return "the fan control does not answer now, so the speed stays as it was; it is tried again and again".into();
+    }
     polled(a, l).map_or_else(|| l.why.clone(), |n| n.get("why").text())
 }
 /// CPU, GPU, their average that the curve goes by, and the fan's rpm
@@ -109,6 +119,17 @@ pub fn now(a: &Auto, l: &Log) -> [Option<f64>; 4] {
         return ["cpu", "gpu", "avg", "rpm"].map(|k| n.get(k).num());
     }
     [&l.cpu, &l.gpu, &l.avg, &l.rpm].map(|t| t.replace(',', "").parse().ok())
+}
+/// is the fan's rpm only the speed set? A Razer laptop through razer-cli reads none back, and an older fan task says nothing about it
+pub fn set_only(a: &Auto, l: &Log) -> bool {
+    match polled(a, l) {
+        Some(n) => n.get("measured").bool() != Some(true) && a.j.get("fans").items().first().is_some_and(|f| f.get("mode").text() == "razer"),
+        None => l.rpm_set && l.backend == "razer",
+    }
+}
+/// a Razer laptop nobody tried yet: what to do to have its fan driven, as the fan task says it
+pub fn untried(l: &Log) -> Option<String> {
+    (l.backend == "none" && l.backend_why.starts_with("this Razer laptop")).then(|| format!("T{}.", &l.backend_why[1..]))
 }
 /// does a fan task report the readings now? One that ended leaves its last ones behind
 pub fn reported(a: &Auto, l: &Log) -> bool {
@@ -122,6 +143,8 @@ pub struct Log {
     pub gpu: String,
     pub avg: String,
     pub rpm: String,
+    /// it is the speed asked for: the line has none that was read
+    pub rpm_set: bool,
     pub time: String,
     /// monitor, fallback, exit or ""
     pub state: String,
@@ -173,7 +196,8 @@ impl Log {
                     l.state = if m.contains(" monitor-only") { "monitor".into() } else { String::new() };
                     l.rpm = if m.contains("-> ") && !m.contains(" target=") { word(m, "-> ") } else { word(m, " target=") };
                     let head = m.split(" | ").next().unwrap_or("");
-                    if head.contains(" fan=") {
+                    l.rpm_set = !head.contains(" fan=");
+                    if !l.rpm_set {
                         l.rpm = word(head, " fan=");
                     } else if l.state == "monitor" {
                         l.rpm = "-".into();
@@ -208,9 +232,11 @@ impl Log {
                 l.state = "exit".into();
                 if let Some(r) = m.strip_prefix("exit: set ") {
                     l.rpm = r.split(' ').next().unwrap_or("").into();
+                    l.rpm_set = true;
                 }
             } else if let Some(r) = m.strip_prefix("fallback ") {
                 l.rpm = r.split(' ').next().unwrap_or("").into();
+                l.rpm_set = true;
                 l.state = "fallback".into();
             }
         }
@@ -234,8 +260,12 @@ impl Log {
     pub fn backend_line(&self) -> String {
         match self.backend.as_str() {
             "lhm" => format!("Fan control: board fan headers ({})", self.backend_why.replace("LibreHardwareMonitor, ", "")),
-            "razer" => "Fan control: Razer laptop fans through razer-cli".into(),
+            "razer" => match self.backend_why.strip_prefix("direct, ") {
+                Some(w) => format!("Fan control: Razer laptop fans, set by this app itself ({w})"),
+                None => "Fan control: Razer laptop fans through razer-cli".into(),
+            },
             "thinkpad" => format!("Fan control: ThinkPad fan ({})", self.backend_why),
+            "none" if untried(self).is_some() => untried(self).unwrap_or_default(),
             "none" => format!("Fan control: none, temps are shown and no fan is set ({})", self.backend_why),
             "" => "Fan control: not in the log yet".into(),
             b => format!("Fan control: {b}"),
@@ -303,4 +333,44 @@ pub fn fan_names(cfg: &Path) -> Vec<String> {
         }
     }
     v
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn a_razer_laptop_says_what_its_speed_is_and_who_sets_it() {
+        let d = std::env::temp_dir().join(format!("fancurve-state-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let c = d.join("fan-curve.json");
+        let log = |t: &str| {
+            std::fs::write(d.join("fan-curve.log"), format!("2026-01-05 08:00:00 start pid=1\n{t}")).unwrap();
+            Log::read(&c)
+        };
+        let none = Auto::default();
+        let l = log("2026-01-05 08:00:00 fan backend: razer (direct, Razer Blade 17 (2022), USB id 028b)\n2026-01-05 08:00:03 cpu=60 gpu=50 avg=60 -> 3000 rpm fan=2900 | curve=3000\n");
+        assert_eq!(l.backend_line(), "Fan control: Razer laptop fans, set by this app itself (Razer Blade 17 (2022), USB id 028b)");
+        assert!(l.rpm == "2900" && !set_only(&none, &l) && untried(&l).is_none());
+        let l = log("2026-01-05 08:00:00 fan backend: razer (razer-cli answered (C:\\x\\razer-cli.exe))\n2026-01-05 08:00:03 cpu=60 gpu=50 avg=60 -> 3000 rpm | curve=3000\n");
+        assert!(l.backend_line().ends_with("through razer-cli") && l.rpm == "3000" && set_only(&none, &l));
+        // the fan task's own file: who read it says so, and one before that did not read it
+        for (measured, set) in [(",\"measured\":true", false), (",\"measured\":false", true), ("", true)] {
+            std::fs::write(d.join("fan-auto.json"), format!(r#"{{"at":"{}","fans":[{{"mode":"razer"}}],"now":{{"rpm":3000{measured}}}}}"#, win::now().iso())).unwrap();
+            assert_eq!(set_only(&Auto::read(&c), &l), set, "{measured}");
+        }
+        // a fan that does not answer: said, and no countdown that is no longer true; a later report ends it, so does a dead fan task
+        let auto = |ago: f64| Auto { j: J::parse(&format!(r#"{{"at":"{}","fans":[],"now":{{"rpm":3000,"why":"in about 3 s"}}}}"#, win::now().plus(-ago).iso())).unwrap(), fresh: ago <= 90.0 };
+        let err = |ago: f64, t: &str| log(&format!("{} error: {t}\n", win::now().plus(-ago).iso().replace('T', " ")));
+        for t in ["razer-cli fan rpm 3000 did not answer in 10 s and was ended", "the fan device was busy; a faster fan does not wait", "the fan device gave only answers for another program", "the last call to the fan device still hangs", "the laptop's fan device is not there; next try in 5 s", "the laptop refused the command 0x0d01 (zone 1, status 3)"] {
+            assert!(why(&auto(20.0), &err(5.0, t)).starts_with("the fan control does not answer now"), "{t}");
+            assert!(why(&auto(200.0), &err(5.0, t)).starts_with("the fan control does not answer now"), "{t}");
+            assert_eq!((why(&auto(2.0), &err(5.0, t)).as_str(), why(&auto(400.0), &err(300.0, t)).contains("answer now")), ("in about 3 s", false), "{t}");
+        }
+        assert_eq!(why(&auto(20.0), &err(5.0, "nvidia-smi did not answer")), "in about 3 s");
+        let l = log("2026-01-05 08:00:00 fan backend: none (this Razer laptop (USB id 0270) is new to this app: its fan speed is shown, no fan is set. To let it)\n");
+        assert_eq!(l.backend_line(), "This Razer laptop (USB id 0270) is new to this app: its fan speed is shown, no fan is set. To let it.");
+        assert!(log("2026-01-05 08:00:00 fan backend: none (backend none: monitor-only)\n").backend_line().starts_with("Fan control: none"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
 }
