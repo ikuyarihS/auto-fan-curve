@@ -293,7 +293,7 @@ pub const LEGACY: &str = "Older CPU sources";
 /// only the window reads these: no restart of the fan task
 pub const COLOURS: &str = "Temperature colours";
 /// labels, ranges and texts of app/ConfigStore.cs (Settings, Symptoms, ReactiveStore.Fields)
-pub const FIELDS: [Field; 31] = [
+pub const FIELDS: [Field; 32] = [
     f("minRpm", "Min fan", 2000.0, 8000.0, 100.0, "rpm", CURVE, Some(2600.0), "Too loud when idle: lower it. Too warm when idle: raise it."),
     f("maxRpm", "Max fan", 2000.0, 8000.0, 100.0, "rpm", CURVE, Some(5000.0), "The fan's top speed (at most 5000 on a Razer laptop; on a ThinkPad the speed of its fastest step). Give the last curve point this speed too."),
     f("fallbackRpm", "Without a reading", 2000.0, 8000.0, 100.0, "rpm", CURVE, Some(4000.0), "The speed it runs at while no temperature can be read."),
@@ -305,6 +305,7 @@ pub const FIELDS: [Field; 31] = [
     f("rampDownEverySec", "Slow down every", 1.0, 120.0, 1.0, "s", "rampDownEnabled", Some(15.0), "How often it slows. You hear the steps: raise it."),
     f("hysteresisC", "Drop before it slows", 0.0, 10.0, 1.0, "°C", TIMING, Some(3.0), "How far the temperature falls before the fan slows. Goes up and down all the time: raise it."),
     f("avgSamples", "Readings to average", 1.0, 10.0, 1.0, "", TIMING, Some(4.0), "More = calmer, less = quicker to react."),
+    f("spikeC", "Short spike from", 0.0, 20.0, 1.0, "°C", TIMING, Some(crate::engine::SPIKE_C), "Laptops: a jump this far up that is gone after a reading or two does not keep the fan fast. 0 = every jump counts."),
     f("intervalSec", "Check every", 1.0, 30.0, 1.0, "s", TIMING, Some(3.0), "How often it reads the temperatures and sets the fans. Less = quicker to react."),
     f("cpuTargetC", "CPU target", 40.0, 100.0, 1.0, "°C", TARGET, Some(75.0), "The fan speeds up while the CPU is over this."),
     f("gpuTargetC", "GPU target", 40.0, 100.0, 1.0, "°C", TARGET, Some(70.0), "The fan speeds up while the graphics card is over this."),
@@ -349,6 +350,11 @@ fn field_error(f: &Field, v: f64) -> Option<String> {
 }
 pub fn curve_of(c: &J) -> Curve {
     c.get("curve").items().iter().filter_map(|p| Some((p.arr().first()?.dbl()?, p.arr().get(1)?.dbl()?))).collect()
+}
+/// a profile's own curve of the laptop fan set to `v`; None = the file has no such profile any more
+pub fn lap_curve_edit(j: &J, name: &str, v: &Curve) -> Option<Edit> {
+    let k = j.get("profiles").entries().iter().find(|x| x.0.trim().eq_ignore_ascii_case(name.trim()))?.0.clone();
+    Some((vec!["profiles".into(), k, "laptop".into(), "curve".into()], crate::engine::curve_json(v)))
 }
 pub fn curve_text(c: &Curve) -> String {
     c.iter().map(|p| format!("{}:{}", net::g(p.0), net::g(p.1))).collect::<Vec<_>>().join(",")

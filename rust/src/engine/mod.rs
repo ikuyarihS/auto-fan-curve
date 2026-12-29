@@ -258,7 +258,18 @@ pub struct Engine {
     tgt_down_every: f64,
     tgt_prev: Option<f64>,
     tgt_down_at: T,
-    samples: Vec<f64>,
+    recent: Vec<Reading>,
+    /// the last minutes: when, the temperature, the CPU's watts, the GPU's load
+    past: Vec<(T, [Option<f64>; 3])>,
+    jump: Option<Jump>,
+    /// every reading of the last `AGAIN_SEC`, whatever was made of it: was it this hot a moment ago?
+    lately: Vec<(T, f64)>,
+    pub spike_c: f64,
+    /// polls in a row in which every temperature was really read
+    real: usize,
+    plain: Plain,
+    /// the curve's offset with the trim it would have if every reading counted
+    lap_plain: f64,
     current: i32,
     loop_n: i64,
     curve_t: i32,
@@ -269,9 +280,12 @@ pub struct Engine {
     avg_now: Option<f64>,
     /// this poll's reason why the fan is not on the curve; "" = it is
     why_now: String,
+    /// the speed the curve asks for in this poll, all that the profile and learning do to it included
+    curve_now: Option<i32>,
     boost_from: T,
     prev_boost: i32,
     boost_drop: i32,
+    drop_why: &'static str,
     last_change: T,
     last_sig: String,
     loop_rpm: i32,
@@ -366,11 +380,67 @@ pub fn stop_asked(stop: &std::path::Path, auto_path: &std::path::Path) -> bool {
 pub const GPU_LOAD: &str = "gpu load";
 pub const TLOG_HEAD: &str = "time,profile,ceiling,cpu,gpu,cpuW,gpuLoad,fans,cpuMHz,cpuMaxMHz";
 const BOOST_SHORT_SEC: f64 = 20.0;
+/// "spikeC" when the config has none: a reading this far over the ones before it, gone after a reading or two, is a short
+/// spike. 0 = every reading counts, as in 2.2.0
+pub const SPIKE_C: f64 = 4.0;
+/// how far back the readings before a jump are looked at
+const SPIKE_SEC: f64 = 30.0;
+/// A spike that comes again within this time is not a short one but how the load is: every reading counts, as in 2.2.0. In
+/// seconds, not readings, so it holds at every "Check every"
+const AGAIN_SEC: f64 = 90.0;
+/// What is usual is the middle of the last minutes. So for half of this time after a rise every reading counts (noise on heat
+/// that lasts is no spike), and an idle moment shorter than that changes nothing
+const USUAL_SEC: f64 = 240.0;
+const RISE_C: f64 = 3.0;
+
+/// one reading of the hotter of CPU and GPU. `hot`: it is of a jump that may be a short spike
+struct Reading {
+    at: T,
+    v: f64,
+    hot: bool,
+}
+/// a jump of the temperature, and the fan as it was before it
+struct Jump {
+    from: T,
+    run: usize,
+    /// readings since that are down again; with two in a row it was a spike
+    calm: usize,
+    spike: bool,
+    /// at or under this it is back where it was: the hottest of the readings before, and 1 C for the noise
+    top: f64,
+    curve_t: i32,
+    hyst_since: Option<T>,
+    rpm: i32,
+}
 
 pub fn default_config() -> J {
     let c = [(50, 2600), (60, 3000), (68, 3500), (74, 4000), (80, 4600), (86, 5000)];
     obj! { "backend" => "auto", "onExit" => "auto", "intervalSec" => 3, "avgSamples" => 4, "hysteresisC" => 3, "minRpm" => 2600, "maxRpm" => 5000, "fallbackRpm" => 4000, "verifyEveryLoops" => 5,
         "curve" => c.iter().map(|p| J::Arr(vec![p.0.into(), p.1.into()])).collect::<Vec<_>>() }
+}
+/// The one fan as it would be if every reading counted (spikeC 0), a step per poll beside the real one. While a temperature is
+/// not read, and for the first readings after it, the real fan is never slower than this one
+#[derive(Default)]
+struct Plain {
+    curve_t: i32,
+    hyst_since: Option<T>,
+    loop_rpm: i32,
+    down_at: Option<T>,
+    rpm: i32,
+    at: Option<T>,
+}
+/// so many real readings after a lost one before anything may be taken for a spike again
+pub const REAL_N: usize = 3;
+/// The settings of a new install. A Razer laptop starts calmer (tried on a Blade 17, 2026-12-29); its numbers are here and
+/// nowhere else. A fan-curve.json that is there is never changed: Settings has the same three
+pub fn first_config(razer: bool) -> J {
+    let mut d = default_config();
+    if razer {
+        for (k, v) in [("avgSamples", J::from(10)), ("rampDownEverySec", 6.into()), ("boostEnabled", false.into())] {
+            d.set(k, v);
+        }
+    }
+    d
 }
 /// an on/off value: true, "true" in any case, 1
 pub fn cfg_on(v: &J) -> bool {
@@ -415,9 +485,13 @@ struct Why<'a> {
     curve: i32,
     held: i32,
     hold_left: f64,
-    hold_c: &'a str,
     boost: i32,
+    /// what keeps it over the curve
     extra: Vec<String>,
+    /// too hot: the reason of the ceiling
+    ceil: Option<&'a str>,
+    firmware: bool,
+    pin: bool,
     hold_floor: i32,
     settle: i32,
     ramp_on: bool,
@@ -426,39 +500,35 @@ struct Why<'a> {
     next_drop: f64,
     poll: f64,
 }
-/// the plain sentence the app shows under the chart; only the reasons that act now
+/// the plain sentence the app shows under the chart: what the fan does now, and why. "" = it is on the curve
 fn why_plain(w: Why) -> String {
+    if let Some(c) = w.ceil {
+        let what = if c.starts_with("sensor loss") || c.starts_with("no ") { "A temperature is not read any more" } else { "Too hot" };
+        return format!("{what}: {}", if w.firmware { "the ThinkPad's own firmware runs the fan until that is over" } else { "full speed until that is over" });
+    }
     if w.fan == w.curve {
         return String::new();
     }
+    if w.pin {
+        return format!("Held at {} rpm, as you set it; the curve asks for {}", w.fan, w.curve);
+    }
     let poll = if w.poll <= 0.0 { 1.0 } else { w.poll };
-    let mut p = vec![];
+    let over = w.settle - w.curve;
+    let extra = if w.extra.is_empty() { "its slowest speed now".to_string() } else { w.extra.join(" and ") };
     if w.boost > 0 {
-        p.push(format!("boost: temp rising fast, +{} rpm", w.boost));
+        return format!("Warming up fast: {} rpm for a moment, {} over the curve", w.fan, w.fan - w.curve);
     }
     let hl = if w.held > w.curve && w.hold_left > 0.0 { w.hold_left } else { 0.0 };
-    let down = w.boost == 0 && w.fan > w.settle;
-    let eta = |hl: f64, ramp: bool| why_eta(w.fan, w.settle, w.hold_floor, hl, ramp, w.step, w.every, w.next_drop);
-    let t = eta(hl, w.ramp_on);
-    if down && hl > 0.0 && t > eta(0.0, w.ramp_on) {
-        p.push(format!("hysteresis: the curve step stays at {} rpm (the curve at this temp is {}) for up to {} s more (temp within {} C of the last step)", w.held, w.curve, hl.ceil(), w.hold_c));
+    if w.fan > w.settle {
+        let t = why_eta(w.fan, w.settle, w.hold_floor, hl, w.ramp_on, w.step, w.every, w.next_drop);
+        let when = if t > 0.0 { format!("in about {} s", (t / poll).ceil() * poll) } else { "in a moment".into() };
+        let stay = if over > 0 { format!("; that is {over} over the curve: {extra}") } else { String::new() };
+        return format!("Cooling down: {} rpm, {} {when}{stay}", w.fan, w.settle);
     }
-    p.extend(w.extra);
-    if w.boost == 0 && w.settle > w.curve && w.fan >= w.settle {
-        p.push(format!("the room floor or target mode keeps it at {} rpm, {} over the curve", w.settle, w.settle - w.curve));
+    if over > 0 {
+        return format!("{} rpm, {over} over the curve: {extra}", w.fan);
     }
-    if down && w.ramp_on && t > eta(hl, false) {
-        p.push(format!("slow ramp-down: easing down from {} rpm, -{} rpm every {} s", w.fan, w.step, net::g(w.every)));
-    }
-    if down {
-        // no "the curve value" here: the chart names the curve at this second, and this is where the fan is heading
-        let to = if w.settle == w.curve { "" } else { " (the curve plus the room floor or target mode)" };
-        p.push(format!("{} -> {} rpm{to} in about {} s", w.fan, w.settle, (t / poll).ceil() * poll));
-    }
-    if p.is_empty() {
-        p.push(format!("fan {} rpm, curve {} rpm", w.fan, w.curve));
-    }
-    p.join("; ")
+    format!("On the way to {} rpm, the speed of the curve", w.curve)
 }
 
 /// how the loop ended
@@ -494,7 +564,7 @@ impl Engine {
             }
             c
         } else {
-            let d = default_config();
+            let d = first_config(!sim && crate::razer::this_pc());
             note = if !temps_given && !opt.dry && !opt.shadow && !opt.list_profiles {
                 match files::write_atomic(&cfg_path, &d.pretty()) {
                     Ok(_) => format!("config: none found, wrote defaults to {}", cfg_path.display()),
@@ -682,7 +752,14 @@ impl Engine {
             tgt_down_every: 15.0,
             tgt_prev: None,
             tgt_down_at: net::T_MIN,
-            samples: vec![],
+            recent: vec![],
+            past: vec![],
+            jump: None,
+            lately: Vec::new(),
+            spike_c: SPIKE_C,
+            real: 100,
+            plain: Plain::default(),
+            lap_plain: 0.0,
             current: 0,
             loop_n: 0,
             curve_t: 0,
@@ -691,9 +768,11 @@ impl Engine {
             boost_until: net::T_MIN,
             avg_now: None,
             why_now: String::new(),
+            curve_now: None,
             boost_from: net::T_MIN,
             prev_boost: 0,
             boost_drop: 0,
+            drop_why: "short boost",
             last_change: net::T_MIN,
             last_sig: String::new(),
             loop_rpm: 0,
@@ -858,6 +937,7 @@ impl Engine {
             }
         }
         self.hyst_hold = self.cnum("hysteresisHoldSec", 60.0).clamp(0.0, 600.0);
+        self.spike_c = self.cnum("spikeC", SPIKE_C).clamp(0.0, 50.0);
         if self.sim {
             let v = |s: &str| if s == "-" || s.is_empty() { Ok(None) } else { s.parse::<f64>().map(Some).map_err(|_| (1, format!("-SimTemps: {s} is not a temp"))) };
             for t in self.opt.sim_temps.clone().split([',', ';', ' ']).filter(|t| !t.is_empty()) {
@@ -1111,7 +1191,179 @@ impl Engine {
         self.log_dropped += 1;
     }
 
+    // ---- the average the curve goes by ----
+    /// a temperature that was read before is not read now: its last value stands in for it
+    fn unread(&self) -> bool {
+        self.parts.iter().any(|p| p.since.is_some())
+    }
+    /// One poll into the memory of what is usual here, the only place that fills it: before the learner and the average ask,
+    /// and in every poll, also in one with no temperature. A value that only stands in for a reading says nothing: in that poll
+    /// every reading counts again, no spike stays open, and what is "before" a jump starts with the readings after it
+    fn note_poll(&mut self, now: T) {
+        self.past.retain(|p| now.since(p.0) <= USUAL_SEC);
+        let t = hotter(self.counted(false), self.counted(true)).filter(|_| !self.unread());
+        self.real = if t.is_some() { self.real.saturating_add(1) } else { 0 };
+        if t.is_none() {
+            self.no_spike();
+            self.past.iter_mut().for_each(|p| p.1[0] = None);
+        }
+        self.past.push((now, [t, self.cpu_w, self.gpu_load]));
+    }
+    /// The middle one of the last 5 readings, and the usual one: the middle one of the minutes before them. A reading or two
+    /// never decide the first, and a short idle moment never the second
+    fn usual(&self, k: usize) -> Option<(f64, f64)> {
+        let mid = |v: &[f64]| {
+            let mut v = v.to_vec();
+            v.sort_by(f64::total_cmp);
+            v[v.len() / 2]
+        };
+        let v: Vec<f64> = self.past.iter().filter_map(|p| p.1[k]).collect();
+        // too little seen to tell
+        let (old, new) = v.split_at(v.len().checked_sub(5).filter(|n| *n >= 3)?);
+        Some((mid(new), mid(old)))
+    }
+    /// is the CPU's or the GPU's load higher than usual?
+    pub fn load_risen(&self) -> bool {
+        self.usual(1).is_some_and(|(n, u)| n > (u * 1.2).max(u + 3.0)) || self.usual(2).is_some_and(|(n, u)| n > u + 20.0)
+    }
+    /// Takes a reading in. A jump counts at once, as every reading does. When it is gone after a reading or two, and two in a
+    /// row are back where it was before and not over the target, it was a short spike, unless there was one a moment ago: it no longer counts in the average,
+    /// and the fan goes straight back to where it was. More hot readings than that, a temperature that climbs, or a
+    /// temperature or load over what is usual here, and all of them count again
+    fn take_reading(&mut self, v: f64, n: usize, now: T) {
+        let over = self.source_err(&self.lap_src()).is_some_and(|e| e > 0.0);
+        if self.recent.last().is_some_and(|r| now.since(r.at) > SPIKE_SEC) {
+            self.no_spike();
+        }
+        while self.recent.len() > n.max(4) && now.since(self.recent[0].at) > SPIKE_SEC {
+            self.recent.remove(0);
+        }
+        // only readings since the last lost one, this one not counted
+        let since = self.recent.len().saturating_sub(self.real.saturating_sub(1));
+        let calm: Vec<f64> = self.recent[since..].iter().filter(|r| !r.hot).map(|r| r.v).collect();
+        // "before" is not the bottom of an idle moment either
+        let usual = self.usual(0);
+        let top = calm.iter().copied().chain(usual.map(|u| u.1)).fold(f64::MIN, f64::max);
+        let hot = self.spike_c > 0.0 && calm.len() >= REAL_N && v > top + self.spike_c;
+        // was it over what is normal now a moment ago too? Asked of the readings themselves, so it holds whatever they were
+        // taken for then: a spike, a burst that counts, heat that lasted, one next to a lost reading
+        let mut mid = calm.clone();
+        mid.sort_by(f64::total_cmp);
+        self.lately.retain(|s| now.since(s.0) <= AGAIN_SEC);
+        let again = hot && {
+            // at least half as high, or an ordinary reading would do
+            let mid = mid[mid.len() / 2];
+            self.lately.iter().any(|s| s.1 > mid + self.spike_c.max((v - mid) / 2.0))
+        };
+        self.lately.push((now, v));
+        self.recent.push(Reading { at: now, v, hot });
+        if hot {
+            if again && self.jump.as_ref().is_none_or(|j| j.spike) {
+                return self.no_spike();
+            }
+            match &mut self.jump {
+                Some(j) if j.calm == 0 => j.run += 1,
+                // up again before it was known to be over: the fan before the first one counts
+                Some(j) if !j.spike => (j.from, j.run, j.calm) = (now, 1, 0),
+                _ => self.jump = Some(Jump { from: now, run: 1, calm: 0, spike: false, top: top + 1.0, curve_t: self.curve_t, hyst_since: self.hyst_since, rpm: self.current }),
+            }
+            let lasts = self.jump.as_ref().is_some_and(|j| j.run > 2 || now.since(j.from) >= 9.0);
+            if lasts || self.recent.iter().filter(|r| r.hot).count() > 2 {
+                self.no_spike();
+            }
+            return;
+        }
+        if self.jump.is_some() && (self.load_risen() || usual.is_none_or(|(n, u)| n > u + RISE_C)) {
+            return self.no_spike();
+        }
+        let Some(j) = &mut self.jump else { return };
+        if j.spike || v <= j.top && !over {
+            j.calm += 1;
+        } else {
+            // down from the peak, but not back
+            j.calm = 0;
+            j.run = 0;
+        }
+        if j.calm == 2 && !j.spike {
+            j.spike = true;
+            if self.curve_t > j.curve_t {
+                (self.curve_t, self.hyst_since) = (j.curve_t, j.hyst_since.or(Some(j.from)));
+            }
+            if self.current > j.rpm {
+                (self.boost_drop, self.drop_why) = (self.current - j.rpm, "short spike");
+            }
+        }
+        let climbs = j.spike && (over || calm.last().is_some_and(|c| *c > j.top) && v > j.top);
+        if climbs || !self.recent.iter().any(|r| r.hot) {
+            self.no_spike();
+        }
+    }
+    fn no_spike(&mut self) {
+        self.jump = None;
+        self.recent.iter_mut().for_each(|r| r.hot = false);
+    }
+    /// the average of the last `n` readings, without a short spike that is over
+    fn average(&self, n: usize) -> f64 {
+        let all = &self.recent[self.recent.len().saturating_sub(n)..];
+        let over = self.jump.as_ref().is_some_and(|j| j.spike);
+        let v: Vec<f64> = all.iter().filter(|r| !(over && r.hot)).map(|r| r.v).collect();
+        v.iter().sum::<f64>() / v.len().max(1) as f64
+    }
+
+    /// One step of `Plain`: the same rules as in `poll`, with the average of all readings and the trim of 2.2.0. `short`: what a
+    /// short boost that ended gives back; `e`: target mode, how far over the target and whether that rises
+    fn plain_step(&mut self, n: usize, hc: f64, floor: i32, boost: i32, short: i32, e: Option<(f64, bool)>, now: T) {
+        let all = &self.recent[self.recent.len().saturating_sub(n)..];
+        let avg = all.iter().map(|r| r.v).sum::<f64>() / all.len().max(1) as f64;
+        let own = std::mem::replace(&mut self.lap_off, self.lap_plain);
+        let (up, down) = (self.curve_rpm(avg), self.curve_rpm(avg + hc));
+        self.lap_off = own;
+        let p = &mut self.plain;
+        if p.curve_t == 0 || up >= p.curve_t {
+            (p.curve_t, p.hyst_since) = (up, None);
+        } else if now.since(*p.hyst_since.get_or_insert(now)) >= self.hyst_hold {
+            p.curve_t = up;
+        } else {
+            p.curve_t = p.curve_t.min(down);
+        }
+        let mut base = p.curve_t;
+        if let Some((e, rising)) = e {
+            let mut step = 0;
+            if p.loop_rpm == 0 {
+                p.loop_rpm = p.curve_t;
+            }
+            if e > 0.0 && rising && p.loop_rpm < self.max_rpm {
+                step = self.tgt_max_step.min(((e * self.tgt_gain / 100.0).ceil() * 100.0).max(100.0) as i32);
+            } else if e < -self.tgt_margin && p.loop_rpm > p.curve_t && p.down_at.is_none_or(|t| now.since(t) >= self.tgt_down_every) {
+                (step, p.down_at) = (-self.tgt_down_step, Some(now));
+            }
+            p.loop_rpm = (p.loop_rpm + step).min(self.max_rpm).max(p.curve_t);
+            base = p.loop_rpm;
+        }
+        let want = self.max_rpm.min(base.max(floor) + boost);
+        let was = p.rpm;
+        p.rpm = if was == 0 || want >= was || !self.ramp_on {
+            want
+        } else if short > 0 {
+            want.max(was - short)
+        } else if p.at.is_none_or(|t| now.since(t) >= self.ramp_every) {
+            want.max(was - self.ramp_step)
+        } else {
+            was
+        };
+        if let (Some(r), false) = (self.ctl.pin_rpm, self.per_header) {
+            self.plain.rpm = self.valid_rpm(r);
+        }
+        if self.plain.rpm != was {
+            self.plain.at = Some(now);
+        }
+    }
+
     // ---- the single curve ----
+    /// what the one fan follows, with the last value of what is lost
+    fn lap_src(&self) -> Vec<(String, f64)> {
+        [("cpu", self.counted(false)), ("gpu", self.counted(true))].into_iter().filter_map(|(k, v)| Some((k.to_string(), v?))).collect()
+    }
     fn update_laptop_curve(&mut self) {
         let Some(l) = self.prof().map(|p| p.laptop.clone()) else { return };
         self.lap_pts = match &l.curve {
@@ -1120,8 +1372,15 @@ impl Engine {
         };
         self.lap_shift = l.shift;
         let span = (self.max_rpm - self.min_rpm).max(100) as f64;
-        let trim = if self.trims_on() && !self.per_header { self.trim("fan") } else { 0.0 };
-        self.lap_trim = net::away(trim * span / 100.0 / 100.0) as i32 * 100;
+        let on = self.trims_on() && !self.per_header;
+        let mut trim = if on { self.trim("fan") } else { 0.0 };
+        let plain = self.lap_lr.as_ref().filter(|_| on).map_or(trim, |lr| lr.plain_trim(&self.prof_name, trim));
+        if self.real <= REAL_N {
+            trim = plain;
+        }
+        let rpm = |t: f64| net::away(t * span / 100.0 / 100.0) as i32 * 100;
+        self.lap_plain = l.offset + rpm(plain) as f64;
+        self.lap_trim = rpm(trim);
         self.lap_off = l.offset + self.lap_trim as f64;
         self.lap_min = self.max_rpm.min(self.min_rpm.max(l.min.map(|m| self.valid_rpm(m)).unwrap_or(self.min_rpm)));
         self.lap_max = self.lap_min.max(self.max_rpm.min(l.max.map(|m| self.valid_rpm(m)).unwrap_or(self.max_rpm)));
@@ -1309,6 +1568,12 @@ impl Engine {
         let (wall, now) = (self.now(), self.steady());
         self.select_profile(now);
         self.update_ceiling(cpu, gpu);
+        self.note_poll(now);
+        if let Some(mut lr) = self.lap_lr.take() {
+            let (src, gone) = (self.lap_src(), self.unread());
+            self.settle_spike(&mut lr, "fan", &src, gone, now);
+            self.lap_lr = Some(lr);
+        }
         self.update_laptop_curve();
         let verify = self.loop_n % self.verify_every() == 0;
         if self.per_header {
@@ -1336,18 +1601,16 @@ impl Engine {
         let (cpu_c, gpu_c) = (self.counted(false), self.counted(true));
         let lost = self.parts.iter().any(|p| p.since.is_some());
         let tmax = hotter(cpu_c, gpu_c).unwrap_or(0.0);
-        if self.samples.is_empty() || cpu.is_some() || cpu_c.is_none() || !self.ceil || self.cpu_null >= 2 {
-            self.samples.push(tmax);
-        }
         let n = net::rint(self.cnum("avgSamples", 4.0)).max(1.0) as usize;
-        while self.samples.len() > n {
-            self.samples.remove(0);
+        if self.recent.is_empty() || cpu.is_some() || cpu_c.is_none() || !self.ceil || self.cpu_null >= 2 {
+            self.take_reading(tmax, n, now);
         }
-        let tavg = self.samples.iter().sum::<f64>() / self.samples.len() as f64;
+        let tavg = self.average(n);
         self.update_ambient();
         // 1 the curve, hysteresis on the way down
         let hc = self.cnum("hysteresisC", 3.0);
         let up = self.curve_rpm(tavg);
+        self.curve_now = Some(up);
         let down = self.curve_rpm(tavg + hc);
         if self.curve_t == 0 || up >= self.curve_t {
             self.curve_t = up;
@@ -1370,27 +1633,34 @@ impl Engine {
         };
         self.prev_raw2 = self.prev_raw;
         self.prev_raw = Some(tmax);
-        if self.boost_on && held && tavg >= self.boost_min_c {
+        // the boost goes by all readings, also when a spike is left out of the average
+        let all = &self.recent[self.recent.len().saturating_sub(n)..];
+        if self.boost_on && held && all.iter().map(|r| r.v).sum::<f64>() / all.len().max(1) as f64 >= self.boost_min_c {
             if now >= self.boost_until {
                 self.boost_from = now;
             }
             self.boost_until = now.plus(self.boost_hold);
         }
         let boost = if self.boost_on && now < self.boost_until { self.boost_rpm } else { 0 };
+        let mut short = 0;
         if boost == 0 && self.prev_boost > 0 && self.boost_until.since(self.boost_from) < BOOST_SHORT_SEC {
-            self.boost_drop = self.prev_boost;
+            short = self.prev_boost;
+            (self.boost_drop, self.drop_why) = (self.boost_drop.max(self.prev_boost), "short boost");
         }
         self.prev_boost = boost;
         // 3b target mode
         let mut base = self.curve_t;
-        let (mut tgt_note, mut act) = (String::new(), "");
+        let mut tgt_note = String::new();
+        let mut tgt = None;
         if self.target_mode {
+            let act;
             let e = [cpu_c.map(|c| c - self.cpu_target), gpu_c.map(|g| g - self.gpu_target)].into_iter().flatten().reduce(f64::max).unwrap_or(0.0);
             if self.loop_rpm == 0 {
                 self.loop_rpm = self.curve_t;
             }
             let mut step = 0;
             let rising = self.tgt_prev.is_none_or(|p| e >= p);
+            tgt = Some((e, rising));
             if e > 0.0 && rising {
                 if self.loop_rpm >= self.max_rpm {
                     act = "at max";
@@ -1439,7 +1709,7 @@ impl Engine {
             ramp = "down direct".into();
         } else if self.boost_drop > 0 {
             target = want.max(r_cur - self.boost_drop);
-            ramp = format!("down -{} (short boost)", r_cur - target);
+            ramp = format!("down -{} ({})", r_cur - target, self.drop_why);
         } else if since >= self.ramp_every {
             target = want.max(r_cur - self.ramp_step);
             ramp = format!("down -{}", r_cur - target);
@@ -1448,6 +1718,18 @@ impl Engine {
             ramp = format!("hold {}s", net::n(self.ramp_every - since, 0));
         }
         self.boost_drop = 0;
+        self.plain_step(n, hc, floor, boost, short, tgt, now);
+        if self.real <= REAL_N {
+            let p = &self.plain;
+            if p.curve_t > self.curve_t {
+                (self.curve_t, self.hyst_since) = (p.curve_t, p.hyst_since);
+            }
+            self.loop_rpm = self.loop_rpm.max(p.loop_rpm);
+            if p.rpm > target {
+                target = p.rpm;
+                ramp = "not read: every reading counts".into();
+            }
+        }
         if let (Some(p), false) = (self.ctl.pin_rpm, self.per_header) {
             target = self.valid_rpm(p);
             ramp = "pinned".into();
@@ -1466,9 +1748,7 @@ impl Engine {
             self.lap_lr = None;
         }
         if !self.per_header && !self.ceil && self.ctl.pin_rpm.is_none() && self.learn_on() {
-            let mut src: Vec<(String, f64)> = vec![];
-            src.extend(cpu_c.map(|c| ("cpu".to_string(), c)));
-            src.extend(gpu_c.map(|g| ("gpu".to_string(), g)));
+            let src = self.lap_src();
             if let Some(err) = self.source_err(&src) {
                 let mut lr = self.lap_lr.take().unwrap_or_else(learn::Learn::new);
                 let span = (self.max_rpm - self.min_rpm).max(100) as f64;
@@ -1490,10 +1770,10 @@ impl Engine {
         if target != up {
             let mut extra = vec![];
             if self.target_mode && base > self.curve_t {
-                extra.push(format!("target mode: +{} rpm over the curve to hold CPU {} C / GPU {} C ({act})", base - self.curve_t, net::g(self.cpu_target), net::g(self.gpu_target)));
+                extra.push(format!("it keeps the CPU under {} C and the GPU under {} C", net::g(self.cpu_target), net::g(self.gpu_target)));
             }
             if floor > self.min_rpm && floor >= base && floor > up {
-                extra.push(format!("+{} rpm: room is warm", floor - self.min_rpm));
+                extra.push("the room is warm".into());
             }
             let left = self.hyst_since.filter(|_| self.curve_t > up).map(|s| (self.hyst_hold - now.since(s)).max(0.0)).unwrap_or(0.0);
             let hold_floor = self.max_rpm.min(base.max(floor));
@@ -1502,7 +1782,8 @@ impl Engine {
             let hs = self.cfg.get("hysteresisC").text();
             let poll = self.cnum("intervalSec", 3.0);
             let pw = why_plain(Why {
-                fan: target, curve: up, held: self.curve_t, hold_left: left, hold_c: &hs, boost, extra, hold_floor, settle, ramp_on: self.ramp_on, step: self.ramp_step, every: self.ramp_every, next_drop: next, poll,
+                fan: target, curve: up, held: self.curve_t, hold_left: left, boost, extra, ceil: self.ceil.then_some(self.ceil_why.as_str()), firmware: self.fan == "thinkpad", pin: self.ctl.pin_rpm.is_some() && !self.per_header,
+                hold_floor, settle, ramp_on: self.ramp_on, step: self.ramp_step, every: self.ramp_every, next_drop: next, poll,
             });
             if !pw.is_empty() {
                 why += &format!(" why=\"{pw}\"");
@@ -1512,6 +1793,10 @@ impl Engine {
                 " whyv=\"held={} left={} hfloor={hold_floor} settle={settle} up={up} step={} every={} next={} poll={} ramp={} boost={boost} hc={}\"",
                 self.curve_t, net::g(net::rd(left, 1)), self.ramp_step, net::g(self.ramp_every), net::g(net::rd(next, 1)), net::g(poll), if self.ramp_on { "on" } else { "off" }, hs.trim()
             );
+        }
+        if self.ceil && self.why_now.is_empty() {
+            let what = if self.ceil_why.starts_with("sensor loss") || self.ceil_why.starts_with("no ") { "A temperature is not read any more" } else { "Too hot" };
+            self.why_now = if self.fan == "thinkpad" { format!("{what}: the firmware has the fan until that is over") } else { format!("{what}: full speed until that is over") };
         }
         if lost {
             let n = self.lost_rows().into_iter().filter(|r| ["cpu", "gpu"].contains(&r.key.as_str())).map(|r| format!("{}, last {} C counts", r.name.trim_end_matches(" temp"), net::f1(r.last)));
@@ -1589,7 +1874,7 @@ impl Engine {
         let rpm = if self.reads_fan() { fr.map(f64::from) } else { Some(self.current as f64) };
         let n = |v: Option<f64>| -> J { v.map(|v| net::rd(v, 1)).into() };
         let why = if self.razer_rests() { "the laptop takes no speed now, so its own automatic has the fan; it is tried again every 30 s".into() } else if self.why_now.is_empty() { self.tp_why() } else { self.why_now.clone() };
-        let mut o = obj! { "cpu" => n(cpu), "gpu" => n(gpu), "avg" => n(self.avg_now), "rpm" => n(rpm), "why" => why };
+        let mut o = obj! { "cpu" => n(cpu), "gpu" => n(gpu), "avg" => n(self.avg_now), "rpm" => n(rpm), "curve" => self.curve_now, "why" => why };
         if self.fan == "razer" || self.razer_reads() {
             o.set("measured", self.razer_reads().into());
         }
@@ -1635,7 +1920,8 @@ impl Engine {
         self.current = target;
         self.last_sig = sig;
         self.avg_now = None;
-        self.why_now.clear();
+        self.curve_now = None;
+        self.why_now = if self.fan == "thinkpad" { String::new() } else { "No temperature is read: full speed until there is one".into() };
         self.poll_files(wall, None, None, fr, None);
         Ok(())
     }
@@ -1766,7 +2052,7 @@ impl Engine {
                 }
             }
         } else {
-            default_config()
+            first_config(opt.sim_temps.is_empty() && crate::razer::this_pc())
         };
         let d = default_config();
         let num = |k: &str, def: f64| cfg.get(k).dbl().filter(|_| !cfg.get(k).is_null()).or(d.get(k).num()).unwrap_or(def);
@@ -1992,7 +2278,33 @@ impl Engine {
 
 #[cfg(test)]
 mod tests {
-    use super::follow;
+    use super::{first_config, follow, why_plain, Why};
+    #[test]
+    fn the_sentence_says_what_the_fan_does_and_why() {
+        let w = || Why { fan: 3600, curve: 3500, held: 3500, hold_left: 0.0, boost: 0, extra: vec![], ceil: None, firmware: false, pin: false, hold_floor: 3500, settle: 3500, ramp_on: true, step: 200, every: 6.0, next_drop: 20.0, poll: 3.0 };
+        let all = [
+            (Why { fan: 3500, ..w() }, ""),
+            (w(), "Cooling down: 3600 rpm, 3500 in about 21 s"),
+            // the curve step holds first, then it slows
+            (Why { fan: 3600, curve: 3300, held: 3600, hold_left: 40.0, hold_floor: 3600, settle: 3300, next_drop: 0.0, ..w() }, "Cooling down: 3600 rpm, 3300 in about 48 s"),
+            (Why { ramp_on: false, ..w() }, "Cooling down: 3600 rpm, 3500 in a moment"),
+            (Why { fan: 3900, boost: 400, ..w() }, "Warming up fast: 3900 rpm for a moment, 400 over the curve"),
+            (Why { fan: 3700, settle: 3700, extra: vec!["the room is warm".into()], ..w() }, "3700 rpm, 200 over the curve: the room is warm"),
+            (Why { fan: 3900, settle: 3700, extra: vec!["the room is warm".into()], ..w() }, "Cooling down: 3900 rpm, 3700 in about 21 s; that is 200 over the curve: the room is warm"),
+            (Why { fan: 3000, pin: true, ..w() }, "Held at 3000 rpm, as you set it; the curve asks for 3500"),
+            (Why { fan: 5000, ceil: Some("CPU 86.0 C at or over 85 C for 2 polls in a row"), ..w() }, "Too hot: full speed until that is over"),
+            (Why { fan: 5000, ceil: Some("sensor loss: no CPU temp for 2 polls"), ..w() }, "A temperature is not read any more: full speed until that is over"),
+        ];
+        for (w, t) in all {
+            assert_eq!(why_plain(w), t);
+        }
+    }
+    #[test]
+    fn a_new_razer_laptop_starts_calm_and_no_other_pc() {
+        let k = |r| ["avgSamples", "rampDownEverySec", "boostEnabled"].map(|k| first_config(r).get(k).compact());
+        assert_eq!(k(true), ["10", "6", "false"]);
+        assert_eq!(k(false), ["4", "null", "null"]);
+    }
     /// every way a sensor comes, goes and comes back: (list now, named, what is meant or L for lost, who stands beside)
     #[test]
     fn a_name_follows_the_best_sensor_that_ever_read() {

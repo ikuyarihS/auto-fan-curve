@@ -568,9 +568,9 @@ def razer(mk):
     cpu(64)
     pc.until(lambda: (now().get('rpm') or 0) > 3000 and now().get('avg') == 64, 20)
     cpu(57.5)
-    ok(pc.until(lambda: 'hysteresis' in (now().get('why') or '') and now().get('rpm') == 3000, 30) is not None and 'why="hysteresis' in polls()[-1], 'razer: fan-auto.json says why the fan is over the curve')
+    ok(pc.until(lambda: re.match(r'Cooling down: 3000 rpm, 2900 in about \d+ s$', now().get('why') or '') and now().get('rpm') == 3000 and now().get('curve') == 2900, 30) is not None and 'why="Cooling down' in polls()[-1], 'razer: fan-auto.json says why the fan is over the curve')
     cpu(60)
-    ok(pc.until(lambda: now().get('cpu') == 60 and now().get('avg') == 60 and now().get('why') == '', 20) is not None and 'why="hysteresis' in polls()[-1], 'razer: back on the curve, no reason any more, though the log still ends with one')
+    ok(pc.until(lambda: now().get('cpu') == 60 and now().get('avg') == 60 and now().get('why') == '' and now().get('curve') == 3000, 20) is not None and 'why="Cooling down' in polls()[-1], 'razer: back on the curve, no reason any more, though the log still ends with one')
     kill(pc.loop())
     ok(pc.until(lambda: 'auto fan auto' in calls() and not os.path.exists(os.path.join(pc.dir, 'rpm')), 12) is not None, 'razer, loop killed: the watcher puts the fan back in auto')
     ok(pc.ctl() == Pc.AUTO, 'razer: no board header is written on a laptop')
@@ -1765,7 +1765,7 @@ def watching_learns_nothing(mk):
         pc.start(*args)
         ps.append((name, pc))
     of = lambda name, pc: os.path.join(pc.dir, 'shadow') if 'Shadow' in name else pc.dir
-    log = lambda name, pc: open(os.path.join(of(name, pc), 'fan-curve.log'), encoding='utf-8').read()
+    log = lambda name, pc: open(p, encoding='utf-8').read() if os.path.exists(p := os.path.join(of(name, pc), 'fan-curve.log')) else ''
     for name, pc in ps:
         if 'driven' in name:
             ok(pc.until(lambda: 'trim back to 0' in log(name, pc), 60) is not None, 'learning, %s: 79 C with a target of 70, the learned trim is gone' % name)

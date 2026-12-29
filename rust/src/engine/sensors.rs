@@ -626,6 +626,11 @@ impl Engine {
         if let Some(s) = &self.sim_hdr {
             return s.get("cpuPowerW").dbl();
         }
+        if let Some(s) = self.sim_ld.as_ref().filter(|_| self.sim) {
+            // one number, or one per poll
+            let w = s.get("cpuPowerW");
+            return w.num().or(w.arr().get(self.sim_poll.min(w.arr().len().saturating_sub(1))).and_then(|w| w.num()));
+        }
         let n = self.refresh_cpu(false)?;
         ["CPU Package", "Package"].iter().find_map(|k| n.find(Kind::Power, k).and_then(|s| s.value).filter(|v| *v >= 0.0 && *v < 1000.0))
     }

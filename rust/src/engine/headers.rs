@@ -952,7 +952,10 @@ impl Engine {
             return e;
         }
         let r = if role == "radiator" { &p.radiator } else { &p.case };
-        let trim = if self.trims_on() { self.trim(&name) } else { 0.0 };
+        let mut trim = if self.trims_on() { self.trim(&name) } else { 0.0 };
+        if let Some(lr) = self.hdrs[i].lr.as_ref().filter(|lr| lr.real <= REAL_N && self.trims_on()) {
+            trim = lr.plain_trim(&self.prof_name, trim);
+        }
         let off = r.offset + trim;
         e.curve = r.curve.as_ref().unwrap_or(&e.curve).iter().map(|q| (net::rd(q.0 + r.shift, 1), net::rd((q.1 + off).clamp(0.0, 100.0), 1))).collect();
         if let Some(m) = r.min.filter(|m| *m > 0.0) {
@@ -990,6 +993,8 @@ impl Engine {
     }
     /// one poll: rpm, pump latch, temps, percent per header, writes, fan-status.json
     pub fn poll_headers(&mut self, cpu: Option<f64>, gpu: Option<f64>, verify: bool) -> Result<(), String> {
+        // short spikes are left out for the one fan of a laptop only: here every reading counts, as in 2.2.0
+        self.spike_c = 0.0;
         self.sim_edits()?;
         self.update_header_config();
         self.update_rpm();
@@ -1015,6 +1020,14 @@ impl Engine {
         let tm = self.temp_map(cpu, gpu);
         let can = self.fan == "lhm" || self.fan == "sim";
         for i in 0..self.hdrs.len() {
+            if let Some(mut lr) = self.hdrs[i].lr.take() {
+                let (name, set) = (self.hdrs[i].name.clone(), self.hdrs[i].set.source.clone());
+                let src: Vec<(String, f64)> = set.iter().filter_map(|k| tm.get(k).map(|v| (k.clone(), v))).collect();
+                let gone = self.lost_rows().iter().any(|r| set.iter().any(|k| k.eq_ignore_ascii_case(&r.key)));
+                let now = self.steady();
+                self.settle_spike(&mut lr, &name, &src, gone, now);
+                self.hdrs[i].lr = Some(lr);
+            }
             let s = self.effective(i);
             self.hdrs[i].eff = Some(s.clone());
             self.hdrs[i].note.clear();

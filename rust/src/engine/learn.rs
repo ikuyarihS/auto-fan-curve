@@ -8,11 +8,20 @@ const RETARGET_C: f64 = 1.0;
 const SUSTAIN_SEC: f64 = 30.0;
 const HARD_SEC: f64 = 20.0;
 const HARD_C: f64 = 3.0;
+/// some spikes one after the other are over in less than this
+const SPIKES_SEC: f64 = 24.0;
+/// and at most this part of what is over the target (squared) lies outside of them
+const SPIKES_REST: f64 = 0.1;
+/// two readings this much over the target beside a higher one are heat with a peak in it, one can be an ordinary reading
+const LEVEL_C: f64 = 1.5;
 const HARD_MIN_N: usize = 3;
 const FLOOR_SEC: f64 = 1800.0;
 const QUIET_C: f64 = 2.0;
 const IDLE_SEC: f64 = 600.0;
 const IDLE_C: f64 = 6.0;
+/// what tells heat that lasts from a short spike, see `Learn::lasts`: readings in a row over the target, or this long
+const RUN_N: usize = 3;
+const RUN_SEC: f64 = 9.0;
 
 /// what was learned (fan-learn.json)
 #[derive(Default, Clone, Debug)]
@@ -31,6 +40,15 @@ struct Win {
     err: Option<f64>,
     src: Vec<(String, f64)>,
     lost: bool,
+}
+/// heat that looks like a short spike: a part of the trim went back for it, the rest follows when it lasts
+struct Spike {
+    at: T,
+    prof: String,
+    /// the trim before it, and the one heat that lasts gets
+    was: f64,
+    full: f64,
+    why: String,
 }
 /// one fan's learner between polls
 pub struct Learn {
@@ -53,6 +71,11 @@ pub struct Learn {
     fast_prof: String,
     /// percent a fast step took off the trim, still to be taken off the percent held
     pub ease: f64,
+    spike: Option<Spike>,
+    /// (profile, the trim it would have if every reading counted), kept when a spike got only a part of it
+    plain: Option<(String, f64)>,
+    /// as `Engine::real`, for the temperatures of this fan
+    pub real: usize,
 }
 impl Learn {
     pub fn new() -> Learn {
@@ -74,6 +97,9 @@ impl Learn {
             fast_at: None,
             fast_prof: String::new(),
             ease: 0.0,
+            spike: None,
+            plain: None,
+            real: 100,
         }
     }
     /// (lowest, mean) error of the samples of the last `sec` seconds and at least the newest `min_n`; None until the
@@ -91,6 +117,61 @@ impl Learn {
             return None;
         }
         Some((e.iter().copied().fold(f64::MAX, f64::min), e.iter().sum::<f64>() / e.len() as f64))
+    }
+    pub fn plain_trim(&self, prof: &str, trim: f64) -> f64 {
+        self.plain.as_ref().filter(|p| p.0 == prof).map_or(trim, |p| p.1.max(trim))
+    }
+    /// Heat that lasts, or only a spike of a reading or two? It lasts with some readings in a row over the target, or with a mean
+    /// over the target for longer than a spike can hold it there. (A higher load says it too: `Engine::load_risen`.)
+    /// `next`: the error of the poll after the one that gave trim back
+    fn lasts(&self, now: T, next: Option<f64>) -> bool {
+        // a value that only stood in for a reading does not say that the heat was gone
+        if self.win.iter().any(|w| w.lost && now.since(w.at) <= SUSTAIN_SEC) {
+            return true;
+        }
+        let mut v: Vec<(T, f64)> = self.win.iter().filter_map(|w| Some((w.at, w.err?))).collect();
+        v.extend(next.map(|e| (now, e)));
+        let Some(first) = v.first().map(|x| x.0) else { return false };
+        let within = |sec: f64| v.iter().filter(move |x| now.since(x.0) <= sec + 0.001).map(|x| x.1);
+        let mean = |sec: f64| within(sec).sum::<f64>() / within(sec).count().max(1) as f64;
+        // in a row: an ordinary reading just over the target between two spikes or beside them is not one of the row
+        let peak = v.iter().rev().take(4).map(|x| x.1).fold(0.0, f64::max);
+        let mut run = v.iter().rev().take_while(|x| x.1 > peak / 4.0).count();
+        // but two such readings are: heat that stays over the target and has peaks in it
+        let level = v.iter().rev().take_while(|x| x.1 > LEVEL_C.min(peak / 4.0)).count();
+        if v.iter().rev().take(level).filter(|x| x.1 <= peak / 4.0).count() >= 2 {
+            run = level;
+        }
+        // and so is any row that no reading under the target has ended for longer than some spikes take
+        if v.iter().rev().take_while(|x| x.1 > 0.0).last().is_some_and(|x| now.since(x.0) >= SPIKES_SEC) {
+            return true;
+        }
+        if next.is_none() {
+            // the trim set now counts from the next poll on, and that one looks again: no hurry to call it heat that lasts
+            if run > RUN_N {
+                return true;
+            }
+        } else if run > 0 {
+            let from = v[v.len() - run].0;
+            let same = self.spike.as_ref().is_some_and(|s| s.at.since(from) >= 0.0) || mean(HARD_SEC) >= HARD_C;
+            if same && (run >= RUN_N || now.since(from) >= RUN_SEC) {
+                return true;
+            }
+        }
+        // the mean alone is enough: heat that goes up and down has every other reading under the target. But some spikes in 20 s
+        // lift the mean of 30 s and of a minute too. So the hottest `SPIKES_SEC` are looked at apart: with spikes nearly all that
+        // is over the target lies in them, and an ordinary reading that is just over it, before or after, does not change that.
+        // Squared: ten readings 1 C over are no spike of 10 C
+        let over: Vec<(T, f64)> = v.iter().map(|x| (x.0, x.1.max(0.0).powi(2))).collect();
+        let all: f64 = over.iter().map(|x| x.1).sum();
+        let block = |from: T| over.iter().filter(|x| (0.0..SPIKES_SEC).contains(&x.0.since(from))).map(|x| x.1).sum::<f64>();
+        if all - over.iter().map(|x| block(x.0)).fold(0.0, f64::max) <= all * SPIKES_REST {
+            return false;
+        }
+        let far = |sec: f64| now.since(first) >= sec;
+        far(SUSTAIN_SEC) && mean(SUSTAIN_SEC) >= HARD_C
+            || far(2.0 * SUSTAIN_SEC) && mean(2.0 * SUSTAIN_SEC) > 0.0
+            || v.len() >= HARD_MIN_N && within(SUSTAIN_SEC).filter(|e| *e > 0.0).count() * 2 > within(SUSTAIN_SEC).count()
     }
     /// the fast walk down after a raised target ends here, with what it still wanted to take off
     pub fn stop_walk(&mut self) {
@@ -174,6 +255,9 @@ impl Engine {
                 }
             }
         }
+        // before 2.3.0 one short spike could put a floor at 0 that held for hours. The fans of a board learn as before and keep theirs
+        let old = j.get("spikes").is_null();
+        let mut spiked = 0;
         let mut no_target = 0;
         for (p, v) in j.get("floors").entries() {
             let m = l.floors.at(p);
@@ -181,6 +265,10 @@ impl Engine {
                 if let Some(x) = x.num() {
                     if l.targets.get(p).and_then(|t| t.get(f)).is_none() {
                         no_target += 1;
+                        continue;
+                    }
+                    if old && f == "fan" && x >= 0.0 {
+                        spiked += 1;
                         continue;
                     }
                     m.set(f, x.clamp(-50.0, 0.0));
@@ -195,6 +283,9 @@ impl Engine {
         ));
         if no_target > 0 {
             self.log(&format!("learn: {no_target} floor(s) from an older version dropped (no target on record for them): learned again"));
+        }
+        if spiked > 0 {
+            self.log(&format!("learn: {spiked} floor(s) of 0% from an older version dropped (a short spike could set them): learned again"));
         }
         self.learn = l;
     }
@@ -216,7 +307,7 @@ impl Engine {
         self.learn_aside();
         let l = &self.learn;
         let two = |m: &Map<Map<f64>>, keep: bool| J::Obj(m.0.iter().filter(|x| keep || !x.1 .0.is_empty()).map(|(p, v)| (p.clone(), J::Obj(v.0.iter().map(|(f, x)| (f.clone(), net::rd(*x, 1).into())).collect()))).collect());
-        let o = obj! { "version" => 1, "at" => self.now().iso(), "resetAt" => &l.reset_at,
+        let o = obj! { "version" => 1, "at" => self.now().iso(), "resetAt" => &l.reset_at, "spikes" => true,
             "note" => "written by fan-curve: what the learner found (trims per profile and fan in percent, steady temp per load and percent bin, settle seconds, floors per profile and fan in percent, the targets in C they were learned against). Reset learning in the app clears it.",
             "trims" => two(&l.trims, true),
             "sens" => J::Obj(l.sens.0.iter().map(|(f, t)| (f.clone(), J::Obj(t.0.iter().map(|(b, v)| (b.clone(), J::Arr(vec![net::rd(v.0, 2).into(), v.1.into()]))).collect()))).collect()),
@@ -383,6 +474,77 @@ impl Engine {
             if up { "; slowing the fan while it stays under" } else { "" }
         ));
     }
+    /// Too hot with a trim under 0. Heat that lasts gets the trim `to` at once, and it is the floor from then on. A short
+    /// spike gets back what it needs: the C it is over in percent, more when the last minute was over the target too. It sets
+    /// no floor, so the trim walks back within minutes. false = this spike has its part already
+    #[allow(clippy::too_many_arguments)]
+    fn give_back(&mut self, st: &mut Learn, key: &str, over: f64, to: f64, why: String, lost: bool, now: T) -> bool {
+        let (trim, pn) = (self.trim(key), self.prof_name.clone());
+        let open = st.spike.take().filter(|s| s.prof == pn && now.since(s.at) < SUSTAIN_SEC);
+        let first = open.is_none();
+        let mut s = open.unwrap_or(Spike { at: now, prof: pn.clone(), was: trim, full: to, why: why.clone() });
+        // the learner's clock starts where it would for heat that lasts, so its next steps are not later either
+        let mut step = 0.0;
+        if first || to > s.full {
+            step = to - if first { trim } else { s.full };
+            (s.full, s.why) = (to, why);
+            st.back_n += 1;
+            st.back_at = Some(now);
+            st.restart(now);
+        }
+        let had = st.plain_trim(&pn, trim);
+        let lasts = lost || self.spike_c <= 0.0 || self.load_risen() || st.lasts(now, None);
+        let new = if lasts {
+            s.full
+        } else {
+            let e: Vec<f64> = st.win.iter().filter_map(|w| w.err).collect();
+            let minute = st.sustained(now, 2.0 * SUSTAIN_SEC, 2).map(|m| m.1).unwrap_or(e.iter().sum::<f64>() / e.len().max(1) as f64);
+            let need = back_step(s.was, minute, 0).max(over.ceil());
+            trim.max((s.was + need).min(s.full))
+        };
+        // what 2.2.0 gives back adds up from one spike to the next
+        if !lasts || st.plain.as_ref().is_some_and(|p| p.0 == pn) {
+            st.plain = Some((pn.clone(), (had + step).min(0.0)));
+        }
+        if !lasts && !first && new <= trim {
+            st.spike = Some(s);
+            return false;
+        }
+        self.set_trim(key, new);
+        st.fast_from = None;
+        if lasts {
+            self.set_floor(key, Some(new));
+            st.why = s.why;
+        } else {
+            st.why = format!("a short spike (mean {} C over target): only +{}% back", net::f1(over), net::h1(new - s.was));
+            st.spike = Some(s);
+        }
+        let tail = if st.why.ends_with("trim back to 0") { String::new() } else { format!("; trim now {}%", net::signed(new)) };
+        self.log(&format!("learn: {key} ({pn}): {}{tail}", st.why));
+        true
+    }
+    /// Before the trim is used in a poll. A trim that `step_learn` sets counts from the next poll on, and this looks at the
+    /// reading of that poll: when the heat goes on, the rest of the trim is back in time, so heat that lasts has its fan as
+    /// early as if nobody had asked whether it is a spike
+    pub fn settle_spike(&mut self, st: &mut Learn, key: &str, src: &[(String, f64)], lost: bool, now: T) {
+        st.real = if lost { 0 } else { st.real.saturating_add(1) };
+        let Some(s) = &st.spike else { return };
+        if s.prof != self.prof_name || now.since(s.at) >= SUSTAIN_SEC || !self.learn_on() {
+            st.spike = None;
+            return;
+        }
+        let lost = lost || st.win.last().is_some_and(|w| src.len() < w.src.len());
+        let err = self.source_err(src);
+        if !(self.ceil || lost || self.load_risen() || err.is_none_or(|e| st.lasts(now, Some(e)))) {
+            return;
+        }
+        let Some(s) = st.spike.take() else { return };
+        let to = s.full.max(self.trim(key));
+        self.set_trim(key, to);
+        self.set_floor(key, Some(to));
+        self.log(&format!("learn: {key} ({}): the heat lasts: {}; trim now {}%", s.prof, s.why, net::signed(to)));
+        st.why = s.why;
+    }
     /// one poll of one fan's learner. `lost`: one of `src` is not read any more and stands there with its last reading; all
     /// that makes the fan faster runs on, all that makes it slower (a step down, a lower floor, the fast walk) waits, and
     /// nothing goes into the table of steady temps
@@ -406,6 +568,7 @@ impl Engine {
             st.restart(now);
             st.back_n = 0;
             st.back_at = None;
+            st.plain = None;
             st.quiet_from = None;
             st.idle_from = None;
             self.log(&format!("learn: {key} ({pn}): targets changed: the last {} s read again against them", net::n(SUSTAIN_SEC, 0)));
@@ -451,6 +614,10 @@ impl Engine {
             if lost {
                 (st.quiet_from, st.idle_from) = (None, None);
             }
+            if st.idle_from.is_some_and(|f| now.since(f) >= FLOOR_SEC) {
+                // cool for so long that 2.2.0 has given its floor up and walked down too
+                st.plain = None;
+            }
             if let Some(fl) = self.floor(key) {
                 let under = |sec: f64, c: f64| format!("{} min with every 30 s mean at least {} C under target", net::n(sec / 60.0, 0), net::n(c, 0));
                 let mut fw = String::new();
@@ -475,35 +642,24 @@ impl Engine {
         if trim < 0.0 {
             // 3 C or more over for 20 s: back to 0 now
             if let Some((lo, mean)) = st.sustained(now, HARD_SEC, HARD_MIN_N).filter(|h| h.1 >= HARD_C) {
-                st.why = if lo >= HARD_C { format!("over target for 20 s (at least {} C over): trim back to 0", net::f1(lo)) } else { format!("over target for 20 s (mean {} C over): trim back to 0", net::f1(mean)) };
-                self.set_trim(key, 0.0);
-                self.set_floor(key, Some(0.0));
-                st.fast_from = None;
-                st.back_n += 1;
-                st.back_at = Some(now);
-                st.restart(now);
-                self.log(&format!("learn: {key} ({pn}): {}", st.why));
-                return;
+                let why = if lo >= HARD_C { format!("over target for 20 s (at least {} C over): trim back to 0", net::f1(lo)) } else { format!("over target for 20 s (mean {} C over): trim back to 0", net::f1(mean)) };
+                if self.give_back(st, key, mean, 0.0, why, lost, now) {
+                    return;
+                }
             }
             // over for 30 s: step back in proportion, once per 30 s
             if let Some((_, mean)) = sus.filter(|s| s.1 > 0.0) {
                 if st.back_at.is_none_or(|b| now.since(b) >= SUSTAIN_SEC) {
                     let step = back_step(trim, mean, st.back_n);
-                    let new = trim + step;
-                    st.why = format!(
+                    let why = format!(
                         "over target for 30 s (mean {} C over): step back +{}%{}",
                         net::fixed(mean, 1, 2),
                         net::h1(step),
                         if st.back_n > 0 { format!(" (step {} of this overshoot)", st.back_n + 1) } else { String::new() }
                     );
-                    self.set_trim(key, new);
-                    self.set_floor(key, Some(new));
-                    st.fast_from = None;
-                    st.back_n += 1;
-                    st.back_at = Some(now);
-                    st.restart(now);
-                    self.log(&format!("learn: {key} ({pn}): {}; trim now {}%", st.why, net::signed(new)));
-                    return;
+                    if self.give_back(st, key, mean, trim + step, why, lost, now) {
+                        return;
+                    }
                 }
             }
         }
@@ -549,12 +705,10 @@ impl Engine {
         if avg > 1.0 {
             if trim < 0.0 && sus.is_none() {
                 let step = back_step(trim, avg, st.back_n);
-                new = trim + step;
-                self.set_floor(key, Some(new));
-                st.fast_from = None;
-                st.back_n += 1;
-                st.back_at = Some(now);
-                why = if new >= 0.0 { format!("{a} C over target with the trim under 0: back to 0") } else { format!("{a} C over target with the trim under 0: step back +{}%", net::h1(step)) };
+                let to = trim + step;
+                let w = if to >= 0.0 { format!("{a} C over target with the trim under 0: back to 0") } else { format!("{a} C over target with the trim under 0: step back +{}%", net::h1(step)) };
+                self.give_back(st, key, avg, to, w, lost, now);
+                return;
             } else if trim < 0.0 {
                 let m = sus.map(|s| s.1).unwrap_or(0.0);
                 why = format!("{a} C over target since the last decision, the 30 s mean {} C {}: the 30 s guard decides, hold", net::f1(m.abs()), if m > 0.0 { "over" } else { "under" });

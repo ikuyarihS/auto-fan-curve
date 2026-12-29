@@ -4,11 +4,12 @@ The fan task, the tray and the window as two small programs. No .NET, no browser
 They read and write the same files as 1.x (`fan-curve.json`, `fan-control.json`, `fan-status.json`, `fan-auto.json`,
 `fan-learn.json`, `fan-health.json`, `hardware.json`, the logs), so settings and everything learned carry over, and you
 can go back at any time. Since 2.0.6 `fan-auto.json` has one key more, `now`: `cpu`, `gpu`, `avg` (what the curve goes
-by), `rpm` and `why` (the reason why the fan is not on the curve, or "") of the last poll. The window of a laptop shows it. On a
+by), `rpm` and `why` (what the fan does and why while it is not on the curve, or "") of the last poll, and since 2.3.0 `curve`
+(the speed the curve asks for, with the profile's and the learned part). The window of a laptop shows it. On a
 Razer laptop `measured` stands beside it: false = through `razer-cli`, where `rpm` is the speed set and nobody read it.
 
 **A preview.** The normal releases still hold `fan-curve.ps1` and the WPF app; this one is a pre-release of its own
-(tag `rust-v2.2.0`), and 1.x does not offer it as an update; 2.x looks for the newest of all releases, pre-releases too. The part that talks to real hardware (`src/board.rs`) has
+(tag `rust-v2.3.0`), and 1.x does not offer it as an update; 2.x looks for the newest of all releases, pre-releases too. The part that talks to real hardware (`src/board.rs`) has
 driven the fans of one real PC only (Gigabyte, ITE IT8689E, Ryzen 7 7800X3D, RTX 5070): start with the shadow mode below.
 
 | Program | Replaces | What runs |
@@ -194,8 +195,48 @@ sets the fan, and it ends when Paceline ends. It changes nothing; the fan task r
 Fans plugin publishes the same signals from the same files: turn it off in Paceline > Plugins to have one sender. The
 settings are found through the Start with Windows entry, or name them with `"args": ["--plugin", "--config", "<path>"]`.
 
+## The curve of a laptop
+
+- The chart on the dashboard is the curve that runs: the one of the running profile (`profiles.<name>.laptop.curve`), or the
+  base curve (`curve`) when that profile has none. A point you move changes that one; Settings, Fan curve has both.
+- A dashed line shows what really runs when that is another speed: what was learned (`learned -700 rpm`) and the shift, offset
+  or limits of the profile. "curve ... rpm" in the chart is the fan task's own number, the one in the sentence below it.
+- The chart stands at the average of the last `avgSamples` readings, as the fan follows that; the cards show the newest one.
+
+### Short spikes
+
+A single core can jump by 15 °C or more for a reading or two while the PC does nothing more than before. On a laptop with its one
+fan such a spike is left out. Fans on the headers of a board follow every reading and learn as in 2.2.0, whatever `spikeC` says.
+
+- In the average: a reading more than `spikeC` (4 °C) over those of the last 30 s raises the fan at once, as any reading. When it
+  is gone after a reading or two, and two in a row are back where it was before and not over the target, it no longer counts, and
+  the fan goes straight back. While the load or the temperature is over what is usual (the middle of the last 4 minutes) every
+  reading counts: a peak in heat that lasts is no spike. That is 2 minutes after a rise; an idle moment of less than 2 minutes
+  before a spike changes nothing. "Back" means within 1 °C of the hottest reading before.
+  Only real readings count for this. From a lost reading until 3 real ones after it nothing is a spike, and the fan is never
+  slower than it would be with `spikeC` 0.
+- In what was learned: a trim that makes the fan quieter gives back only a part for it (4% for a mean of 3.3 °C over the target),
+  and no floor is set, so the trim is back within minutes. All of it goes back at once when the heat lasts: a third reading in a
+  row over the target, a load over the usual one, or a mean over the target (3 °C in 30 s, any in a minute, or more
+  than half of 30 s) that does not come from one hot stretch of less than 24 s alone (at most 10% of the squared excess lies outside
+  of it). One reading just over the target between two spikes is not one of the row; two are, and so is every row of 24 s or more.
+- Heat that lasts at a higher load, and heat that rises without dips, has its fan as early as in 2.2.0; where every second reading
+  is a peak it can be a reading later. At unchanged watts, or where none are read, heat that keeps dipping under the target
+  looks like spikes at first: its fan can be later than in 2.2.0, mostly some seconds, in the worst case measured 2 to 3 minutes. A spike that comes again within 90 s, at least half as high,
+  counts like every other reading, at every "Check every". Under the target a peak that is gone again
+  is left out there, also when the temperature is 2 or 3 °C higher than before; that is the point of it.
+- The hard ceiling (`hardCeilingC`, `gpuCeilingC`) sees every reading. It knows nothing of spikes.
+- `"spikeC"` in `fan-curve.json` (Settings, Advanced: "Short spike from") is the one number for it; 0 turns both parts off.
+
+### A new install on a Razer laptop
+
+It starts with `avgSamples` 10, `rampDownEverySec` 6 and `boostEnabled` false, calmer than on other PCs. The numbers stand in one
+place, `first_config` in `src/engine/mod.rs`. A `fan-curve.json` that exists is never changed.
+
 ## Differences from 1.x
 
+- A short spike does not keep a laptop's fan fast for minutes (see [Short spikes](#short-spikes)), and a floor of 0% from an older version is
+  learned again once. The headers of a board are as before.
 - The app checks for updates (at opening and on a click) and opens the release page; it does not install them (the
   release holds the WPF app).
 - A header the board does not take back is run at 100%. 1.x only logs it.
@@ -225,6 +266,7 @@ cd rust; cargo test --release --lib                                    # rules, 
 py -3 tests\rust_compare.py --exe rust\target\release\fan-curve.exe    # every decision against fan-curve.ps1
 py -3 tests\rust_faults.py --exe rust\target\release\fan-curve.exe     # each part ended or hung at a bad moment
 py -3 tests\rust_app.py --exe rust\target\release\FanCurveApp.exe      # tray, window and plugin on a hidden desktop
+py -3 tests\rust_spike.py --exe rust\target\release\fan-curve.exe      # short spikes and heat that lasts, against 2.2.0
 ```
 
 `rust_compare.py` shows a case as INTENDED when a reading is lost in it (see above; `--strict` counts it as well);

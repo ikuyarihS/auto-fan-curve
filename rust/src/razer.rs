@@ -398,6 +398,11 @@ fn who() -> (String, String) {
         None => (crate::board::bios("SystemManufacturer"), crate::board::bios("SystemSKU")),
     }
 }
+/// is this PC, or the simulated one, a Razer laptop? Windows says it; no device is asked
+pub fn this_pc() -> bool {
+    let (maker, sku) = who();
+    is_laptop(&maker, &sku)
+}
 /// None = this PC is no Razer laptop, and nothing was looked for. The device itself is found at the first question
 pub fn open(pid: Option<u16>) -> Option<Result<Blade, String>> {
     // a test never opens a device of the PC it runs on

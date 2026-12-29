@@ -723,9 +723,11 @@ pub fn first_run(cfg: &Path) -> Result<bool, String> {
     if cfg.exists() {
         return Ok(false);
     }
-    let mut d = crate::engine::default_config();
+    let mut d = crate::engine::first_config(crate::razer::this_pc());
     for (k, v) in [("cpuSource", J::from("lhm")), ("hwinfoEnabled", false.into()), ("boostEnabled", true.into()), ("rampDownEnabled", true.into()), ("ambientEnabled", true.into()), ("roomTempC", 24.into()), ("roomRiseC", 4.into()), ("locationMode", "auto".into())] {
-        d.set(k, v);
+        if !d.has(k) {
+            d.set(k, v);
+        }
     }
     files::write_atomic(cfg, &d.pretty()).map(|_| true)
 }

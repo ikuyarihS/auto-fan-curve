@@ -106,12 +106,23 @@ pub fn no_answer(a: &Auto, l: &Log, now: T) -> bool {
     let fan = ["fan device", "razer-cli", "the laptop refused the command", "the laptop does not know the command"];
     l.last.contains(" error: ") && fan.iter().any(|t| l.last.contains(t)) && l.last.get(..19).and_then(|t| T::parse(&t.replace(' ', "T"))).is_some_and(new)
 }
+/// The words of a fan task before 2.3.0 ("hysteresis: the curve step ...; 3600 -> 3500 rpm in about 21 s") in those of now
+fn plain(w: String) -> String {
+    if !["hysteresis: ", "slow ramp-down: ", " -> "].iter().any(|t| w.contains(t)) {
+        return w;
+    }
+    w.split("; ").find_map(|p| p.split_once(" -> ")).map(|(a, b)| format!("Cooling down: {a} rpm, {}", b.replacen(" rpm", "", 1))).unwrap_or("Cooling down".into())
+}
+/// the speed the curve asks for now, with all that the profile and learning do to it, as the fan task says it
+pub fn curve(a: &Auto, l: &Log) -> Option<f64> {
+    polled(a, l)?.get("curve").num()
+}
 /// why the fan is not on the curve, as the fan task says it; "" = it says nothing
 pub fn why(a: &Auto, l: &Log) -> String {
     if l.state != "exit" && no_answer(a, l, win::now()) {
         return "the fan control does not answer now, so the speed stays as it was; it is tried again and again".into();
     }
-    polled(a, l).map_or_else(|| l.why.clone(), |n| n.get("why").text())
+    plain(polled(a, l).map_or_else(|| l.why.clone(), |n| n.get("why").text()))
 }
 /// CPU, GPU, their average that the curve goes by, and the fan's rpm
 pub fn now(a: &Auto, l: &Log) -> [Option<f64>; 4] {

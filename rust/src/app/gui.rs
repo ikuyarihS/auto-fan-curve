@@ -286,6 +286,8 @@ struct Form {
     nums: Vec<(&'static str, f64)>,
     on: Vec<(&'static str, bool)>,
     curve: Curve,
+    /// the profiles with a laptop curve of their own: (name, the curve, the one in the file)
+    own: Vec<(String, Curve, Curve)>,
     headers: Vec<J>,
     mode: String,
     place: Option<Place>,
@@ -297,6 +299,10 @@ impl Form {
             nums: FIELDS.iter().filter(|f| f.group != store::TARGET || target).filter_map(|f| store::field_value(c, f).map(|v| (f.key, v))).collect(),
             on: store::SWITCHES.iter().map(|s| (s.0, c.get(s.0).is_null() || cfg_on(c.get(s.0)))).collect(),
             curve: store::curve_of(c),
+            own: {
+                let set = Profiles::of(c);
+                set.list.iter().filter_map(|e| set.prof(&e.name).laptop.curve.map(|v| (e.name.clone(), v.clone(), v))).collect()
+            },
             headers: c.get("headers").items().into_iter().filter(|h| h.is_obj()).cloned().collect(),
             mode: if c.get("locationMode").text().eq_ignore_ascii_case("manual") { "manual".into() } else { "auto".into() },
             place: Place::of(c.get("location")),
@@ -304,6 +310,25 @@ impl Form {
     }
     fn num(&self, k: &str) -> f64 {
         self.nums.iter().find(|x| x.0 == k).map(|x| x.1).or(FIELDS.iter().find(|f| f.key == k).and_then(|f| f.def)).unwrap_or(0.0)
+    }
+    fn has_own(&self, prof: &str) -> bool {
+        self.own.iter().any(|x| x.0.eq_ignore_ascii_case(prof))
+    }
+    /// the curve this profile runs: its own one, else the base curve
+    fn curve_of(&self, prof: &str) -> &Curve {
+        self.own.iter().find(|x| x.0.eq_ignore_ascii_case(prof)).map_or(&self.curve, |x| &x.1)
+    }
+    fn set_curve(&mut self, prof: &str, c: Curve) {
+        match self.own.iter_mut().find(|x| x.0.eq_ignore_ascii_case(prof)) {
+            Some(x) => x.1 = c,
+            None => self.curve = c,
+        }
+    }
+    /// what is wrong with a profile's own curve. A point that was in the file may lie outside the ranges of the boxes: the
+    /// fan task takes it, so it does not block a save
+    fn own_errors(&self, prof: &str) -> Vec<(usize, String)> {
+        let Some((_, c, was)) = self.own.iter().find(|x| x.0.eq_ignore_ascii_case(prof)).filter(|x| x.1 != x.2) else { return vec![] };
+        store::curve_errors(c, 500.0, 10000.0).into_iter().filter(|e| e.0 == 0 || e.1.contains(" must ") || !was.contains(&c[e.0 - 1])).collect()
     }
     /// the slowest and the fastest speed; typed one after the other they can be the wrong way round for a while
     fn span(&self) -> (f64, f64) {
@@ -316,6 +341,7 @@ impl Form {
         if a > b {
             e.push((0, format!("Min fan {} rpm is above max fan {} rpm", net::g(a), net::g(b))));
         }
+        e.extend(self.own.iter().flat_map(|o| self.own_errors(&o.0).into_iter().map(|x| (97, format!("{}: {}", o.0, x.1)))));
         e.extend(header_errors(&J::Arr(self.headers.clone())).into_iter().map(|x| (99, x)));
         let (a, b) = self.limits();
         e.extend(store::limits_error(a, b).map(|x| (98, x)));
@@ -341,6 +367,7 @@ impl Form {
         if self.curve != was.curve {
             e.push(edit("curve", curve_json(&self.curve)));
         }
+        e.extend(self.own.iter().filter(|o| o.1 != o.2).filter_map(|o| store::lap_curve_edit(on, &o.0, &o.1)));
         if self.headers != was.headers {
             e.push(edit("headers", store::patch_headers(on.get("headers"), &was.headers, &self.headers)));
         }
@@ -418,6 +445,11 @@ pub struct App {
     update_new: bool,
     update_asked: bool,
     drag: Option<usize>,
+    /// whose curve the chart and the boxes of Settings held in the last frame ("" = the base curve)
+    drag_of: String,
+    points_of: String,
+    /// the curve picked in Settings; None = the one that runs
+    curve_pick: Option<String>,
     /// which of two cards side by side is being drawn, and the height each needs
     pair: std::cell::Cell<Option<usize>>,
     pair_h: std::cell::Cell<[f32; 2]>,
@@ -655,14 +687,31 @@ struct Plot<'a> {
     unit: &'a str,
     x_title: String,
     now: Option<f64>,
+    /// `now` is an average, not the reading the cards show
+    avg: bool,
     /// the value set, with its label
     set: Option<(f64, String)>,
     /// the curve's own value now, when it is not the one set
     curve_now: Option<(f64, String)>,
+    /// what really runs, with its label, when that is not the curve drawn
+    run: Option<(Curve, String)>,
     edit: bool,
     height: f32,
 }
 
+/// what a profile and learning make of a curve before the fan runs it (the engine's update_laptop_curve)
+struct Run {
+    shift: f64,
+    off: f64,
+    trim: f64,
+    min: f64,
+    max: f64,
+}
+impl Run {
+    fn at(&self, pts: &Curve, t: f64) -> f64 {
+        (on_curve(pts, t - self.shift) + self.off + self.trim).clamp(self.min, self.max)
+    }
+}
 /// the scale of the rpm curve: from, to, the step of its lines. The speed the fan really has is always on it
 fn rpm_axis(lo: f64, hi: f64, rpm: Option<f64>) -> (f64, f64, f64) {
     let a = (lo.min(rpm.unwrap_or(lo)) / 500.0).floor() * 500.0;
@@ -720,7 +769,7 @@ impl App {
             update_note: String::new(),
             update_new: false,
             update_asked: false,
-            drag: None, pair: Default::default(), pair_h: Default::default(), point_w: std::cell::Cell::new(116.0),
+            drag: None, drag_of: String::new(), points_of: String::new(), curve_pick: None, pair: Default::default(), pair_h: Default::default(), point_w: std::cell::Cell::new(116.0),
             glance: Glance::default(),
             cfg,
         };
@@ -1344,8 +1393,9 @@ impl App {
         }
         if !self.per_header() {
             let (_, _, rpm) = self.fan_now();
-            let (max, p1) = (self.was.num("maxRpm"), self.was.curve.first().map(|p| p.1).unwrap_or(0.0));
-            let b = rpm.map(|r| self.speed_band(&["cpu".to_string()], &self.was.curve, r)).unwrap_or(Band::None);
+            let curve = self.was.curve_of(&self.live.active());
+            let (max, p1) = (self.was.num("maxRpm"), curve.first().map(|p| p.1).unwrap_or(0.0));
+            let b = rpm.map(|r| self.speed_band(&["cpu".to_string()], curve, r)).unwrap_or(Band::None);
             let pc = |r: f64| net::rint(r * 100.0 / max.max(1.0));
             let more: Vec<String> = self.step().map(|l| if l == 0 { "Set by the firmware".into() } else { format!("Step {l} of 7") }).into_iter().collect();
             let cue = match (rpm, b) {
@@ -1699,6 +1749,11 @@ impl App {
             }
             p.add(Shape::line(run.1, Stroke::new(2.5, run.0)));
         }
+        if let Some((v, _)) = &s.run {
+            let v: Vec<Pos2> = v.iter().map(|q| pos2(px(q.0), py(q.1))).collect();
+            used.extend(v.iter().step_by(4).map(|q| Rect::from_center_size(*q, vec2(6.0, 6.0))));
+            p.extend(Shape::dashed_line(&v, Stroke::new(1.5, l.text), 6.0, 4.0));
+        }
         let place = |used: &mut Vec<Rect>, t: String, c: Color32, spots: &[(Pos2, Align2)]| {
             let g = p.layout_no_wrap(t, FontId::proportional(12.0), c);
             for (q, al) in spots {
@@ -1722,7 +1777,7 @@ impl App {
                 let y = a.top() + k as f32 * 7.0;
                 p.line_segment([pos2(x, y), pos2(x, (y + 4.0).min(a.bottom()))], Stroke::new(1.0, l.dim));
             }
-            place(&mut used, format!("now {}", t1(t)), heat(t), &[(pos2(x + 4.0, a.top() - 4.0), Align2::LEFT_BOTTOM), (pos2(x - 4.0, a.top() - 4.0), Align2::RIGHT_BOTTOM)]);
+            place(&mut used, format!("{} {}", if s.avg { "average" } else { "now" }, t1(t)), heat(t), &[(pos2(x + 4.0, a.top() - 4.0), Align2::LEFT_BOTTOM), (pos2(x - 4.0, a.top() - 4.0), Align2::RIGHT_BOTTOM)]);
             // the line of the speed set lies under every label
             if let Some((v, _)) = &s.set {
                 let y = py(*v);
@@ -1742,7 +1797,12 @@ impl App {
                 place(&mut used, t.clone(), speed(*v, x_now), &[(c + vec2(11.0, 5.0), Align2::LEFT_TOP), (c + vec2(-11.0, -5.0), Align2::RIGHT_BOTTOM), (c + vec2(-11.0, 5.0), Align2::RIGHT_TOP), (c + vec2(11.0, -5.0), Align2::LEFT_BOTTOM)]);
             }
         }
+        if let Some((v, t)) = &s.run {
+            let at = |t: f64| pos2(px(t), py(on_curve(v, t)));
+            place(&mut used, t.clone(), l.text, &[(at(80.0) + vec2(12.0, 8.0), Align2::LEFT_TOP), (at(88.0) + vec2(4.0, 8.0), Align2::LEFT_TOP), (at(74.0) + vec2(12.0, 8.0), Align2::LEFT_TOP), (at(40.0) + vec2(0.0, -8.0), Align2::LEFT_BOTTOM), (at(92.0) + vec2(0.0, -8.0), Align2::CENTER_BOTTOM)]);
+        }
         let words = format!("Fan curve, {} points: {}{}", s.pts.len(), s.pts.iter().map(|q| format!("{} °C {} {}", net::g(q.0), net::g(q.1), s.unit)).collect::<Vec<_>>().join(", "), s.set.as_ref().map(|x| format!("; now {}", x.1)).unwrap_or_default());
+        let words = words + &s.run.as_ref().map(|x| format!("; dashed: {}", x.1)).unwrap_or_default();
         resp.widget_info(|| WidgetInfo::labeled(Role::Label, true, &words));
         if !s.edit {
             return None;
@@ -1819,63 +1879,161 @@ impl App {
         let set = pct.map(|p| (p, format!("{}% set{}", net::rint(p), rpm.map(|r| format!(" ({} rpm actual)", net::rint(r))).unwrap_or_default())));
         let cn = h.get("curvePct").num().filter(|c| same && Some(*c) != pct).map(|c| (c, format!("curve {}%", net::rint(c))));
         let of = Self::follows(h);
-        self.plot(ui, Plot { pts, of, lo: 0.0, hi: 100.0, ticks: vec![0.0, 25.0, 50.0, 75.0, 100.0], unit: "%", x_title: format!("{} (°C)", cap(&sw)), now: t, set, curve_now: cn, edit: false, height: if title { 220.0 } else { 210.0 } });
+        self.plot(ui, Plot { pts, of, lo: 0.0, hi: 100.0, ticks: vec![0.0, 25.0, 50.0, 75.0, 100.0], unit: "%", x_title: format!("{} (°C)", cap(&sw)), now: t, avg: false, set, curve_now: cn, run: None, edit: false, height: if title { 220.0 } else { 210.0 } });
         let why = h.get("heldWhy").text();
         if same && !why.is_empty() {
             ui.add(Label::new(self.tint_of(&Self::follows(h), &format!("{}.", cap(&why)), self.look.dim, 13.0)).wrap());
         }
     }
-    /// the one rpm curve (a laptop, a monitor-only PC): the chart is the editor
+    /// the first row of what the fan task reports: a laptop's one fan
+    fn lap_row(&self) -> J {
+        self.live.auto.j.get("fans").items().first().filter(|_| self.live.auto.fresh).cloned().cloned().unwrap_or_default()
+    }
+    /// what the running profile and learning do to its curve
+    fn lap_run(&self) -> Run {
+        let p = self.live.profiles.prof(&self.live.active()).laptop;
+        let (lo, hi) = self.was.span();
+        let min = hi.min(lo.max(p.min.unwrap_or(lo)));
+        Run { shift: p.shift, off: p.offset, trim: self.lap_row().get("trimRpm").num().unwrap_or(0.0), min, max: min.max(hi.min(p.max.unwrap_or(hi))) }
+    }
+    /// the speed set: the fan's own one can be a little off it, or still on its way
+    fn lap_set(&self) -> Option<f64> {
+        let r = self.lap_row();
+        r.get("setRpm").num().or(r.get("rpm").num().filter(|_| r.get("mode").text() != "thinkpad"))
+    }
+    /// the speed the curve asks for now: the fan task's own number, so the chart and the sentence never differ
+    fn lap_curve(&self, now: Option<f64>) -> Option<f64> {
+        if let Some(c) = state::curve(&self.live.auto, &self.live.log) {
+            return Some(c);
+        }
+        // a fan task before 2.3.0 that gives no reason is on its curve
+        if state::reported(&self.live.auto, &self.live.log) && state::why(&self.live.auto, &self.live.log).is_empty() && self.lap_row().get("mode").text() != "none" {
+            if let Some(r) = self.lap_set() {
+                return Some(r);
+            }
+        }
+        let pts = self.was.curve_of(&self.live.active());
+        now.filter(|_| pts.len() > 1).map(|t| net::rint(self.lap_run().at(pts, t) / 100.0) * 100.0)
+    }
+    /// what makes the speed another one than the curve that is drawn
+    fn lap_by(&self, r: &Run) -> String {
+        let prof = self.live.profiles.prof(&self.live.active()).laptop;
+        let set = r.shift != 0.0 || r.off != 0.0 || prof.min.is_some() || prof.max.is_some();
+        let mut v = vec![];
+        if r.trim != 0.0 {
+            v.push(format!("learned {} rpm", net::signed(r.trim)));
+        }
+        if set {
+            v.push(format!("profile {}", self.live.active()));
+        }
+        v.join(", ")
+    }
+    /// the sentence under the chart: what the fan does now, and why. "" = said elsewhere on the page
+    fn lap_line(&self, now: Option<f64>) -> String {
+        let (a, l) = (&self.live.auto, &self.live.log);
+        if state::untried(l).is_some() {
+            return String::new();
+        }
+        let (row, mut w) = (self.lap_row(), state::why(a, l));
+        let silent = l.state != "exit" && state::no_answer(a, l, win::now());
+        if !silent && !state::reported(a, l) {
+            return if l.state == "exit" || l.last.is_empty() { "Fan control is off, so this curve does not run now." } else { "Fan control has said nothing for a while, so this can be old." }.into();
+        }
+        if !silent && row.get("mode").text() == "none" {
+            return "This app only watches here: it sets no fan, so the fan does not follow this curve.".into();
+        }
+        let steady = w.is_empty();
+        if steady {
+            let Some(c) = self.lap_curve(now) else { return String::new() };
+            let r = self.lap_run();
+            let d = now.map(|t| c - on_curve(self.was.curve_of(&self.live.active()), t)).filter(|d| d.abs() >= 100.0 && !self.lap_by(&r).is_empty());
+            w = match d {
+                Some(d) if r.trim < 0.0 && d < 0.0 => format!("Steady: {} rpm, less than the curve drawn, as it stays cool enough ({})", net::g(c), self.lap_by(&r)),
+                Some(d) => format!("Steady: {} rpm, {} than the curve drawn ({})", net::g(c), if d < 0.0 { "less" } else { "more" }, self.lap_by(&r)),
+                None => format!("Steady: {} rpm, as the curve asks", net::g(c)),
+            };
+        }
+        // the speed the fan really has: never exactly the one set, and a big change takes it up to a minute
+        if let (false, Some(set), Some(real)) = (silent, self.lap_set(), self.now()[3]) {
+            let d = real - set;
+            let blade = row.get("mode").text() == "razer";
+            if blade && d <= -150.0 {
+                w += &format!(". The fan itself is at {}: it needs up to a minute, or the laptop allows no more in this power mode", net::rint(real));
+            } else if blade && d >= 150.0 {
+                w += &format!(". The fan itself is still at {}: it needs up to a minute", net::rint(real));
+            } else if steady && d.abs() >= 50.0 {
+                w += &format!(". The fan itself turns at {}{}", net::rint(real), if blade { ", close enough" } else { "" });
+            }
+        }
+        w[..1].to_uppercase() + &w[1..] + "."
+    }
+    /// the one rpm curve (a laptop, a monitor-only PC): the chart is the editor. It is the curve of the profile that runs,
+    /// or the base curve when that profile has none of its own
     fn curve_card(&mut self, ui: &mut Ui) {
         let look = self.look;
+        let who = self.live.active();
+        let own = self.form.has_own(&who);
+        // another profile took over: a point held now is one of the other curve
+        let of = if own { who.clone() } else { String::new() };
+        if self.drag_of != of {
+            self.drag = None;
+            self.drag_of = of;
+        }
         let (c, g, rpm) = self.fan_now();
+        let n = net::rint(self.was.num("avgSamples"));
+        let avg = self.glanced().is_none() && n > 1.0 && self.now()[2].is_some();
         let now = self.now()[2].or(match (c, g) {
             (Some(a), Some(b)) => Some(a.max(b)),
             (a, b) => a.or(b),
         });
         let (lo, hi) = self.form.span();
-        let curve = self.form.curve.clone();
+        let mut curve = self.form.curve_of(&who).clone();
         let mut hit = None;
+        let run = self.lap_run();
+        let saved = self.was.curve_of(&who).clone();
+        let runs: Curve = (0..=140).map(|k| 30.0 + k as f64 * 0.5).map(|t| (t, run.at(&saved, t))).collect();
+        let edited = curve != saved;
+        let differs = saved.len() > 1 && runs.iter().any(|q| (q.1 - on_curve(&curve, q.0).clamp(lo, hi)).abs() >= 50.0);
+        let label = if edited { "runs until you save".to_string() } else { self.lap_by(&run) };
         Frame::NONE.fill(look.card).corner_radius(8).inner_margin(Margin::symmetric(16, 14)).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
                 ui.label(RichText::new(G_CURVE).font(icon(16.0)).color(look.text));
                 ui.label(RichText::new("Fan curve").font(semi(18.0)).color(look.text));
             });
-            ui.add(Label::new(self.dim("Drag a point to move it, double-click to add one, right-click to remove one. Settings, Fan curve has the numbers.")).wrap());
+            let whose = if own { format!("The curve of profile {who}. ") } else { String::new() };
+            ui.add(Label::new(self.dim(format!("{whose}Drag a point to move it, double-click to add one, right-click to remove one. Settings, Fan curve has the numbers."))).wrap());
             let (a, b, st) = rpm_axis(lo, hi, rpm);
-            let cn = now.map(|t| net::rint(on_curve(&curve, t) / 100.0) * 100.0).map(|v| v.clamp(lo, hi));
+            let cn = self.lap_curve(now);
             hit = self.plot(ui, Plot {
-                pts: &curve, of: vec!["cpu".into()], lo: a, hi: b, ticks: (0..=((b - a) / st) as usize).map(|i| a + st * i as f64).collect(), unit: "rpm", x_title: "Hotter of CPU and GPU, averaged (°C)".into(), now,
-                set: rpm.map(|r| (r, format!("{} {} rpm", if self.set_only() { "set" } else { "fan" }, net::rint(r)))), curve_now: cn.filter(|c| Some(*c) != rpm).map(|c| (c, format!("curve {} rpm", net::g(c)))), edit: true, height: 300.0,
+                pts: &curve, of: vec!["cpu".into()], lo: a, hi: b, ticks: (0..=((b - a) / st) as usize).map(|i| a + st * i as f64).collect(), unit: "rpm", x_title: "Hotter of CPU and GPU, averaged (°C)".into(), now, avg,
+                set: rpm.map(|r| (r, format!("{} {} rpm", if self.set_only() { "set" } else { "fan" }, net::rint(r)))), curve_now: cn.filter(|c| rpm.is_none_or(|r| (r - c).abs() >= 50.0)).map(|c| (c, format!("curve {} rpm", net::g(c)))), run: differs.then(|| (runs.clone(), label.clone())), edit: true, height: 300.0,
             });
-            let mut w = state::why(&self.live.auto, &self.live.log);
-            // the curve in the file, not one still being drawn
-            let c = now.filter(|_| self.form.curve == self.was.curve && self.was.curve.len() > 1).map(|t| (net::rint(on_curve(&self.was.curve, t) / 100.0) * 100.0).clamp(lo, hi));
-            // where the real speed is read and one is set, the one set says whether it follows: a fan is never exactly at it
-            let own = self.live.auto.j.get("fans").items().first().and_then(|f| f.get("setRpm").num()).filter(|_| self.live.auto.fresh);
-            let r = if state::untried(&self.live.log).is_some() { None } else { own.or(rpm) };
-            if let (true, Some(r), Some(c)) = (w.is_empty(), r, c.filter(|c| r.is_some_and(|r| (r - c).abs() >= 50.0))) {
-                let trim = self.live.auto.j.get("fans").items().first().and_then(|f| f.get("trimRpm").num()).filter(|t| *t != 0.0 && self.live.auto.fresh).map(|t| format!(", learning {} rpm", net::signed(t))).unwrap_or_default();
-                w = format!("fan {} rpm, curve {} rpm{trim}", net::rint(r), net::g(c));
+            if differs {
+                ui.add(Label::new(self.dim(if edited { "Dashed line: what runs until you save.".to_string() } else { format!("Dashed line: what really runs ({label}).") })).wrap());
             }
+            if let (true, Some(t)) = (avg, now) {
+                ui.add(Label::new(self.dim(format!("The fan follows the average of the last {n} readings, {}. The cards show the newest reading.", t1(t)))).wrap());
+            }
+            let w = self.lap_line(now);
             if !w.is_empty() {
-                ui.add(Label::new(self.dim(format!("Why the fan is not on the curve: {w}."))).wrap());
+                ui.add(Label::new(RichText::new(w).color(look.text).size(14.0)).wrap());
             }
             self.even(ui);
         });
         ui.add_space(12.0);
         match hit {
-            Some((usize::MAX, Some(p))) if self.form.curve.len() < 16 && !self.form.curve.iter().any(|q| q.0 == p.0) => {
-                self.form.curve.push((p.0, p.1.clamp(lo, hi)));
-                self.form.curve.sort_by(|a, b| a.0.total_cmp(&b.0));
+            Some((usize::MAX, Some(p))) if curve.len() < 16 && !curve.iter().any(|q| q.0 == p.0) => {
+                curve.push((p.0, p.1.clamp(lo, hi)));
+                curve.sort_by(|a, b| a.0.total_cmp(&b.0));
             }
-            Some((i, Some(p))) if i < self.form.curve.len() => self.form.curve[i] = (p.0, p.1.clamp(lo, hi)),
-            Some((i, None)) if self.form.curve.len() > 2 && i < self.form.curve.len() => {
-                self.form.curve.remove(i);
+            Some((i, Some(p))) if i < curve.len() => curve[i] = (p.0, p.1.clamp(lo, hi)),
+            Some((i, None)) if curve.len() > 2 && i < curve.len() => {
+                curve.remove(i);
             }
-            _ => {}
+            _ => return,
         }
+        self.form.set_curve(&who, curve);
     }
     fn temps_card(&self, ui: &mut Ui) {
         let Some(st) = &self.live.status else { return };
@@ -2165,9 +2323,14 @@ impl App {
                 e.push(store::profile_edit(c, &self.edit_name, b));
             }
             e.extend(self.switching(c));
+            let set = store::Profiles::of(c);
+            if let Some(o) = self.form.own.iter().find(|o| o.1 != o.2 && set.prof(&o.0).laptop.curve.is_none()) {
+                return Err(format!("profile {} has no curve of its own any more; press Revert", o.0));
+            }
             let f = self.form.edits(&self.was, c);
-            // the fan task reads headers again by itself and never reads the colours; the other keys only when it starts
-            restart = f.iter().any(|x| x.0[0] != "headers" && !FIELDS.iter().any(|f| f.group == store::COLOURS && f.key == x.0[0]));
+            // the fan task reads headers and profiles again by itself and never reads the colours; the other keys only when it
+            // starts
+            restart = f.iter().any(|x| x.0[0] != "headers" && x.0[0] != "profiles" && !FIELDS.iter().any(|f| f.group == store::COLOURS && f.key == x.0[0]));
             e.extend(f);
             Ok(e)
         });
@@ -2193,8 +2356,26 @@ impl App {
     }
     fn tab_curve(&mut self, ui: &mut Ui, errs: &[(usize, String)]) {
         let look = self.look;
+        let run = self.live.active();
+        let of = |n: &str| if self.form.has_own(n) { n.to_string() } else { String::new() };
+        let (who, runs) = (of(self.curve_pick.as_deref().unwrap_or(&run)), of(&run));
+        if self.points_of != who {
+            // another curve stands in the boxes now
+            self.points_of = who.clone();
+            self.fresh_boxes(ui.ctx());
+        }
         let d = self.dim("How fast the fan runs at each temperature (the hotter of CPU and GPU, averaged). 2 to 16 points, each hotter than the one before.");
-        group(&look, ui, "Points", d, |ui| self.curve_points(ui, errs));
+        group(&look, ui, "Points", d, |ui| {
+            if !self.form.own.is_empty() {
+                let keys: Vec<String> = self.form.own.iter().map(|o| o.0.clone()).chain([String::new()]).collect();
+                let names: Vec<String> = keys.iter().map(|k| format!("{}{}", if k.is_empty() { "Base curve" } else { k }, if *k == runs { " (runs now)" } else { "" })).collect();
+                let cur = keys.iter().position(|k| *k == who).map(|i| names[i].clone()).unwrap_or_default();
+                if let Some(i) = line(&look, ui, "Curve of", "A profile with no curve of its own runs the base curve.", |ui| self.combo(ui, "whose", "Curve of", &cur, &names, CTL)) {
+                    self.curve_pick = Some(keys[i].clone());
+                }
+            }
+            self.curve_points(ui, errs, &who)
+        });
         self.hold(ui);
     }
     /// the heads of the two number columns of a curve
@@ -2210,37 +2391,41 @@ impl App {
             }
         });
     }
-    fn curve_points(&mut self, ui: &mut Ui, errs: &[(usize, String)]) {
+    /// `who`: the profile whose own curve it is, "" = the base curve
+    fn curve_points(&mut self, ui: &mut Ui, errs: &[(usize, String)], who: &str) {
         let look = self.look;
+        let own = self.form.own_errors(who);
+        let errs = if who.is_empty() { errs } else { &own };
+        let mut c = self.form.curve_of(who).clone();
         self.point_head(ui, "Speed (rpm)");
         let (lo, hi) = self.form.span();
         let mut del = None;
-        for i in 0..self.form.curve.len() {
-            let mut p = self.form.curve[i];
+        for i in 0..c.len() {
+            let mut p = c[i];
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
                 ui.add_sized(vec2(16.0, 32.0), Label::new(RichText::new((i + 1).to_string()).color(look.dim)));
                 self.number(ui, &format!("ct{i}"), &format!("Point {} temp", i + 1), &mut p.0, 30.0, 100.0, 1.0, true);
                 self.number(ui, &format!("cr{i}"), &format!("Point {} rpm", i + 1), &mut p.1, lo, hi, 100.0, true);
-                let r = ui.add_enabled(self.form.curve.len() > 2, Button::new(RichText::new(G_TRASH).font(icon(14.0)).color(look.text)));
+                let r = ui.add_enabled(c.len() > 2, Button::new(RichText::new(G_TRASH).font(icon(14.0)).color(look.text)));
                 r.widget_info(|| WidgetInfo::labeled(Role::Button, true, format!("Remove point {}", i + 1)));
                 if r.on_hover_text(format!("Remove point {}", i + 1)).clicked() {
                     del = Some(i);
                 }
             });
-            self.form.curve[i] = p;
+            c[i] = p;
             for e in errs.iter().filter(|e| e.0 == i + 1) {
                 ui.add(Label::new(RichText::new(&e.1).color(look.error).size(12.0)).wrap());
             }
         }
         if let Some(i) = del {
-            self.form.curve.remove(i);
+            c.remove(i);
             self.fresh_boxes(ui.ctx());
         }
-        if self.button(ui, G_ADD, "Add point", self.form.curve.len() < 16).clicked() {
-            let l = *self.form.curve.last().unwrap_or(&(50.0, lo));
+        if self.button(ui, G_ADD, "Add point", c.len() < 16).clicked() {
+            let l = *c.last().unwrap_or(&(50.0, lo));
             if l.0 < 100.0 {
-                self.form.curve.push(((l.0 + 5.0).min(100.0), l.1.max(lo)));
+                c.push(((l.0 + 5.0).min(100.0), l.1.max(lo)));
             }
         }
         ui.add_space(6.0);
@@ -2248,7 +2433,7 @@ impl App {
         ui.horizontal(|ui| {
             for (k, s) in store::STARTS.iter().enumerate() {
                 if ui.button(s.0).clicked() {
-                    self.form.curve = store::start_curve(k, lo, hi);
+                    c = store::start_curve(k, lo, hi);
                     self.fresh_boxes(ui.ctx());
                 }
             }
@@ -2262,7 +2447,7 @@ impl App {
                     self.fresh_boxes(ui.ctx());
                     for (p, v) in store::work_edits() {
                         match (p[0].as_str(), &v) {
-                            ("curve", _) => self.form.curve = v.items().iter().map(|q| (q.arr()[0].num().unwrap(), q.arr()[1].num().unwrap())).collect(),
+                            ("curve", _) => c = v.items().iter().map(|q| (q.arr()[0].num().unwrap(), q.arr()[1].num().unwrap())).collect(),
                             (k, J::Num(n, _)) => {
                                 if let Some(x) = self.form.nums.iter_mut().find(|x| x.0 == k) {
                                     x.1 = *n;
@@ -2279,11 +2464,11 @@ impl App {
                 }
             });
             ui.label(self.small("Your own"));
-            for (n, c) in store::presets(&self.cfg) {
+            for (n, v) in store::presets(&self.cfg) {
                 ui.horizontal(|ui| {
                     ui.add(Label::new(&n).truncate());
                     if ui.button("Load").clicked() {
-                        self.form.curve = c.clone();
+                        c = v.clone();
                         self.fresh_boxes(ui.ctx());
                         self.preset_note = format!("{n} loaded: Save writes it.");
                     }
@@ -2297,7 +2482,7 @@ impl App {
                 let r = ui.add(TextEdit::singleline(&mut self.preset_name).desired_width(140.0).hint_text("Name"));
                 r.widget_info(|| box_info(true, &self.preset_name, "Preset name"));
                 if ui.button("Save preset").clicked() {
-                    let e = store::save_preset(&self.cfg, &self.preset_name, &self.form.curve, lo, hi);
+                    let e = store::save_preset(&self.cfg, &self.preset_name, &c, lo, hi);
                     self.preset_note = if e.is_empty() { format!("{} saved.", self.preset_name.trim()) } else { e.join("; ") };
                 }
             });
@@ -2305,6 +2490,7 @@ impl App {
                 ui.add(Label::new(self.small(self.preset_note.clone())).wrap());
             }
         });
+        self.form.set_curve(who, c);
     }
     fn tab_fans(&mut self, ui: &mut Ui, errs: &[(usize, String)]) {
         let look = self.look;
@@ -3772,6 +3958,109 @@ mod tests {
         assert_eq!(p.app.live.now(), [Some(51.0), Some(48.0), Some(49.0), Some(2300.0)]);
         assert!(p.has("CPU 51.0 °C, Cool") && p.has("Fan 2300 rpm") && !p.has("82"));
         assert_eq!((p.app.live.log.why.as_str(), state::why(&p.app.live.auto, &p.app.live.log).as_str()), ("hysteresis: 53 s more", ""), "the old line's reason is gone too");
+    }
+    /// a laptop whose running profile has a curve of its own, and what its fan task reports
+    fn lap(name: &str, active: &str, fans: &str, now: &str) -> Page {
+        let cfg = CFG.replace("\"minRpm\":  2600", "\"minRpm\": 2200").replacen('{', r#"{"profiles":{"Balanced":{"cpuTargetC":70,"learnDownPct":25,"laptop":{"curve":[[45,2200],[55,2900],[62,3300],[70,3900],[76,4600],[82,5000]]}}},"#, 1);
+        let auto = format!(r#"{{"at":"{}","profile":"{active}","fans":[{{"name":"fan","mode":"razer"{fans}}}],"now":{{"cpu":65,"avg":65,"measured":true{now}}}}}"#, win::now().iso());
+        Page::new(name, &cfg, &[("fan-auto.json", &auto), ("fan-curve.log", "2026-01-05 08:00:00 fan backend: razer (direct, x)\n")])
+    }
+    fn texts(p: &Page) -> Vec<&String> {
+        p.nodes.iter().map(|n| &n.0).collect()
+    }
+    /// drags the point at (temp, rpm) of the chart to another place
+    fn drag(p: &mut Page, from: (f64, f64), to: (f64, f64)) {
+        let r = p.nodes.iter().find(|n| n.0.starts_with("Fan curve, ")).unwrap().1;
+        let (a, hi) = (Rect::from_min_max(pos2(r.left() + 42.0, r.top() + 30.0), pos2(r.right() - 10.0, r.bottom() - 38.0)), 5000.0);
+        let at = |q: (f64, f64)| pos2(a.left() + ((q.0 - 30.0) / 70.0) as f32 * a.width(), a.bottom() - ((q.1 - 2000.0) / (hi - 2000.0)) as f32 * a.height());
+        let e = |q, pressed| Event::PointerButton { pos: q, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+        p.frame(vec![Event::PointerMoved(at(from))]);
+        p.frame(vec![e(at(from), true)]);
+        for k in 1..=5 {
+            let q = at(from).lerp(at(to), k as f32 / 5.0);
+            p.frame(vec![Event::PointerMoved(q)]);
+        }
+        p.frame(vec![e(at(to), false)]);
+        p.frame(vec![]);
+    }
+    #[test]
+    fn the_chart_is_the_curve_that_runs_and_a_drag_changes_that_one() {
+        let mut p = lap("runs", "Balanced", r#","rpm":2800,"setRpm":2800,"trimRpm":-700"#, r#","rpm":2790,"curve":2800,"why":"""#);
+        assert!(p.has("Fan curve, 6 points: 45 °C 2200 rpm, 55 °C 2900 rpm") && p.has("dashed: learned -700 rpm") && p.has("The curve of profile Balanced."), "{:?}", texts(&p));
+        assert!(p.has("Steady: 2800 rpm, less than the curve drawn, as it stays cool enough (learned -700 rpm)."), "{:?}", texts(&p));
+        assert!(p.has("The fan follows the average of the last 4 readings, 65.0 °C. The cards show the newest reading."), "{:?}", texts(&p));
+        assert!(p.has("Dashed line: what really runs (learned -700 rpm).") && !p.has("not on the curve"));
+        let base = store::curve_of(&p.cfg());
+        drag(&mut p, (62.0, 3300.0), (62.0, 3500.0));
+        assert!(p.app.dirty() && p.has("Dashed line: what runs until you save."), "{:?}", texts(&p));
+        p.click("Save");
+        let c = p.cfg();
+        assert_eq!(c.get("profiles").get("Balanced").get("laptop").get("curve").compact(), "[[45,2200],[55,2900],[62,3500],[70,3900],[76,4600],[82,5000]]");
+        assert_eq!((store::curve_of(&c), c.get("profiles").get("Balanced").get("learnDownPct").num()), (base, Some(25.0)));
+        assert!(!p.app.dirty());
+        // Settings has the numbers of the same curve, and the base curve beside it
+        p.click("Settings");
+        p.click("Fan curve");
+        p.type_in("Point 1 rpm", "2400");
+        p.click("Save");
+        assert_eq!(p.cfg().get("profiles").get("Balanced").get("laptop").get("curve").arr()[0].compact(), "[45,2400]");
+        p.app.curve_pick = Some(String::new());
+        p.frame(vec![]);
+        p.type_in("Point 1 rpm", "2500");
+        p.click("Save");
+        let c = p.cfg();
+        assert_eq!((store::curve_of(&c)[0], c.get("profiles").get("Balanced").get("laptop").get("curve").arr()[0].compact()), ((50.0, 2500.0), "[45,2400]".into()));
+    }
+    #[test]
+    fn a_profile_without_a_curve_runs_and_edits_the_base_curve() {
+        let mut p = lap("base", "Quiet", r#","rpm":2900,"setRpm":2900,"trimRpm":0"#, r#","rpm":2900,"curve":2700,"why":"Cooling down: 2900 rpm, 2700 in about 21 s""#);
+        assert!(p.has("Fan curve, 6 points: 50 °C 2600 rpm") && p.has("dashed: profile Quiet") && !p.has("The curve of profile") && p.has("Cooling down: 2900 rpm, 2700 in about 21 s."), "{:?}", texts(&p));
+        let own = p.cfg().get("profiles").compact();
+        drag(&mut p, (68.0, 3500.0), (68.0, 3700.0));
+        p.click("Save");
+        assert_eq!((store::curve_of(&p.cfg())[2], p.cfg().get("profiles").compact()), ((68.0, 3700.0), own));
+    }
+    #[test]
+    fn a_profile_that_takes_over_while_a_point_is_held_keeps_its_points() {
+        let mut p = lap("switch", "Balanced", "", r#","curve":3500"#);
+        p.app.drag = Some(2);
+        p.app.live.auto.j.set("profile", "Quiet".into());
+        p.frame(vec![]);
+        assert!(p.app.drag.is_none() && !p.app.dirty());
+        // what was drawn for the first one stays its own
+        p.app.form.set_curve("Balanced", vec![(45.0, 2200.0), (80.0, 5000.0)]);
+        p.frame(vec![]);
+        p.click("Save");
+        assert_eq!(p.cfg().get("profiles").get("Balanced").get("laptop").get("curve").compact(), "[[45,2200],[80,5000]]");
+        // a curve that is gone from the file is not written back
+        p.app.form.set_curve("Balanced", vec![(45.0, 2300.0), (80.0, 5000.0)]);
+        write(&p, |c| c.remove("profiles"));
+        p.frame(vec![]);
+        p.click("Save");
+        assert!(p.cfg().get("profiles").is_null() && p.app.status.contains("has no curve of its own any more"), "{}", p.app.status);
+    }
+    #[test]
+    fn the_sentence_and_the_chart_have_one_number() {
+        let set = |r: i32| format!(r#","rpm":{r},"setRpm":{r},"trimRpm":0"#);
+        for (fans, now, want) in [
+            (set(3600), r#","rpm":3600,"curve":3300,"why":"Cooling down: 3600 rpm, 3300 in about 21 s""#, "Cooling down: 3600 rpm, 3300 in about 21 s."),
+            // as a fan task before 2.3.0 says it
+            (set(3600), r#","rpm":3600,"why":"hysteresis: the curve step stays at 3600 rpm (the curve at this temp is 3500) for up to 20 s more (temp within 3 C of the last step); 3600 -> 3500 rpm in about 21 s""#, "Cooling down: 3600 rpm, 3500 in about 21 s."),
+            (set(3500), r#","rpm":3500,"why":"""#, "Steady: 3500 rpm, as the curve asks."),
+            (set(3500), r#","rpm":3430,"curve":3500,"why":"""#, "Steady: 3500 rpm, as the curve asks. The fan itself turns at 3430, close enough."),
+            (set(4600), r#","rpm":3700,"curve":4600,"why":"""#, "The fan itself is at 3700: it needs up to a minute, or the laptop allows no more in this power mode."),
+            (set(3000), r#","rpm":3000,"curve":3500,"why":"Held at 3000 rpm, as you set it; the curve asks for 3500""#, "Held at 3000 rpm, as you set it; the curve asks for 3500."),
+        ] {
+            let p = lap("sentence", "Balanced", &fans, now);
+            assert!(p.has(want), "{want}: {:?}", texts(&p));
+            assert!(!p.has("ysteresis") && !p.has("not on the curve"));
+        }
+        // off: no old countdown
+        let mut p = lap("off", "Balanced", &set(3600), r#","rpm":3600,"curve":3300,"why":"Cooling down: 3600 rpm, 3300 in about 21 s""#);
+        p.app.live.log.state = "exit".into();
+        p.frame(vec![]);
+        p.frame(vec![]);
+        assert!(p.has("Fan control is off, so this curve does not run now.") && !p.has("Cooling down"), "{:?}", texts(&p));
     }
     #[test]
     fn a_thinkpad_shows_its_speed_with_the_fan_task_on_and_off() {

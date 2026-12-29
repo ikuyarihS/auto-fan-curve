@@ -12,6 +12,10 @@ The Rust program has the corrections of 2026-12-24 (a lost reading goes on count
 ceiling, the learner takes nothing off meanwhile). A script without all of them decides differently on purpose once a
 reading is missing: such a case is shown as INTENDED and does not count (tests/rust_faults.py unread_never_slower holds the
 rule: never slower). With --script <a corrected fan-curve.ps1> --strict it counts.
+
+Since 2.3.0 a short spike keeps the fan fast for seconds, not minutes ("spikeC" in the config; tests/rust_spike.py). The
+cases here run with spikeC 0, which is every reading counted as the script does it. The sentence why="..." has words of its
+own now; the numbers behind it (whyv="...") are compared.
 """
 import argparse, concurrent.futures as cf, csv, json, os, random, re, shutil, subprocess, sys, tempfile, time
 
@@ -40,9 +44,8 @@ def norm(line, d):
     # the Rust program knows one backend more
     s = s.replace('unknown (auto, razer, thinkpad, lhm or none)', 'unknown (auto, razer, lhm or none)')
     s = flat(s)
-    # since 2.2.0 the Rust program does not call a speed "the curve value" when it is only a step on the way there
-    s = s.replace(' rpm (the curve value) in about ', ' rpm in about ')
-    s = s.replace('(the curve value plus the room floor or target mode)', '(the curve plus the room floor or target mode)')
+    # since 2.3.0 the sentence for the window has its own words
+    s = re.sub(r' why="[^"]*"', ' why="..."', s)
     # the two JSON readers word the same refusal differently
     s = re.sub(r'(reload refused, the last good headers keep running \(read again each poll until fixed\): )(?!headers not valid|the config is not).*', r'\1<json error>', s)
     s = re.sub(r'(unreadable \().*(\): (?:learning|every header|the baselines))', r'\1<json error>\2', s)
@@ -63,6 +66,9 @@ def near(a, b, p=''):
             kb.pop('now', None)
             if 'at' in ka and 'at' in kb and str(b[kb['at']]) >= str(a[ka['at']]):
                 ka.pop('at'), kb.pop('at')
+        if p == 'fan-learn.json':
+            # says that no short spike made its floors
+            kb.pop('spikes', None)
         return ka.keys() == kb.keys() and all(k in ('pid', 'note') or near(a[ka[k]], b[kb[k]]) for k in ka)
     if isinstance(a, list) and isinstance(b, list):
         return len(a) == len(b) and all(near(x, y) for x, y in zip(a, b))
@@ -112,7 +118,7 @@ class Case:
             shutil.rmtree(d, ignore_errors=True)
             os.makedirs(d)
             cp = os.path.join(d, 'fan-curve.json')
-            for n, v in dict(self.files, **({'fan-curve.json': self.cfg} if self.cfg is not None else {})).items():
+            for n, v in dict(self.files, **({'fan-curve.json': dict(self.cfg, spikeC=0)} if self.cfg is not None else {})).items():
                 with open(os.path.join(d, n), 'w', encoding='utf-8', newline='') as f:
                     f.write(v if isinstance(v, str) else json.dumps(v))
             a = ['-Config', cp]

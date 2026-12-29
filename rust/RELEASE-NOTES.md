@@ -3,6 +3,14 @@
 - Two programs of 1.2 and 4.7 MB; no .NET, no browser engine, no graphics driver. About 10 MB of private memory for all three processes with the window closed.
 - If the control loop crashes or hangs, a watcher hands the fans back to the board and starts it again. Helper programs end with it.
 
+**Fixed in 2.3.0: the fan curve in the window is the one that runs.** A profile can have a curve of its own, and the chart went on showing the base curve: it said "curve 3300" where the fan was on 3500. It now draws the curve of the running profile, a dashed line shows what learning and the profile make of it, and a point you move changes that curve. The number in the chart and the one in the sentence below are the same one. The chart also says that it stands at an average: the CPU card shows the newest reading, so the two can differ.
+
+**Fixed in 2.3.0: a short spike no longer makes a laptop loud for minutes.** One core at 97 °C for one reading, or a few readings of 76 to 83 °C, took everything back that was learned, and the fan stayed fast for a long time. Now the fan goes back to where it was within seconds, and learning gives back a small part only. Heat that lasts brings the fan up as early as before (later only when it keeps dipping back and the load did not rise: mostly some seconds, 2 to 3 minutes in the worst case measured; a spike that comes again within 90 s counts as heat), and the limit for too hot is as it was. The number for it is "Short spike from" in Settings, Advanced; 0 turns it off. Fans on the headers of a PC board are controlled as in 2.2.0.
+
+**Changed in 2.3.0:** the sentence under the chart says what the fan does now, and why: "Cooling down: 3600 rpm, 3500 in about 21 s."
+
+**Changed in 2.3.0:** a new install on a Razer laptop starts calmer: 10 readings averaged, a step down every 6 s, no boost. Your settings stay as they are.
+
 **New in 2.2.0: Razer laptops need no razer-cli and nothing else from Razer.** The app talks to the laptop's fan device itself: no download, no driver. Your settings need no change; a config that names `razerCli` and `pid` takes the new way by itself. A device that does not answer no longer stops fan control: a call ends after 0.6 s, where a hanging razer-cli cost 10 s each time. It drives the Blade 14 (2023), 15 (2022), 16 (2023 to 2025) and 17 (2022) by itself; another Razer laptop shows its speed and is driven once the config says `"backend": "razer"`. Mice and keyboards are never touched.
 
 **New in 2.2.0:** on a Razer laptop the window, the log and Paceline show the speed the fan really has, not the one that was set, and the warning about a fan that gets slower works there too. `fan-curve.exe -RazerInfo` shows the device and its answers and writes nothing. razer-cli is only used where the new way finds no device; `"razerVia"` in the config forces one way (`direct` or `cli`).
