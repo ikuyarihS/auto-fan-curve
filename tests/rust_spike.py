@@ -119,7 +119,7 @@ def main():
                 slow = [(i - n, x, y) for i, (x, y) in enumerate(zip(heat, old2)) if i >= n and x < y]
                 ok(not slow, '    heat that lasts: at no poll slower than 2.2.0 %s' % slow[:4])
     # One property, many random days: from a lost reading until 3 real readings after it the fan is never slower than with
-    # spikeC 0, and the hard limit acts in the same poll, always. Spikes, heat that lasts, idle moments and losses of 1 to 5
+    # spikeC 0 (by 100 rpm at most: there a spike counts as heat, and leaves some extra speed for a while since 2.3.1), and the hard limit acts in the same poll, always. Spikes, heat that lasts, idle moments and losses of 1 to 5
     # polls of the CPU, the GPU or both, at any place
     def day(seed):
         r = random.Random(seed)
@@ -148,7 +148,7 @@ def main():
         new, old = (run(exe, rows, cfg=dict(cfg, **x), lines=lines, **kw)[0] for x in ({}, {'spikeC': 0}))
         hard = [[' ceiling="' in x for x in v] for v in lines]
         near = [any(gone[q] for q in range(max(0, i - 3), i + 1)) for i in range(n)]
-        return seed, [(i, a, b) for i, (a, b) in enumerate(zip(new, old)) if near[i] and a < b], hard[0] == hard[1], sum(near), any('(short spike)' in x for x in lines[0])
+        return seed, [(i, a, b) for i, (a, b) in enumerate(zip(new, old)) if near[i] and a < b - 100], hard[0] == hard[1], sum(near), any('(short spike)' in x for x in lines[0])
 
     if a.only in ('', 'unread'):
         with cf.ThreadPoolExecutor(6) as ex:
@@ -232,11 +232,12 @@ def main():
         (new, _, _), (old, _, _) = (run(exe, t, 35, {**SETS['calm'], 'intervalSec': step, **x}, step=step) for x in ({}, {'spikeC': 0}))
         slow = [i - AT for i, (x, y) in enumerate(zip(new, old)) if x < y - 100]
         return '%s, seed %d, every %d s: slower in polls %s' % (what, seed, step, slow) if len(slow) > may else None
-    # what may be: a peak every other reading is told a reading later; just 1 C over between peaks after 24 s
-    todo = [((84, 73, 73), 0, 3, 0), ((90, 74, 74), 0, 3, 0), ((84, 73, 73), 0, 10, 1), ((82, 72.5), 0, 3, 1), ((80, 72), 0, 3, 1), ((83, 71, 71, 71), 0, 3, 3), ((83, 71, 71, 71), 0, 10, 4)] + [(m, s, 3, 1) for m in (71.6, 72, 73) for s in range(24)]
+    # what may be: a peak every other reading is told a reading later; just 1 C over between peaks after 24 s (every 10 s
+    # also twice a reading later: with spikeC 0 each peak speeds the fan up past the trim since 2.3.1)
+    todo = [((84, 73, 73), 0, 3, 0), ((90, 74, 74), 0, 3, 0), ((84, 73, 73), 0, 10, 1), ((82, 72.5), 0, 3, 1), ((80, 72), 0, 3, 1), ((83, 71, 71, 71), 0, 3, 3), ((83, 71, 71, 71), 0, 10, 7)] + [(m, s, 3, 1) for m in (71.6, 72, 73) for s in range(24)]
     with cf.ThreadPoolExecutor(8) as ex:
         got = [g for g in ex.map(peaks, todo) if g]
-    ok(not got, '%d rises with peaks that never go under the target: within 100 rpm of 2.2.0, a reading later at most, 24 s where the readings between are just 1 C over%s' % (len(todo), ''.join('\n     ' + g for g in got[:12])))
+    ok(not got, '%d rises with peaks that never go under the target: within 100 rpm of spikeC 0, a reading later at most, 24 s where the readings between are just 1 C over%s' % (len(todo), ''.join('\n     ' + g for g in got[:12])))
     # heat that comes in short bursts again and again is no spike, whatever "Check every" is: only its first ones may be left out
     r = random.Random(3)
     calm_ = [round(r.uniform(63, 67), 1) for _ in range(100)]
@@ -296,11 +297,12 @@ def main():
     with cf.ThreadPoolExecutor(8) as ex:
         got = [g for g in ex.map(owner, todo) if g]
     ok(not got, "%d days with the owner's spikes among other readings: a part of the trim, no floor, quiet again after 3 min%s" % (len(todo), ''.join('\n     ' + g for g in got[:12])))
-    # spikeC 0: every decision as in 2.2.0
+    # spikeC 0: as in 2.2.0, or faster while it is well over the target (2.3.1)
     for t in (spiked(), [65.4] * AT + [97] + [62] * 60):
         k = 'off %d' % len(t)
         old = base(k, t, 35)
-        ok(run(exe, t, 35, {'spikeC': 0})[0] == old, 'spikeC 0: the same speeds as 2.2.0 at every poll')
+        new = run(exe, t, 35, {'spikeC': 0})[0]
+        ok(all(x >= y for x, y in zip(new, old)) and new[:AT] == old[:AT] and new[-1] == old[-1], 'spikeC 0: the speeds of 2.2.0, at no poll slower, %d faster' % sum(x > y for x, y in zip(new, old)))
     # a floor of 0 an older version learned from a spike goes; one of heat that lasted stays, and so does another floor
     for spikes, floor, stays in ((None, 0, False), (True, 0, True), (None, -6, True)):
         ln = {'version': 1, 'resetAt': '', 'trims': {'Balanced': {'fan': floor}}, 'floors': {'Balanced': {'fan': floor}}, 'sens': {}, 'tau': {}, 'targets': {'Balanced': {'fan': {'cpu': TARGET}}}}

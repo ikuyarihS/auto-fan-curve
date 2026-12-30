@@ -9,7 +9,7 @@ by), `rpm` and `why` (what the fan does and why while it is not on the curve, or
 Razer laptop `measured` stands beside it: false = through `razer-cli`, where `rpm` is the speed set and nobody read it.
 
 **A preview.** The normal releases still hold `fan-curve.ps1` and the WPF app; this one is a pre-release of its own
-(tag `rust-v2.3.0`), and 1.x does not offer it as an update; 2.x looks for the newest of all releases, pre-releases too. The part that talks to real hardware (`src/board.rs`) has
+(tag `rust-v2.3.1`), and 1.x does not offer it as an update; 2.x looks for the newest of all releases, pre-releases too. The part that talks to real hardware (`src/board.rs`) has
 driven the fans of one real PC only (Gigabyte, ITE IT8689E, Ryzen 7 7800X3D, RTX 5070): start with the shadow mode below.
 
 | Program | Replaces | What runs |
@@ -267,6 +267,7 @@ py -3 tests\rust_compare.py --exe rust\target\release\fan-curve.exe    # every d
 py -3 tests\rust_faults.py --exe rust\target\release\fan-curve.exe     # each part ended or hung at a bad moment
 py -3 tests\rust_app.py --exe rust\target\release\FanCurveApp.exe      # tray, window and plugin on a hidden desktop
 py -3 tests\rust_spike.py --exe rust\target\release\fan-curve.exe      # short spikes and heat that lasts, against 2.2.0
+py -3 tests\rust_hot.py --exe rust\target\release\fan-curve.exe        # over the target the fans go up, then down calmly
 ```
 
 `rust_compare.py` shows a case as INTENDED when a reading is lost in it (see above; `--strict` counts it as well);

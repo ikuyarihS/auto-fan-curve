@@ -22,6 +22,15 @@ const IDLE_C: f64 = 6.0;
 /// what tells heat that lasts from a short spike, see `Learn::lasts`: readings in a row over the target, or this long
 const RUN_N: usize = 3;
 const RUN_SEC: f64 = 9.0;
+/// well over the CPU or GPU target: most readings of `RUSH_SEC` (at least `HARD_MIN_N`) or the mean of 30 s this much over it
+const RUSH_C: f64 = 5.0;
+const RUSH_SEC: f64 = 20.0;
+/// the extra speed of `Engine::rush` stays this long after the last `RUSH_SEC` with a mean over the target
+const RUSH_KEEP_SEC: f64 = 90.0;
+/// or it was over the target for no more than a part of this long, and under it on average: bursts that come again and again
+/// on a cool PC. A load that is there half of the time is none of them: the fan stays up for it
+const RUSH_LONG_SEC: f64 = 300.0;
+const RUSH_LONG_PART: f64 = 0.25;
 
 /// what was learned (fan-learn.json)
 #[derive(Default, Clone, Debug)]
@@ -76,6 +85,16 @@ pub struct Learn {
     plain: Option<(String, f64)>,
     /// as `Engine::real`, for the temperatures of this fan
     pub real: usize,
+    /// percent on top of the trim while it is well over the target, see `Engine::rush`; not bound by the profile, never saved
+    pub push: f64,
+    push_prof: String,
+    push_at: Option<T>,
+    hot: bool,
+    hot_at: Option<T>,
+    /// this rise is in the log already
+    told: bool,
+    /// how far the CPU or the GPU was over its target, for RUSH_LONG_SEC
+    long: Vec<(T, f64)>,
 }
 impl Learn {
     pub fn new() -> Learn {
@@ -100,6 +119,13 @@ impl Learn {
             spike: None,
             plain: None,
             real: 100,
+            push: 0.0,
+            push_prof: String::new(),
+            push_at: None,
+            hot: false,
+            hot_at: None,
+            told: false,
+            long: vec![],
         }
     }
     /// (lowest, mean) error of the samples of the last `sec` seconds and at least the newest `min_n`; None until the
@@ -427,7 +453,8 @@ impl Engine {
     fn sens_gain(&self, fan: &str, load: Option<f64>, pct: f64) -> Option<f64> {
         let t = self.learn.sens.get(fan)?;
         let (a, b) = (t.get(&sens_key(load, pct, 0))?, t.get(&sens_key(load, pct, 10))?);
-        (a.1 >= 3 && b.1 >= 3).then(|| a.0 - b.0)
+        // the two were read under different heat: a table that says more fan makes it hotter says nothing
+        (a.1 >= 3 && b.1 >= 3).then(|| a.0 - b.0).filter(|g| *g > 0.0)
     }
     pub fn target_of(&self, key: &str) -> f64 {
         let Some(p) = self.prof() else { return 75.0 };
@@ -528,6 +555,17 @@ impl Engine {
     /// early as if nobody had asked whether it is a spike
     pub fn settle_spike(&mut self, st: &mut Learn, key: &str, src: &[(String, f64)], lost: bool, now: T) {
         st.real = if lost { 0 } else { st.real.saturating_add(1) };
+        let pinned = if self.per_header { self.ctl.pins.get(key).is_some() } else { self.ctl.pin_rpm.is_some() };
+        // another profile keeps it only while its own target is exceeded as well; what the last one had learned by now goes
+        // along, so the switch does not slow a fan that is needed
+        let cool = || st.win.last().and_then(|w| self.source_err(&w.src)).is_none_or(|e| e <= 0.0);
+        if pinned || !self.trims_on() || (st.push_prof != self.prof_name && cool()) {
+            (st.push, st.hot, st.hot_at, st.told) = (0.0, false, None, false);
+        } else if st.push_prof != self.prof_name && (st.hot || st.push > 0.0) {
+            let was = self.learn.trims.get(&st.push_prof).and_then(|t| t.get(key)).copied().unwrap_or(0.0);
+            st.push = (st.push + (was - self.trim(key)).max(0.0)).min(100.0);
+        }
+        st.push_prof = self.prof_name.clone();
         let Some(s) = &st.spike else { return };
         if s.prof != self.prof_name || now.since(s.at) >= SUSTAIN_SEC || !self.learn_on() {
             st.spike = None;
@@ -547,9 +585,116 @@ impl Engine {
     }
     /// one poll of one fan's learner. `lost`: one of `src` is not read any more and stands there with its last reading; all
     /// that makes the fan faster runs on, all that makes it slower (a step down, a lower floor, the fast walk) waits, and
-    /// nothing goes into the table of steady temps
+    /// nothing goes into the table of steady temps. `top`: the fan's highest percent here
     #[allow(clippy::too_many_arguments)]
-    pub fn step_learn(&mut self, st: &mut Learn, key: &str, err: f64, pct: f64, temp: f64, load: Option<f64>, at_max: bool, at_min: bool, now: T, src: Vec<(String, f64)>, lost: bool) {
+    pub fn step_learn(&mut self, st: &mut Learn, key: &str, err: f64, pct: f64, temp: f64, load: Option<f64>, at_max: bool, at_min: bool, top: f64, now: T, src: Vec<(String, f64)>, lost: bool) {
+        self.step_trim(st, key, err, pct, temp, load, at_max, at_min, top, now, src, lost);
+        self.rush(st, key, pct, at_max, top, now, lost);
+    }
+    /// a fan's percent as the owner reads it: the one fan of a laptop has a speed
+    fn speed_text(&self, pct: f64) -> String {
+        if self.per_header {
+            return format!("{}%", net::g(net::rint(pct)));
+        }
+        let span = (self.max_rpm - self.min_rpm).max(100) as f64;
+        format!("{} rpm", net::g(net::rint((self.min_rpm as f64 + pct * span / 100.0) / 100.0) * 100.0))
+    }
+    fn max_text(&self, over: String, top: f64) -> String {
+        if top >= 100.0 {
+            format!("at full speed, still {over} C over: more fan cannot cool it further")
+        } else {
+            format!("at the highest speed set for this fan ({}), still {over} C over", self.speed_text(top))
+        }
+    }
+    /// how long a reading stays in the window: at least 3 of them, whatever "Check every" is
+    fn keep_sec(&self) -> f64 {
+        (2.5 * self.step_sec()).max(75.0)
+    }
+    /// only bursts in the last RUSH_LONG_SEC? No, until the readings reach back that far
+    fn only_bursts(&self, st: &mut Learn, now: T) -> bool {
+        let Some(w) = st.win.last() else { return false };
+        let Some(e) = w.src.iter().filter(|(k, _)| kind_of(k) != "board").map(|(k, v)| v - self.target_of(k)).reduce(f64::max) else { return false };
+        if st.long.last().is_some_and(|l| now.since(l.0) > self.keep_sec()) {
+            st.long.clear();
+        }
+        st.long.push((now, e));
+        while st.long.len() > 1 && now.since(st.long[1].0) >= RUSH_LONG_SEC {
+            st.long.remove(0);
+        }
+        let n = st.long.len() as f64;
+        now.since(st.long[0].0) >= RUSH_LONG_SEC && st.long.iter().map(|x| x.1).sum::<f64>() / n < -1.0 && st.long.iter().filter(|x| x.1 > 0.0).count() as f64 <= n * RUSH_LONG_PART
+    }
+    /// how far the CPU or the GPU was over its own target in the last `sec` seconds, at least the newest `min_n` readings; the
+    /// board's target is left out: some board sensor is over it on many PCs, whatever a fan does
+    fn over(&self, st: &Learn, now: T, sec: f64, min_n: usize) -> Option<Vec<f64>> {
+        if st.win.len() < min_n || now.since(st.win[0].at) < sec {
+            return None;
+        }
+        let from = st.win.iter().position(|w| now.since(w.at) <= sec + 0.001).unwrap_or(st.win.len()).min(st.win.len() - min_n);
+        let e: Vec<f64> = st.win[from..].iter().filter_map(|w| w.src.iter().filter(|(k, _)| kind_of(k) != "board").map(|(k, v)| v - self.target_of(k)).reduce(f64::max)).collect();
+        (!e.is_empty()).then_some(e)
+    }
+    /// Well over the target for longer than a spike: the fan goes up by 1 to 3% a second to its real maximum, whatever the
+    /// profile's offset and "learnUpPct" are. "maxPct" / "maxRpm", a pin and learning off hold. What it added stays until
+    /// it was under the target for `RUSH_KEEP_SEC`, so heat that comes and goes finds the fan still up, then goes 1 to 5% per
+    /// 30 s. Where only bursts come again and again, `RUSH_LONG_SEC` that were mostly under the target let it go 1 to 2% per 30 s
+    #[allow(clippy::too_many_arguments)]
+    fn rush(&mut self, st: &mut Learn, key: &str, pct: f64, at_max: bool, top: f64, now: T, lost: bool) {
+        let Some(up) = self.prof().map(|p| p.up) else { return };
+        let pn = self.prof_name.clone();
+        let mean = |e: &[f64]| e.iter().sum::<f64>() / e.len() as f64;
+        let bursts = self.only_bursts(st, now);
+        let Some(mut e) = self.over(st, now, RUSH_SEC, HARD_MIN_N) else { return };
+        let half = self.over(st, now, SUSTAIN_SEC, HARD_MIN_N).map(|e| mean(&e));
+        let (last, recent) = (e[e.len() - 1], mean(&e));
+        e.sort_by(f64::total_cmp);
+        let most = e[e.len() / 3];
+        let level = if most >= RUSH_C { most } else { half.unwrap_or(0.0) };
+        let lasts = lost || self.spike_c <= 0.0 || self.load_risen() || st.lasts(now, None);
+        if recent > 0.0 {
+            st.hot_at = Some(now);
+        }
+        let cool = st.hot_at.is_none_or(|h| now.since(h) >= RUSH_KEEP_SEC);
+        if cool {
+            st.told = false;
+        }
+        let due = st.push_at.is_none_or(|a| now.since(a) >= SUSTAIN_SEC);
+        if level >= RUSH_C && lasts {
+            if !st.told {
+                st.told = true;
+                self.log(&format!("learn: {key} ({pn}): {} C over target and it lasts: fan up fast, to its maximum if needed", net::f1(level)));
+            }
+            st.hot = true;
+            let mut add = 0.0;
+            if !at_max && last > 0.0 {
+                let dt = st.win.len().checked_sub(2).map_or(0.0, |i| now.since(st.win[i].at)).min(SUSTAIN_SEC);
+                add = (level / RUSH_C).clamp(1.0, 3.0) * dt;
+                st.push = (st.push + add).min(100.0);
+                st.push_at = Some(now);
+            }
+            let over = net::n(level, 0);
+            st.why = if at_max { self.max_text(over, top) } else { format!("{over} C over target: fan up to {}", self.speed_text((pct + add).min(top))) };
+        } else if st.hot {
+            st.hot = false;
+            st.restart(now);
+            st.why = format!("cooling down ({} C {} target): the fan stays up for now", net::f1(recent.abs()), if recent >= 0.0 { "over" } else { "under" });
+        } else if let Some(m) = half.filter(|m| *m >= HARD_C && lasts && !at_max && due && self.trim(key) >= up) {
+            // over by less, with all of the trim used: past the profile's limit too, at the learner's own pace
+            let add = net::rint(m).clamp(1.0, 4.0);
+            st.push = (st.push + add).min(100.0);
+            st.push_at = Some(now);
+            st.why = format!("{} C over target: +{}%, more than the profile's +{}%", net::f1(m), net::g(add), net::g(up));
+            self.log(&format!("learn: {key} ({pn}): {}", st.why));
+        } else if let Some(m) = half.filter(|m| *m < -1.0 && st.push > 0.0 && due && !lost && (cool || bursts)) {
+            let less = if m > -3.0 { 1.0 } else { (-m).ceil().clamp(2.0, if cool { 5.0 } else { 2.0 }) }.min(st.push);
+            st.push -= less;
+            st.push_at = Some(now);
+            st.why = format!("back under target ({} C): -{}%", net::f1(-m), net::h1(less));
+            self.log(&format!("learn: {key} ({pn}): {}; {}% of the extra speed left", st.why, net::h1(st.push)));
+        }
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn step_trim(&mut self, st: &mut Learn, key: &str, err: f64, pct: f64, temp: f64, load: Option<f64>, at_max: bool, at_min: bool, top: f64, now: T, src: Vec<(String, f64)>, lost: bool) {
         st.gain = self.sens_gain(key, load, pct);
         // the fast walk belongs to the profile whose target was raised: a switch stops it for good, so it never slows a
         // fan under a profile whose target nobody changed
@@ -571,11 +716,13 @@ impl Engine {
             st.plain = None;
             st.quiet_from = None;
             st.idle_from = None;
+            st.hot_at = None;
+            st.long.clear();
             self.log(&format!("learn: {key} ({pn}): targets changed: the last {} s read again against them", net::n(SUSTAIN_SEC, 0)));
         }
         st.tsig = Some(tsig);
         st.win.push(Win { at: now, temp, pct, err: Some(err), src, lost });
-        while st.win.len() > 1 && now.since(st.win[0].at) > 75.0 {
+        while st.win.len() > 1 && now.since(st.win[0].at) > self.keep_sec() {
             st.win.remove(0);
         }
         if st.last_pct.is_some_and(|l| (pct - l).abs() >= 5.0) {
@@ -688,7 +835,11 @@ impl Engine {
         }
         st.err_sum += err;
         st.err_n += 1;
-        let every = if lost { 20.0 } else { self.learn.tau.get(key).copied().unwrap_or(30.0).clamp(20.0, 120.0) };
+        let mut every = if lost { 20.0 } else { self.learn.tau.get(key).copied().unwrap_or(30.0).clamp(20.0, 120.0) };
+        if sus.is_some_and(|s| s.1 >= HARD_C) {
+            // a long settle time is no reason to wait while it is this hot
+            every = every.min(SUSTAIN_SEC);
+        }
         let Some(sa) = st.step_at else {
             st.step_at = Some(now);
             return;
@@ -700,7 +851,6 @@ impl Engine {
         st.restart(now);
         let a = net::f1(avg.abs());
         let mut new = trim;
-        let gain = self.sens_gain(key, load, pct);
         let why;
         if avg > 1.0 {
             if trim < 0.0 && sus.is_none() {
@@ -713,17 +863,21 @@ impl Engine {
                 let m = sus.map(|s| s.1).unwrap_or(0.0);
                 why = format!("{a} C over target since the last decision, the 30 s mean {} C {}: the 30 s guard decides, hold", net::f1(m.abs()), if m > 0.0 { "over" } else { "under" });
             } else if at_max {
-                why = format!("{a} C over target, the fan is at its max: hold");
+                // what it needs to hold the target is learned, as far as the profile lets it: the extra speed becomes trim
+                new = trim + net::rint(avg).clamp(1.0, 4.0).min(st.push).min(p.up - trim).max(0.0);
+                st.push -= new - trim;
+                why = self.max_text(a, top);
             } else if trim >= p.up {
                 why = format!("{a} C over target, trim at the profile limit +{}%", net::g(p.up));
-            } else if let Some(g) = gain.filter(|g| *g < 0.5 && !lost) {
-                why = format!("{a} C over target, but 10% more fan buys only {} C here: hold (least noise)", net::f1(g));
             } else {
                 new = p.up.min(trim + net::rint(avg).clamp(1.0, 4.0));
                 why = format!("{a} C over target: +{}%", net::g(new - trim));
             }
         } else if lost && avg < -1.0 {
             why = format!("{a} C under target, but a temp is not read: hold");
+        } else if avg < -1.0 && st.push > 0.0 {
+            // one of the two comes down at a time, and the trim is what was learned
+            why = format!("back under target ({a} C): the extra speed goes first");
         } else if avg < -3.0 {
             let fl = self.floor(key);
             if at_min {

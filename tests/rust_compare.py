@@ -287,6 +287,29 @@ def cases(day):
     for s in range(3):
         v.append(Case('learned %d' % s, dict(desk, profiles={'Balanced': {'cpuTargetC': [80, 60, 75][s], 'gpuTargetC': 70, 'learnUpPct': 12, 'learnDownPct': 20}}), headers_fixture(walk(80 + s, 900, spikes=False, lo=60, hi=80)), files={'fan-learn.json': learned}))
         v.append(Case('learned %d single' % s, dict(ex, profiles={'Balanced': {'cpuTargetC': [80, 60, 75][s], 'learnDownPct': 30, 'laptop': {'shiftC': 2, 'curve': [[40, 2500], [70, 3500], [90, 5000]]}}}), {'headers': [], 'temps': walk(80 + s, 900, spikes=False, lo=60, hi=80)}, laptop=True, files={'fan-learn.json': learned}))
+    # far over a target, with a table that says more fan makes it hotter and a profile that takes a lot off; then cool again
+    bad = dict(learned, trims={}, floors={}, targets={}, sens={k: {'60|70': [74.4, 200], '60|80': [76.9, 41], '60|90': [79.0, 30], '60|100': [81.0, 30], '80|70': [75.1, 26], '80|80': [79.4, 31]} for k in ('CPU Optional Fan', 'System Fan #1', 'fan')}, tau={'CPU Optional Fan': 120, 'System Fan #1': 20, 'fan': 120})
+    hot = [{'cpu': 81.4 + (i % 3 - 1) * 0.8 if 40 <= i < 90 or 130 <= i < 170 and i % 20 < 10 else 74.2 if 300 <= i < 420 else 62.0, 'gpu': 45, 'board': 41} for i in range(520)]
+    for s, (up, off, most) in enumerate(((20, -30, 100), (10, -30, 100), (10, -10, 75))):
+        far = {'cpuTargetC': 70, 'learnUpPct': up, 'learnDownPct': 35, 'radiator': {'offsetPct': off}, 'case': {'offsetPct': off, 'maxPct': most}}
+        for step in (3, 10):
+            v.append(Case('hot %d every %d s' % (s, step), dict(desk, intervalSec=step, profiles={'Balanced': far}), headers_fixture(hot, cpuPowerW=78), step=step, files={'fan-learn.json': bad}))
+        v.append(Case('hot %d single' % s, dict(ex, profiles={'Balanced': {'cpuTargetC': 70, 'learnUpPct': up, 'learnDownPct': 35, 'laptop': {'offsetRpm': off * 25, 'maxRpm': 5000 if most == 100 else 4100}}}), {'headers': [], 'temps': hot, 'cpuPowerW': 78}, laptop=True, files={'fan-learn.json': bad}))
+    # the extra speed ends with learning off, a pin or a profile, and does not come back with it; slow polls; bursts
+    calm = dict(ex, minRpm=2200, maxRpm=5000, avgSamples=10, rampDownEverySec=6, boostEnabled=False, curve=[[45, 2200], [55, 2900], [62, 3300], [70, 3900], [76, 4600], [82, 5000]], profiles={'Balanced': {'cpuTargetC': 70, 'learnUpPct': 10, 'learnDownPct': 25, 'laptop': {'offsetRpm': -800}}})
+    far = dict(desk, profiles={'Balanced': {'cpuTargetC': 70, 'learnUpPct': 20, 'learnDownPct': 35, 'radiator': {'offsetPct': -30}, 'case': {'offsetPct': -30}}})
+    once = [66.0] * 40 + [79.0] * 40 + [62.0] * 120
+    both = lambda t: [{'cpu': x, 'gpu': 45, 'board': 41} for x in t]
+    for what, off, on in (('learning', {'learning': False}, {'learning': True}), ('pin', {'pinRpm': 3000, 'pins': {'CPU Optional Fan': 50}}, {'pinRpm': None, 'pins': {}})):
+        c = [{'poll': 80, 'json': off}, {'poll': 120, 'json': on}]
+        v.append(Case('extra speed, %s off and on' % what, far, headers_fixture(both(once), cpuPowerW=78, control=c)))
+        v.append(Case('extra speed, %s off and on, single' % what, calm, load={'load': [], 'control': c}, args=['-SimTemps', ','.join('%s:45' % x for x in once)], laptop=True))
+    r = random.Random(3)
+    burst = [66.0] * 20 + [81.4] * 60 + ([65.0] * 22 + [78.0] * 3) * 12 + [round(75 + r.uniform(-2.5, 2.5), 1) for _ in range(150)] + [62.0] * 60 + [79.0] * 20
+    v.append(Case('bursts', far, headers_fixture(both(burst), cpuPowerW=78)))
+    v.append(Case('bursts single', calm, {'headers': [], 'temps': both(burst), 'cpuPowerW': 40}, laptop=True))
+    for step in (40, 90):
+        v.append(Case('hot every %d s' % step, dict(far, intervalSec=step), headers_fixture(both([66.0] * 8 + [81.4] * 15 + [62.0] * 20), cpuPowerW=78), step=step))
     # hand edits: broken files, odd values, another program's leftovers
     rows = walk(7, 60)
     f = headers_fixture(rows)

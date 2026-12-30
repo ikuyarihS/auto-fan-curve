@@ -956,6 +956,9 @@ impl Engine {
         if let Some(lr) = self.hdrs[i].lr.as_ref().filter(|lr| lr.real <= REAL_N && self.trims_on()) {
             trim = lr.plain_trim(&self.prof_name, trim);
         }
+        if self.trims_on() {
+            trim += self.hdrs[i].lr.as_ref().map_or(0.0, |lr| lr.push);
+        }
         let off = r.offset + trim;
         e.curve = r.curve.as_ref().unwrap_or(&e.curve).iter().map(|q| (net::rd(q.0 + r.shift, 1), net::rd((q.1 + off).clamp(0.0, 100.0), 1))).collect();
         if let Some(m) = r.min.filter(|m| *m > 0.0) {
@@ -1139,7 +1142,7 @@ impl Engine {
                     let cur = on_curve(&s.curve, ema.unwrap_or(raw));
                     let mut lr = self.hdrs[i].lr.take().unwrap_or_else(Learn::new);
                     let (name, now) = (self.hdrs[i].name.clone(), self.steady());
-                    self.step_learn(&mut lr, &name, err, pct, raw, load, cur >= s.max, cur <= s.min, now, src, !lost.is_empty());
+                    self.step_learn(&mut lr, &name, err, pct, raw, load, cur >= s.max, cur <= s.min, s.max, now, src, !lost.is_empty());
                     self.hdrs[i].lr = Some(lr);
                 }
             }

@@ -672,7 +672,10 @@ def unread_never_slower(mk):
                         a, b = run(False), run(True)
                         for f in a.s:
                             seen += 1
-                            w = [i for i in range(80) if b.s[f][i] < a.s[f][i]] if a.good and b.good else ['?']
+                            # a laptop's step down waits 15 s from the last rise: the fan that rose later keeps its speed up to 9 s
+                            # longer after a switch, one step at most
+                            late = lambda i: kind == 'lap' and what == 'switch' and i % 30 in (20, 21, 22) and b.s[f][i] >= a.s[f][i] - 200
+                            w = [i for i in range(80) if b.s[f][i] < a.s[f][i] and not late(i)] if a.good and b.good else ['?']
                             if w:
                                 slow.append('%s trim %d CPU %d GPU %d, %s lost, %s, %s: polls %s, %s for %s' % (kind, trim, c, g, who, what, f, w, b.s[f][::4], a.s[f][::4]))
     ok(seen == 360 and not slow, 'the same with the learner on, from a learned trim, target and profile changed after the loss: %d runs of a fan, %d slower%s' % (seen, len(slow), ''.join('\n     ' + x for x in slow[:4])))

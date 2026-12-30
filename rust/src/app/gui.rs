@@ -490,7 +490,7 @@ fn temps_in(s: &str) -> Vec<(std::ops::Range<usize>, String, f64)> {
             continue;
         };
         let word = low.trim_end();
-        const BEFORE: [&str; 7] = ["+", "rise", "rise >=", "within", "margin", "buys only", "back under target ("];
+        const BEFORE: [&str; 6] = ["+", "rise", "rise >=", "within", "margin", "back under target ("];
         const AFTER: [&str; 9] = [" over", " under", " higher", " lower", " hotter", " cooler", " here", " of the last step", " unheated"];
         // "hysteresis 25 C is outside 0 to 20 C": all of it
         let hyst = low.rfind("hysteresis").is_some_and(|at| {
@@ -2693,7 +2693,7 @@ impl App {
         self.body_num(ui, "", "cpuTargetC", "CPU target (°C)", 40.0, 95.0, 75.0, "Learning keeps the CPU under this. Lower is cooler and louder.");
         self.body_num(ui, "", "gpuTargetC", "GPU target (°C)", 40.0, 95.0, 78.0, "The same for the graphics card.");
         self.body_num(ui, "", "boardTargetC", "Board target (°C)", 30.0, 90.0, 55.0, "The same for the mainboard.");
-        self.body_num(ui, "", "learnUpPct", "Learning may add (%)", 0.0, 50.0, 10.0, "The most it speeds a fan up over its curve.");
+        self.body_num(ui, "", "learnUpPct", "Learning may add (%)", 0.0, 50.0, 10.0, "The most it speeds a fan up over its curve. Well over the target the fan goes higher.");
         self.body_num(ui, "", "learnDownPct", "Learning may take off (%)", 0.0, 50.0, 10.0, "The most it slows a fan under its curve. More is quieter.");
         CollapsingHeader::new("Fan limits in this profile").default_open(self.headless).show_unindented(ui, |ui| self.profile_fans(ui));
         self.profile_ends(ui);
@@ -3539,7 +3539,8 @@ mod tests {
         assert_eq!(f("cpu average 96.0 C at or over 95 C, 12 Cores, 30 to 40 rpm"), "cpu:96.0 C|cpu:95 C");
         // what the fan task writes about a distance to a temperature
         for t in ["9.2 C under target, at the floor -12% (the quietest trim that held the target here): hold", "over target for 20 s (at least 3.4 C over): trim back to 0", "over target for 30 s (mean 1.25 C over): step back +2%",
-            "4.0 C under the raised target: -3% (quieter)", "2.0 C over target since the last decision, the 30 s mean 1.1 C under: the 30 s guard decides, hold", "3.0 C over target, but 10% more fan buys only 0.4 C here: hold (least noise)",
+            "4.0 C under the raised target: -3% (quieter)", "2.0 C over target since the last decision, the 30 s mean 1.1 C under: the 30 s guard decides, hold", "11 C over target: fan up to 90%", "3.5 C over target: +4%, more than the profile's +20%",
+            "at full speed, still 6 C over: more fan cannot cool it further", "at the highest speed set for this fan (60%), still 6 C over", "cooling down (2.0 C over target): the fan stays up for now", "back under target (4.0 C): -4%",
             "back under target (1.5 C): -1%", "inside the target band (0.4 C over): hold", "5 min with every 30 s mean at least 3 C under target", "The CPU runs 11.0 C hotter than it used to at the same power", "(temp within 3 C of the last step)",
             "rise >= 2 C, +300 rpm, 20 s", "margin 3 C, +100 rpm/C up to +900", "ceiling: released (temps 5 C under the limits)", "hysteresis 25 C is outside 0 to 20 C"] {
             assert_eq!(f(t), "", "{t}");

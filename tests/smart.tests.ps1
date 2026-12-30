@@ -116,16 +116,17 @@ try {
     $r = Invoke-Hdr $d (New-Fixture $d $t @{ control = $noLearn })
     Test-That ($r.log -match 'ceiling: GPU 88\.0 C at or over 87 C' -and (Get-Sets $r.log 'System Fan #4 / Pump') -join ',' -eq '70,100') "gpuceil: GPU 88 C on 2 polls -> ceiling; the opted-in pump 70% -> 100% (pump sets $((Get-Sets $r.log 'System Fan #4 / Pump') -join ','))"
 
-    # 5 learning: over target -> the trim rises to the profile's limit; under target -> it falls; off -> none
+    # 5 learning: over target -> the trim rises to the profile's limit, and well over it the fan goes on to its maximum;
+    # under target -> it falls; off -> none
     $d = New-Case 'learnup'
     $r = Invoke-Hdr $d (New-Fixture $d (New-Temps 24 84 50) @{ cpuPowerW = 80 }) @('-SimStepSec', '15')
     $tr = $r.learn.trims.Balanced.'CPU Optional Fan'
     $rad = Get-Row $r.status 'CPU Optional Fan'
-    Test-That ([double]$tr -eq 10 -and [double]$rad.trimPct -eq 10) "learnup: CPU 84 C over the 75 C target -> radiator trim +10% (Balanced learnUpPct) (got $tr, status $($rad.trimPct))"
-    Test-That ($rad.learnWhy -match 'trim at the profile limit \+10%' -and [double]$rad.curve[0][1] -eq 45) "learnup: the status curve carries the trim (first point 35+10) and the reason (got $($rad.curve[0][1]) / $($rad.learnWhy))"
+    Test-That ([double]$tr -gt 0 -and [double]$tr -le 10 -and [double]$rad.trimPct -gt 10 -and [double]$rad.pct -eq 100) "learnup: CPU 84 C over the 75 C target -> a radiator trim inside +10% (Balanced learnUpPct), the fan at 100% (got $tr, status $($rad.trimPct))"
+    Test-That ($rad.learnWhy -eq 'at full speed, still 9 C over: more fan cannot cool it further' -and [double]$rad.curve[0][1] -eq [math]::Min(100, 35 + [double]$rad.trimPct)) "learnup: the status curve carries the trim (first point 35 + trim) and the reason (got $($rad.curve[0][1]) / $($rad.learnWhy))"
     $cTr = $r.learn.trims.Balanced.'System Fan #1'
     Test-That ([double]$cTr -lt 0 -and [double]$cTr -ge -10) "learnup: the case fan (GPU 50 C, 28 C under target) trims down, never past -10% (got $cTr)"
-    Test-That ($r.auto.learning.on -eq $true -and @($r.auto.fans | Where-Object { $_.name -eq 'CPU Optional Fan' -and [double]$_.trimPct -eq 10 }).Count -eq 1) 'learnup: fan-auto.json lists the trim per fan'
+    Test-That ($r.auto.learning.on -eq $true -and @($r.auto.fans | Where-Object { $_.name -eq 'CPU Optional Fan' -and [double]$_.trimPct -eq [double]$rad.trimPct }).Count -eq 1) 'learnup: fan-auto.json lists the trim per fan'
     Test-That ($r.log -match 'learn: CPU Optional Fan \(Balanced\): [0-9.]+ C over target: \+\d%; trim now \+\d+%') 'learnup: fan-curve.log says each trim step and why'
     $d = New-Case 'learnoff' @{ learning = $false }
     $r = Invoke-Hdr $d (New-Fixture $d (New-Temps 12 84 50) @{ cpuPowerW = 80 }) @('-SimStepSec', '15')
@@ -200,13 +201,13 @@ try {
     $r = Invoke-Hdr $d (New-Fixture $d (New-Temps 3 60 50) @{ control = $noLearn })
     $sCase = @($r.auto.fans | Where-Object { $_.name -eq 'System Fan #1' })[0].settleSec; $sRad = @($r.auto.fans | Where-Object { $_.name -eq 'CPU Optional Fan' })[0].settleSec
     Test-That ($null -eq $sCase -and [double]$sRad -eq 40) "taulong: a stored 1751 s settle time is dropped, 40 s kept (status settleSec case $sCase, radiator $sRad)"
-    # the sensitivity table: when 10% more fan buys under 0.5 C here, the learner holds (least noise for the temp)
+    # the sensitivity table says 10% more fan makes it hotter (read under different heat): the fan goes up all the same
     $d = New-Case 'gainhold'
-    $seed = [ordered]@{ version = 1; resetAt = ''; trims = @{}; sens = @{ 'CPU Optional Fan' = [ordered]@{ '80|70' = @(84.0, 10); '80|80' = @(83.8, 10) } }; tau = @{} }
+    $seed = [ordered]@{ version = 1; resetAt = ''; trims = @{}; sens = @{ 'CPU Optional Fan' = [ordered]@{ '80|70' = @(84.0, 10); '80|80' = @(88.3, 10) } }; tau = @{} }
     [System.IO.File]::WriteAllText((Join-Path $d 'fan-learn.json'), ($seed | ConvertTo-Json -Depth 6), $utf8)
     $r = Invoke-Hdr $d (New-Fixture $d (New-Temps 12 84 50) @{ cpuPowerW = 80 }) @('-SimStepSec', '15')
     $rad = Get-Row $r.status 'CPU Optional Fan'
-    Test-That ([double]$rad.trimPct -eq 0 -and $rad.learnWhy -match 'buys only 0\.2 C here: hold') "gainhold: 10% more buys 0.2 C -> no trim (got $($rad.trimPct) / $($rad.learnWhy))"
+    Test-That ([double]$rad.trimPct -gt 0 -and [double]$rad.pct -eq 100 -and $rad.learnWhy -notmatch 'hold|buys') "gainhold: a table with a negative gain holds nothing (got $($rad.trimPct) / $($rad.learnWhy))"
     Test-That ($r.log -match 'learn: fan-learn.json read: 0 trim\(s\), 1 fan\(s\)') 'gainhold: the learned file is read on start'
 
     # 6 Reset learning (the purge): the learned state is cleared; every other call that ran before still runs after it
@@ -270,9 +271,9 @@ try {
     Test-That ((Get-Rpm $r.log)[-1] -eq 5000 -and $r.log -match 'ceiling: CPU 86\.0 C' -and $r.auto.ceiling.active -eq $true) "lap: CPU 86 C -> maxRpm over the pin and Quiet (got $((Get-Rpm $r.log) -join ','))"
     $r = Invoke-Lap 'lap-learn' ((@('74') * 24) -join ',') @() @{ thermalLogEverySec = 3; intervalSec = 15; profiles = [pscustomobject]@{ Balanced = @{ cpuTargetC = 70 } } }
     $lf = Read-J (Join-Path $r.dir 'fan-learn.json')
-    Test-That ([double]$lf.trims.Balanced.fan -eq 10 -and @($r.auto.fans)[0].trimRpm -eq 200) "lap: 4 C over target -> trim +10% of 2600..5000 = +200 rpm (got $($lf.trims.Balanced.fan) / $(@($r.auto.fans)[0].trimRpm))"
+    Test-That ([double]$lf.trims.Balanced.fan -eq 10 -and @($r.auto.fans)[0].trimRpm -eq 1000) "lap: 4 C over target for 6 min -> trim +10%, then past it to 5000 rpm (got $($lf.trims.Balanced.fan) / $(@($r.auto.fans)[0].trimRpm))"
     $row = @(Get-Content -LiteralPath (Join-Path $r.dir 'thermal-log.csv'))[-1]
-    Test-That ($row -match ',Balanced,0,74\.0,,,,"fan=4200rpm/-rpm/74\.0C/\+200",,$') "lap: thermal row for the laptop fan (got $row)"
+    Test-That ($row -match ',Balanced,0,74\.0,,,,"fan=5000rpm/-rpm/74\.0C/\+1000",,$') "lap: thermal row for the laptop fan (got $row)"
     $r = Invoke-Lap 'lap-clocks' '74,74' @(@{ poll = 0; json = @{ learning = $false } }) @{ thermalLogEverySec = 3 } @{ cpuMHz = 4200; cpuMaxMHz = 4700 }
     $row = @(Get-Content -LiteralPath (Join-Path $r.dir 'thermal-log.csv'))[-1]
     Test-That ($row -match '"fan=\d+rpm/-rpm/74\.0C/[-+]?\d+",4200,4700$' -and [int]$r.auto.cpuMHz -eq 4200 -and [int]$r.auto.cpuMaxMHz -eq 4700) "lap-clocks: the laptop thermal row and fan-auto.json carry the CPU clocks (got $row / $($r.auto.cpuMHz))"    # v1.2.1 the laptop shares the learner: CPU bursts 70 -> 84 C (target 80) keep a trim under 0; 84 C held puts it back

@@ -1205,7 +1205,7 @@ function Invoke-Headers($cpu, $gpu, [bool]$verify) {
             if ($null -ne $err) {
                 $ld = $(if (@($s.source | Where-Object { [string]$_ -like 'cpu*' }).Count -gt 0) { $script:cpuWNow } else { $script:gpuLoadNow })
                 $cur = Get-PctOnCurve $s.curve $h.st.ema
-                Step-Learn $h.lr ([string]$h.name) $err $pctC $cRaw $ld ($cur -ge $s.maxPct) ($cur -le $s.minPct) (Get-Now) (Get-SourceTemps $s.source $cnt) ($lostSrc -join ', ') $stale
+                Step-Learn $h.lr ([string]$h.name) $err $pctC $cRaw $ld ($cur -ge $s.maxPct) ($cur -le $s.minPct) (Get-Now) (Get-SourceTemps $s.source $cnt) ($lostSrc -join ', ') $stale $s.maxPct
             }
         }
         if (-not $canWrite) { $h.mode = 'monitor'; $h.note = 'monitor-only: would set {0}%' -f $pct; continue }
@@ -1798,7 +1798,8 @@ function Get-SensGain([string]$fan, $load, [double]$pct) {
     $t = $script:learn.sens[$fan]; if (-not $t) { return $null }
     $a = $t[(Get-SensKey $load $pct)]; $b = $t[(Get-SensKey $load $pct 10)]
     if ($null -eq $a -or $null -eq $b -or $a[1] -lt 3 -or $b[1] -lt 3) { return $null }
-    return [double]($a[0] - $b[0])
+    # the two were read under different heat: a table that says more fan makes it hotter says nothing
+    $g = [double]($a[0] - $b[0]); if ($g -gt 0) { return $g }; return $null
 }
 # the learner for one fan, each poll. $err = how far the hottest of its source temps is over its target (C), $pct = the
 # percent set (0..100 of its range), $temp = the source temp, $load = the load bin source ($null = unknown), $atMax /
@@ -1807,8 +1808,8 @@ function Get-SensGain([string]$fan, $load, [double]$pct) {
 # window found more than 300 s after the step is not a settle time and is not kept). Every settle time (20 to 120 s, 30 s
 # until one is known) the mean error decides: over target by more than 1 C -> a trim under 0 steps back toward 0 by
 # Get-BackStep (v1.2.2), but only while the 30 s window is not full yet (after that the any-poll guard below owns a trim
-# under 0: a decision over a short settle time can be one X3D burst), a trim at or over 0 goes up 1 to 4% (held when the
-# table says 10% more fan buys under 0.5 C here: noise for nothing); under target by more than 3 C -> trim down 1%
+# under 0: a decision over a short settle time can be one X3D burst), a trim at or over 0 goes up 1 to 4% (every 30 s at the
+# latest while the 30 s mean is 3 C or more over); under target by more than 3 C -> trim down 1%
 # (quieter), never under the fan's floor; back under target by more than 1 C with a trim over 0 -> down 1%; else it
 # holds. Bounds: +learnUpPct / -learnDownPct of the active profile.
 # v1.2.1: the any-poll guard reads the sustained error, not one sample (an X3D Tctl jumps 5 to 10 C for a few seconds on
@@ -1840,7 +1841,13 @@ function Get-SensGain([string]$fan, $load, [double]$pct) {
 # v1.2.5: $lost = the source temps not read now ('' = all read); their last readings are in $err, $temp and $srcT. Then every
 # guard, step back and step up runs as with them read, and every slower step waits until all are read again (the clocks that
 # relax the floor stand still). $stale = $temp itself is such a last reading: nothing goes into the sensitivity table from
-# it, and the table does not hold a step up (a temp that stands still says nothing about what more fan buys)
+# it. The table is for the status only: its temps were read under different heat, so it never holds a step up
+# Well over the CPU or GPU target: see Step-Rush
+$script:learnRushC = 5.0
+$script:learnRushSec = 20.0
+$script:learnRushKeepSec = 90.0
+$script:learnRushLongSec = 300.0
+$script:learnRushLongPart = 0.25
 $script:learnRetargetSec = 300.0
 $script:learnRetargetC = 1.0
 $script:learnSustainSec = 30.0
@@ -1916,7 +1923,121 @@ function Update-LearnTargets($st, [string]$key, $srcT, $now) {
     $st.fastFrom = $(if ($up) { $now } else { $null })
     Write-Log ('learn: {0} ({1}): target {2}{3}{4}' -f $key, $script:profName, ($said -join ', '), $(if ($null -ne $fl) { (': the floor {0}% of the old target is dropped' -f $fl.ToString('+0.#;-0.#;0', $invC)) } else { '' }), $(if ($up) { '; slowing the fan while it stays under' } else { '' }))
 }
-function Step-Learn($st, [string]$key, [double]$err, [double]$pct, [double]$temp, $load, [bool]$atMax, [bool]$atMin, $now, $srcT = $null, [string]$lost = '', [bool]$stale = $false) {
+# a fan's percent as the owner reads it: the one fan of a laptop has a speed
+function Get-SpeedText([double]$pct) {
+    if ($script:perHeader) { return ('{0}%' -f [math]::Round($pct).ToString($invC)) }
+    return ('{0} rpm' -f ([math]::Round(($minRpm + $pct * [math]::Max(100, $maxRpm - $minRpm) / 100.0) / 100.0) * 100).ToString($invC))
+}
+function Get-MaxText([string]$over, [double]$top) {
+    if ($top -ge 100) { return ('at full speed, still {0} C over: more fan cannot cool it further' -f $over) }
+    return ('at the highest speed set for this fan ({0}), still {1} C over' -f (Get-SpeedText $top), $over)
+}
+# how long a reading stays in the window: at least 3 of them, whatever intervalSec is
+function Get-KeepSec {
+    $s = $(if ($SimStepSec -gt 0) { [double]$SimStepSec } else { [math]::Min(3600.0, [math]::Max(1.0, [double][int]$cfg.intervalSec)) })
+    return [math]::Max(75.0, 2.5 * $s)
+}
+# only bursts in the last learnRushLongSec: over the target for no more than a part of it, and under it on average? No, until the
+# readings reach back that far. A load that is there half of the time is none of them: the fan stays up for it
+function Test-OnlyBursts($st, $now) {
+    $t = $(if ($st.win.Count -gt 0) { $st.win[$st.win.Count - 1][4] } else { $null }); if ($null -eq $t) { return $false }
+    $x = Get-SourceErr @(@($t.Keys) | Where-Object { [string]$_ -like 'cpu*' -or [string]$_ -like 'gpu*' }) $t; if ($null -eq $x) { return $false }
+    $l = $st.long
+    if ($l.Count -gt 0 -and ($now - $l[$l.Count - 1][0]).TotalSeconds -gt (Get-KeepSec)) { $l.Clear() }
+    $l.Add(@($now, [double]$x))
+    while ($l.Count -gt 1 -and ($now - $l[1][0]).TotalSeconds -ge $script:learnRushLongSec) { $l.RemoveAt(0) }
+    if (($now - $l[0][0]).TotalSeconds -lt $script:learnRushLongSec) { return $false }
+    $sum = 0.0; $over = 0; foreach ($q in $l) { $sum += $q[1]; if ($q[1] -gt 0) { $over++ } }
+    return (($sum / $l.Count) -lt -1 -and $over -le $l.Count * $script:learnRushLongPart)
+}
+# how far the CPU or the GPU was over its own target in the last $sec seconds, at least the newest 3 readings; the board's
+# target is left out: some board sensor is over it on many PCs, whatever a fan does. $null = not enough readings
+function Get-OverErrs($st, $now, [double]$sec) {
+    $minN = $script:learnHardMinN
+    if ($st.win.Count -lt $minN -or ($now - $st.win[0][0]).TotalSeconds -lt $sec) { return $null }
+    $from = $st.win.Count - $minN
+    for ($i = 0; $i -lt $st.win.Count; $i++) { if (($now - $st.win[$i][0]).TotalSeconds -le $sec + 0.001) { $from = [math]::Min($from, $i); break } }
+    $e = New-Object System.Collections.Generic.List[double]
+    for ($i = $from; $i -lt $st.win.Count; $i++) {
+        $t = $st.win[$i][4]; if ($null -eq $t) { continue }
+        $x = Get-SourceErr @(@($t.Keys) | Where-Object { [string]$_ -like 'cpu*' -or [string]$_ -like 'gpu*' }) $t
+        if ($null -ne $x) { $e.Add([double]$x) }
+    }
+    if ($e.Count -eq 0) { return $null }
+    return , $e.ToArray()
+}
+# Well over the target (learnRushC: most readings of learnRushSec, or the mean of 30 s) for longer than a spike: the fan goes
+# up by 1 to 3% a second to its real maximum, whatever the profile's offset and learnUpPct are ($st.push, on top of the trim,
+# never saved). maxPct / maxRpm, a pin and learning off hold. What it added stays until it was under the target for
+# learnRushKeepSec, so heat that comes and goes finds the fan still up, then goes 1 to 5% per 30 s. Where only bursts come
+# again and again, learnRushLongSec that were mostly under the target let it go 1 to 2% per 30 s
+function Step-Rush($st, [string]$key, [double]$pct, [bool]$atMax, [double]$top, $now, [string]$lost) {
+    $bursts = Test-OnlyBursts $st $now
+    $e = Get-OverErrs $st $now $script:learnRushSec; if ($null -eq $e) { return }
+    $h = Get-OverErrs $st $now $script:learnSustainSec
+    $half = $(if ($null -ne $h) { ($h | Measure-Object -Sum).Sum / $h.Count } else { $null })
+    $last = $e[$e.Count - 1]; $recent = ($e | Measure-Object -Sum).Sum / $e.Count
+    $srt = [double[]]$e.Clone(); [array]::Sort($srt); $most = $srt[[int][math]::Floor($srt.Count / 3)]
+    $level = $(if ($most -ge $script:learnRushC) { $most } elseif ($null -ne $half) { $half } else { 0.0 })
+    if ($recent -gt 0) { $st.hotAt = $now }
+    $cool = ($null -eq $st.hotAt -or ($now - $st.hotAt).TotalSeconds -ge $script:learnRushKeepSec)
+    if ($cool) { $st.told = $false }
+    $due = ($null -eq $st.pushAt -or ($now - $st.pushAt).TotalSeconds -ge $script:learnSustainSec)
+    $up = [double]$script:prof.learnUpPct
+    if ($level -ge $script:learnRushC) {
+        if (-not $st.told) { $st.told = $true; Write-Log ('learn: {0} ({1}): {2} C over target and it lasts: fan up fast, to its maximum if needed' -f $key, $script:profName, $level.ToString('0.0', $invC)) }
+        $st.hot = $true; $add = 0.0
+        if (-not $atMax -and $last -gt 0) {
+            $dt = $(if ($st.win.Count -ge 2) { [math]::Min($script:learnSustainSec, ($now - $st.win[$st.win.Count - 2][0]).TotalSeconds) } else { 0.0 })
+            $add = [math]::Min(3.0, [math]::Max(1.0, $level / $script:learnRushC)) * $dt
+            $st.push = [math]::Min(100.0, $st.push + $add); $st.pushAt = $now
+        }
+        $over = $level.ToString('0', $invC)
+        $st.why = $(if ($atMax) { Get-MaxText $over $top } else { '{0} C over target: fan up to {1}' -f $over, (Get-SpeedText ([math]::Min($top, $pct + $add))) })
+    }
+    elseif ($st.hot) {
+        $st.hot = $false; $st.errSum = 0.0; $st.errN = 0; $st.stepAt = $now
+        $st.why = ('cooling down ({0} C {1} target): the fan stays up for now' -f [math]::Abs($recent).ToString('0.0', $invC), $(if ($recent -ge 0) { 'over' } else { 'under' }))
+    }
+    elseif ($null -ne $half -and $half -ge $script:learnHardC -and -not $atMax -and $due -and (Get-Trim $key) -ge $up) {
+        # over by less, with all of the trim used: past the profile's limit too, at the learner's own pace
+        $add = [math]::Min(4.0, [math]::Max(1.0, [math]::Round($half)))
+        $st.push = [math]::Min(100.0, $st.push + $add); $st.pushAt = $now
+        $st.why = ('{0} C over target: +{1}%, more than the profile''s +{2}%' -f $half.ToString('0.0', $invC), $add.ToString($invC), $up.ToString($invC))
+        Write-Log ('learn: {0} ({1}): {2}' -f $key, $script:profName, $st.why)
+    }
+    elseif ($null -ne $half -and $half -lt -1 -and $st.push -gt 0 -and $due -and -not $lost -and ($cool -or $bursts)) {
+        $less = [math]::Min($st.push, $(if ($half -gt -3) { 1.0 } else { [math]::Min($(if ($cool) { 5.0 } else { 2.0 }), [math]::Max(2.0, [math]::Ceiling(-$half))) }))
+        $st.push -= $less; $st.pushAt = $now
+        $st.why = ('back under target ({0} C): -{1}%' -f (-$half).ToString('0.0', $invC), $less.ToString('0.#', $invC))
+        Write-Log ('learn: {0} ({1}): {2}; {3}% of the extra speed left' -f $key, $script:profName, $st.why, $st.push.ToString('0.#', $invC))
+    }
+}
+# the extra percent of Step-Rush now; a pin and learning off end it, and so does another profile whose target is not exceeded;
+# one that is still over it also gets what the last one had learned by now, so the switch does not slow a fan that is needed
+function Get-Push($lr, [string]$key) {
+    if (-not $lr) { return 0.0 }
+    $pinned = $(if ($script:perHeader) { $null -ne $script:ctl.pins[$key] } else { $null -ne $script:ctl.pinRpm })
+    $end = $pinned -or -not (Test-LearnOn)
+    if (-not $end -and [string]$lr.pushProf -ne [string]$script:profName) {
+        $t = $(if ($lr.win.Count -gt 0) { $lr.win[$lr.win.Count - 1][4] } else { $null })
+        $x = $(if ($null -ne $t) { Get-SourceErr @($t.Keys) $t } else { $null })
+        $end = ($null -eq $x -or $x -le 0)
+    }
+    if ($end) { $lr.push = 0.0; $lr.hot = $false; $lr.hotAt = $null; $lr.told = $false }
+    elseif ([string]$lr.pushProf -ne [string]$script:profName -and ($lr.hot -or $lr.push -gt 0)) {
+        $t = $script:learn.trims[[string]$lr.pushProf]; $was = $(if ($t -and $t.ContainsKey($key)) { [double]$t[$key] } else { 0.0 })
+        $lr.push = [math]::Min(100.0, $lr.push + [math]::Max(0.0, $was - (Get-Trim $key)))
+    }
+    $lr.pushProf = [string]$script:profName
+    return [double]$lr.push
+}
+# $top: the fan's highest percent here
+function Step-Learn($st, [string]$key, [double]$err, [double]$pct, [double]$temp, $load, [bool]$atMax, [bool]$atMin, $now, $srcT = $null, [string]$lost = '', [bool]$stale = $false, [double]$top = 100) {
+    Step-Trim $st $key $err $pct $temp $load $atMax $atMin $now $srcT $lost $stale $top
+    Step-Rush $st $key $pct $atMax $top $now $lost
+}
+function Step-Trim($st, [string]$key, [double]$err, [double]$pct, [double]$temp, $load, [bool]$atMax, [bool]$atMin, $now, $srcT, [string]$lost, [bool]$stale, [double]$top) {
     $st.gain = Get-SensGain $key $load $pct; $st.lost = $lost
     if ($lost -and $null -ne $st.fastSeen) { $gap = $now - $st.fastSeen; foreach ($c in 'quietFrom', 'idleFrom') { if ($null -ne $st[$c]) { $st[$c] = $st[$c] + $gap } } }
     # v1.2.1: the window's errors are read against the active profile's targets. After a profile switch (Quiet -> Game) or
@@ -1936,12 +2057,12 @@ function Step-Learn($st, [string]$key, [double]$err, [double]$pct, [double]$temp
     $tsig = '{0}|{1}|{2}|{3}' -f $script:profName, $script:prof.cpuTargetC, $script:prof.gpuTargetC, $script:prof.boardTargetC
     if ($null -ne $st.tsig -and $st.tsig -ne $tsig) {
         foreach ($w in $st.win) { $w[3] = $(if ($null -ne $w[4] -and $w[4].Count -gt 0) { Get-SourceErr @($w[4].Keys) $w[4] } else { $null }) }
-        $st.errSum = 0.0; $st.errN = 0; $st.stepAt = $now; $st.backN = 0; $st.backAt = $null; $st.quietFrom = $null; $st.idleFrom = $null
+        $st.errSum = 0.0; $st.errN = 0; $st.stepAt = $now; $st.backN = 0; $st.backAt = $null; $st.quietFrom = $null; $st.idleFrom = $null; $st.hotAt = $null; $st.long.Clear()
         Write-Log ('learn: {0} ({1}): targets changed: the last {2:N0} s read again against them' -f $key, $script:profName, $script:learnSustainSec)
     }
     $st.tsig = $tsig
     $st.win.Add(@($now, $temp, $pct, $err, $srcT, $stale))
-    while ($st.win.Count -gt 1 -and ($now - $st.win[0][0]).TotalSeconds -gt 75) { $st.win.RemoveAt(0) }
+    while ($st.win.Count -gt 1 -and ($now - $st.win[0][0]).TotalSeconds -gt (Get-KeepSec)) { $st.win.RemoveAt(0) }
     if ($null -ne $st.lastPct -and [math]::Abs($pct - $st.lastPct) -ge 5) { $st.changeAt = $now }
     $st.lastPct = $pct
     $first = $st.win[0]
@@ -2031,11 +2152,12 @@ function Step-Learn($st, [string]$key, [double]$err, [double]$pct, [double]$temp
     $st.errSum += $err; $st.errN++
     $tau = $script:learn.tau[$key]
     $every = [math]::Max(20.0, [math]::Min(120.0, $(if ($null -ne $tau) { [double]$tau } else { 30.0 })))
+    # a long settle time is no reason to wait while it is this hot
+    if ($null -ne $sus -and $sus.mean -ge $script:learnHardC) { $every = [math]::Min($every, $script:learnSustainSec) }
     if ($null -eq $st.stepAt) { $st.stepAt = $now; return }
     if (($now - $st.stepAt).TotalSeconds -lt $every) { return }
     $avg = $st.errSum / [math]::Max(1, $st.errN); $st.errSum = 0.0; $st.errN = 0; $st.stepAt = $now
     $p = $script:prof; $new = $trim; $a = [math]::Abs($avg).ToString('0.0', $invC)
-    $gain = $(if ($stale) { $null } else { Get-SensGain $key $load $pct })
     if ($avg -gt 1.0) {
         # a trim under 0: once the 30 s window is full the any-poll guard above owns it (a decision over a short settle
         # time can be one X3D burst: 85, 85 C at 15 s polls with a cool sample before them is not a sustained overshoot);
@@ -2045,11 +2167,16 @@ function Step-Learn($st, [string]$key, [double]$err, [double]$pct, [double]$temp
             $why = $(if ($new -ge 0) { '{0} C over target with the trim under 0: back to 0' -f $a } else { '{0} C over target with the trim under 0: step back +{1}%' -f $a, $step.ToString('0.#', $invC) })
         }
         elseif ($trim -lt 0) { $why = ('{0} C over target since the last decision, the 30 s mean {1} C {2}: the 30 s guard decides, hold' -f $a, [math]::Abs($sus.mean).ToString('0.0', $invC), $(if ($sus.mean -gt 0) { 'over' } else { 'under' })) }
-        elseif ($atMax) { $why = ('{0} C over target, the fan is at its max: hold' -f $a) }
+        elseif ($atMax) {
+            # what it needs to hold the target is learned, as far as the profile lets it: the extra speed becomes trim
+            $step = [math]::Min([double]$p.learnUpPct - $trim, [math]::Min([double]$st.push, [math]::Min(4.0, [math]::Max(1.0, [math]::Round($avg)))))
+            $new = $trim + [math]::Max(0.0, $step); $st.push -= $new - $trim; $why = Get-MaxText $a $top
+        }
         elseif ($trim -ge $p.learnUpPct) { $why = ('{0} C over target, trim at the profile limit +{1}%' -f $a, $p.learnUpPct) }
-        elseif ($null -ne $gain -and $gain -lt 0.5) { $why = ('{0} C over target, but 10% more fan buys only {1} C here: hold (least noise)' -f $a, $gain.ToString('0.0', $invC)) }
         else { $step = [math]::Min(4, [math]::Max(1, [math]::Round($avg))); $new = [math]::Min($p.learnUpPct, $trim + $step); $why = ('{0} C over target: +{1}%' -f $a, ($new - $trim)) }
     }
+    # one of the two comes down at a time, and the trim is what was learned
+    elseif ($avg -lt -1.0 -and $st.push -gt 0) { $why = ('back under target ({0} C): the extra speed goes first' -f $a) }
     elseif ($avg -lt -3.0) {
         $fl = Get-Floor $key
         if ($atMin) { $why = ('{0} C under target, the fan is at its min: hold' -f $a) }
@@ -2063,7 +2190,7 @@ function Step-Learn($st, [string]$key, [double]$err, [double]$pct, [double]$temp
     if ($new -ne $trim) { Set-Trim $key $new; Write-Log ('learn: {0} ({1}): {2}; trim now {3}%' -f $key, $script:profName, $why, ([double]$new).ToString('+0.#;-0.#;0', $invC)) }
     $st.why = $why; $st.err = $avg
 }
-function New-LearnState { return @{ gain = $null; win = (New-Object System.Collections.Generic.List[object]); lastPct = $null; changeAt = $null; errSum = 0.0; errN = 0; stepAt = $null; why = 'collecting the first samples'; err = $null; tsig = $null; backN = 0; backAt = $null; quietFrom = $null; idleFrom = $null; fastFrom = $null; fastAt = $null; fastProf = $null; fastSeen = $null; fastKept = @{}; ease = 0.0; lost = ''; waited = $false } }
+function New-LearnState { return @{ gain = $null; win = (New-Object System.Collections.Generic.List[object]); lastPct = $null; changeAt = $null; errSum = 0.0; errN = 0; stepAt = $null; why = 'collecting the first samples'; err = $null; tsig = $null; backN = 0; backAt = $null; quietFrom = $null; idleFrom = $null; fastFrom = $null; fastAt = $null; fastProf = $null; fastSeen = $null; fastKept = @{}; ease = 0.0; lost = ''; waited = $false; push = 0.0; pushProf = ''; pushAt = $null; hot = $false; hotAt = $null; told = $false; long = (New-Object System.Collections.Generic.List[object]) } }
 # the learner's reason for the status files and the card, with what waits for a temp that is not read
 function Get-LearnWhy($lr) {
     if (-not $lr) { return '' }
@@ -2101,14 +2228,14 @@ function Get-EffSettings($h) {
     }
     $r = $p[$h.role]
     $e = $s.Clone()
-    $trim = $(if (Test-LearnOn) { Get-Trim $h.name } else { 0.0 })
+    $trim = $(if (Test-LearnOn) { Get-Trim $h.name } else { 0.0 }) + (Get-Push $h.lr ([string]$h.name))
     $base = $(if ($r.curve) { $r.curve } else { $s.curve })
     $off = [double]$r.offset + $trim
     $pts = [Array]::CreateInstance([object], @($base).Count)
     for ($i = 0; $i -lt @($base).Count; $i++) {
         $a = [Array]::CreateInstance([double], 2)
         $a[0] = [math]::Round([double]$base[$i][0] + [double]$r.shiftC, 1)
-        $a[1] = [math]::Round([math]::Max(0, [math]::Min(100, [double]$base[$i][1] + $off)), 1)
+        $a[1] = [math]::Round([math]::Max(0.0, [math]::Min(100.0, [double]$base[$i][1] + $off)), 1)
         $pts[$i] = $a
     }
     $e.curve = $pts
@@ -3000,7 +3127,9 @@ function Update-LaptopCurve {
     $script:lapPts = $(if ($l -and $l.curve) { @($l.curve | ForEach-Object { , @([double]$_[0], (Get-ValidRpm $_[1])) }) } else { $points })
     $script:lapShift = $(if ($l) { [double]$l.shiftC } else { 0.0 })
     $span = [math]::Max(100, $maxRpm - $minRpm)
-    $trim = $(if ((Test-LearnOn) -and -not $script:perHeader) { Get-Trim 'fan' } else { 0.0 })
+    # Get-Push first, learning on or off: off ends the extra speed
+    $push = $(if ($script:perHeader) { 0.0 } else { Get-Push $script:lapLr 'fan' })
+    $trim = $(if ((Test-LearnOn) -and -not $script:perHeader) { (Get-Trim 'fan') + $push } else { 0.0 })
     $script:lapTrimRpm = [int]([math]::Round($trim * $span / 100.0 / 100.0, [MidpointRounding]::AwayFromZero) * 100)
     $script:lapOff = $(if ($l) { [double]$l.offset } else { 0.0 }) + $script:lapTrimRpm
     $script:lapMin = [int][math]::Min($maxRpm, [math]::Max($minRpm, $(if ($l -and $null -ne $l.min) { Get-ValidRpm $l.min } else { $minRpm })))
@@ -3625,7 +3754,7 @@ try {
                     $lapT = @{}; if ($null -ne $cpuC) { $lapT['cpu'] = [double]$cpuC }; if ($null -ne $gpuC) { $lapT['gpu'] = [double]$gpuC }
                     $staleL = ($lostC -and ($noTemp -or $tmax -gt (@($cpu, $gpu) | Where-Object { $null -ne $_ } | Measure-Object -Maximum).Maximum))
                     $rpmL = $(if ($script:ceil) { [double]$script:ceilShadow.rpm } else { [double]$target })
-                    Step-Learn $script:lapLr 'fan' ([double](($errs2 | Measure-Object -Maximum).Maximum)) (($rpmL - $minRpm) * 100.0 / $spanL) ([double]$tmax) $script:cpuWNow ($up -ge $script:lapMax) ($up -le $script:lapMin) $now $lapT $script:lapLost $staleL
+                    Step-Learn $script:lapLr 'fan' ([double](($errs2 | Measure-Object -Maximum).Maximum)) (($rpmL - $minRpm) * 100.0 / $spanL) ([double]$tmax) $script:cpuWNow ($up -ge $script:lapMax) ($up -le $script:lapMin) $now $lapT $script:lapLost $staleL $(if ($script:lapMax -ge $maxRpm) { 100.0 } else { ($script:lapMax - $minRpm) * 100.0 / $spanL })
                 }
             }
             $wantNow = $target

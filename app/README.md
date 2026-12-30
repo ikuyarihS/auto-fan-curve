@@ -417,8 +417,15 @@ boost check); at `thermalLogMaxKB` it moves to `thermal-log.csv.1` (one old file
 moves there once. From the same samples each
 fan learns how many degrees 10% more speed buys at this load (load bins of CPU watts or GPU load) and how long its temp
 takes to settle. Then, at most once per settle time, it trims its speed: +1 to +4% while its temp stays over the
-profile's target (but not when 10% more buys under 0.5 °C there: that is noise for nothing), -1% while it stays 3 °C
-or more under (quieter), never past the profile's `learnUpPct` / `learnDownPct` or the fan's min and max. A negative
+profile's target, -1% while it stays 3 °C
+or more under (quieter), never past the profile's `learnUpPct` / `learnDownPct` or the fan's min and max. The degrees per 10% are
+only shown: they were read under different heat, so they never hold a fan back. Well over the target is another matter:
+5 °C or more over the CPU or GPU target for about 20 s takes the fan up by 1 to 3% a second to its `maxPct` (`maxRpm` on
+a laptop), past `learnUpPct` and the profile's offset; 3 °C or more over with the whole trim used does it by 1 to 4%
+every 30 s. This extra itself is not saved. At the fan's
+maximum it turns into trim, 1 to 4% per decision up to `learnUpPct`, so heat that comes back finds it. The rest stays
+until the temp was under the target for 90 s, then goes 1 to 5% every 30 s; 1 to 2% where the last 5 minutes were over
+the target for no more than a quarter of the time. A pinned fan and learning off have none of it. A negative
 trim steps back toward 0 when the temp stays over the target (since v1.2.2, in proportion, not straight to 0): at any
 poll, the mean error of the last 20 s 3 °C or more over the target puts it back to 0 at once; else a mean error of the
 last 30 s over the target (more than 0 °C) steps it back by the part (°C over / 3) x (1 + the step backs already made

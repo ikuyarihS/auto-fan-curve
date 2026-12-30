@@ -1017,6 +1017,10 @@ impl Engine {
     pub fn con(&self, k: &str) -> bool {
         self.cfg.get(k).is_null() || cfg_on(self.cfg.get(k))
     }
+    /// seconds from one poll to the next
+    pub fn step_sec(&self) -> f64 {
+        if self.opt.sim_step > 0 { self.opt.sim_step as f64 } else { self.interval() }
+    }
     fn interval(&self) -> f64 {
         net::rint(self.cnum("intervalSec", 3.0)).clamp(1.0, 3600.0)
     }
@@ -1374,7 +1378,9 @@ impl Engine {
         let span = (self.max_rpm - self.min_rpm).max(100) as f64;
         let on = self.trims_on() && !self.per_header;
         let mut trim = if on { self.trim("fan") } else { 0.0 };
-        let plain = self.lap_lr.as_ref().filter(|_| on).map_or(trim, |lr| lr.plain_trim(&self.prof_name, trim));
+        let push = self.lap_lr.as_ref().filter(|_| on).map_or(0.0, |lr| lr.push);
+        let plain = self.lap_lr.as_ref().filter(|_| on).map_or(trim, |lr| lr.plain_trim(&self.prof_name, trim)) + push;
+        trim += push;
         if self.real <= REAL_N {
             trim = plain;
         }
@@ -1754,7 +1760,8 @@ impl Engine {
                 let span = (self.max_rpm - self.min_rpm).max(100) as f64;
                 let pct = (target - self.min_rpm) as f64 * 100.0 / span;
                 let (a, b, w) = (up >= self.lap_max, up <= self.lap_min, self.cpu_w);
-                self.step_learn(&mut lr, "fan", err, pct, tmax, w, a, b, now, src, lost);
+                let top = if self.lap_max >= self.max_rpm { 100.0 } else { (self.lap_max - self.min_rpm) as f64 * 100.0 / span };
+                self.step_learn(&mut lr, "fan", err, pct, tmax, w, a, b, top, now, src, lost);
                 self.lap_lr = Some(lr);
             }
         }
@@ -1931,7 +1938,7 @@ impl Engine {
         if !self.opt.once {
             let _ = std::fs::remove_file(&self.stop_path);
         }
-        let step = if self.opt.sim_step > 0 { self.opt.sim_step as f64 } else { self.interval() };
+        let step = self.step_sec();
         let stop_at = self.sim_hdr.as_ref().and_then(|s| s.get("stopAtPoll").num());
         loop {
             win::beat();

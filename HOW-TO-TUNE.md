@@ -279,14 +279,15 @@ Tune the curves first (sections 2a and 4) with Balanced pinned and learning off 
 | cooler while gaming | Game (auto while a listed game runs or the GPU is at 85% or more), or lower its `cpuTargetC` so learning adds speed sooner |
 | a game is not detected | add its process name (Task Manager > Details, without `.exe`) to Settings > Profiles > Games. Built in (v1.2.1): `PathOfExile*`, `cs2`, `dota2`, `VALORANT-Win64-Shipping`, `FortniteClient-Win64-Shipping`, `r5apex*`, `eldenring`, `Cyberpunk2077`, `bg3*`, `GTA5`, `RDR2`, `witcher3`, `Overwatch`, `Diablo IV`, `helldivers2`, `HeroesOfTheStorm_x64`, `HeroesOfTheStorm` |
 | the profile flips back and forth | raise `autoProfile.holdSec` (60 s by default) |
-| learning adds speed you do not want | lower the profile's `learnUpPct` (0 = never up), or turn learning off |
+| learning adds speed you do not want | lower the profile's `learnUpPct` (0 = none while the temp is near the target; 3 °C or more over it the fan still goes up), set a `maxPct`, or turn learning off |
 | learning makes it too quiet and warm | lower the profile's `cpuTargetC` / `gpuTargetC`, or `learnDownPct` to 0 |
 | start learning over (new cooler, new paste) | `FanCurveApp.exe --learning reset` |
 
 Rules the script keeps whatever a profile says: Balanced holds the CPU at 75 °C (`cpuTargetC`; Game and Cool 75 °C with
 more fan, Quiet 85 °C; a profile without `cpuTargetC` gets 75 °C), so learning adds radiator speed while the CPU is warm
 instead of trimming it down. A trim is always inside the active profile's `learnUpPct` / `learnDownPct`: one learned
-under a wider bound is clamped when used and as soon as you lower the bound (logged). A profile's pump speed only raises
+under a wider bound is clamped when used and as soon as you lower the bound (logged). Only while the CPU or GPU stays well
+over its target the fan goes past the trim, to its `maxPct` if needed (since 2.3.1; not saved). A profile's pump speed only raises
 the pump's own fixed speed (`pumpFixedPct`): the pump runs at the higher of the two. A profile `minPct` of 0 = the fan's
 own min, never 0%. A negative trim steps back toward 0 when the temp stays over the target (v1.2.2; 1.2.1 put it
 straight back to 0, so under a varying load it saw-toothed -1, -2 ... -6, 0, down again). At any poll: when the mean
