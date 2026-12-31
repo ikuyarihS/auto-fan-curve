@@ -408,6 +408,8 @@ pub struct App {
     follow_theme: bool,
     live: Live,
     read_at: u64,
+    /// when Windows was first asked about the fan task; 0: not yet
+    asked_at: u64,
     task: Task,
     busy: bool,
     jobs: Vec<Receiver<Msg>>,
@@ -750,6 +752,7 @@ impl App {
             follow_theme: dark.is_none(),
             live,
             read_at: win::awake_ms(),
+            asked_at: 0,
             task: Task { state: "Unknown".into(), detail: "not read yet".into() },
             busy: false,
             jobs: vec![],
@@ -979,8 +982,26 @@ impl App {
             }
         }
     }
+    /// Does the fan task run? Until Windows has answered, fresh readings say so: a window that has just opened
+    /// must not call a running fan control off. None: nobody knows yet
+    pub(super) fn fans_on(&self) -> Option<bool> {
+        if self.task.state != "Unknown" {
+            return Some(self.task.running());
+        }
+        // a fan task that has just stopped leaves readings that still look fresh; its log says so
+        let live = self.live.status.as_ref().map_or(state::reported(&self.live.auto, &self.live.log), |s| s.fresh());
+        (live && self.live.log.state != "exit").then_some(true)
+    }
+    fn ask_task(&mut self, ctx: &Context) {
+        self.job(ctx, || Msg::Task(sys::query(), "poll".into()));
+    }
     fn refresh(&mut self, ctx: &Context) {
         let now = win::awake_ms();
+        // the switch must not wait for the next reading: Windows is asked as the window opens
+        if self.asked_at == 0 {
+            self.asked_at = now.max(1);
+            self.ask_task(ctx);
+        }
         let quick = !self.updating.is_empty() || self.updater.busy();
         if now >= self.updater_at + if quick { 300 } else { 3000 } {
             self.updater_at = now;
@@ -1008,11 +1029,7 @@ impl App {
                 }
             }
             if self.jobs.len() < 8 {
-                self.job(ctx, || {
-                    let mut t = sys::query();
-                    t.detail = if t.detail.is_empty() { String::new() } else { t.detail };
-                    Msg::Task(t, "poll".into())
-                });
+                self.ask_task(ctx);
             }
             if self.follow_theme && system_dark() != self.look.dark {
                 self.look = Look::new(!self.look.dark);
@@ -1020,7 +1037,11 @@ impl App {
             self.show.still = super::visible::still();
             self.remember();
         }
-        let left = (self.read_at + 3000).saturating_sub(now).max(50);
+        let mut left = (self.read_at + 3000).saturating_sub(now).max(50);
+        // the first answer about the fan task can come while the window is not on screen yet, and that call to paint is lost
+        if self.task.state == "Unknown" && now < self.asked_at + 3000 {
+            left = left.min(100);
+        }
         ctx.request_repaint_after(std::time::Duration::from_millis(left));
     }
 
@@ -2878,7 +2899,7 @@ impl App {
         let d = self.small("How the Overview draws your readings. It changes at once.");
         group(&l, ui, "Theme", d, |ui| self.theme_cards(ui));
         group(&l, ui, "Fan control", "", |ui| {
-            let mut on = self.task.running();
+            let mut on = self.fans_on() == Some(true);
             let can = !self.busy && self.task.can_toggle();
             let d = self.small(format!("{}. Off gives the fans back to the board.", self.task.line()));
             if toggle_line(&l, ui, "Control the fans", d, &mut on, can) {
@@ -3896,6 +3917,7 @@ mod tests {
             app.show.main = Main::Details;
             app.read_at = u64::MAX / 2;
             app.update_asked = true;
+            app.asked_at = 1;
             let ctx = Context::default();
             ctx.set_fonts(fonts());
             set_look(&ctx, &app.look);
@@ -4635,7 +4657,7 @@ mod tests {
         assert!(!p.has("Empty one") && p.app.show.shot.fans.len() == 3);
         // nothing is read: said, no number made up, nothing moves
         let p = over("over-none", &[]);
-        assert!(p.has("Fan, -, no reading") && p.has("Temperatures: CPU no reading") && p.has("Fan control is off. No readings yet."), "{:?}", texts(&p));
+        assert!(p.has("Fan, -, no reading") && p.has("Temperatures: CPU no reading") && p.has("Looking at the fans. No readings yet."), "{:?}", texts(&p));
         assert!(!p.app.moves());
         // a laptop: one fan, by its real speed
         let auto = format!(r#"{{"at":"{}","fans":[{{"name":"fan","mode":"razer"}}],"now":{{"cpu":60,"avg":60,"rpm":2500,"measured":true}}}}"#, win::now().iso());
@@ -4645,6 +4667,50 @@ mod tests {
         let auto = auto.replace(r#""mode":"razer"}]"#, r#""mode":"razer"},{"name":"GPU fan","mode":"razer"}]"#);
         let p = over("over-lap2", &[("fan-auto.json", &auto)]);
         assert!(p.has("Fan, 50%, 2500 rpm") && p.has("GPU fan, -, no reading"), "{:?}", texts(&p));
+    }
+    #[test]
+    fn a_window_that_just_opened_never_calls_a_running_fan_control_off() {
+        // fresh readings, Windows not asked yet: on, and it cannot be pressed before the answer
+        let mut p = over("sw-early", &[("fan-status.json", THREE)]);
+        assert!(p.app.task.state == "Unknown" && p.has("Fan control on") && !p.has("Fan control off"), "{:?}", texts(&p));
+        // the answer counts from then on, whatever the readings say
+        p.app.task.state = "Ready".into();
+        p.frame(vec![]);
+        assert!(p.has("Fan control off") && !p.has("Fan control on"));
+        p.app.task.state = "Running".into();
+        p.frame(vec![]);
+        assert!(p.has("Fan control on"));
+        // no readings and no answer: neither on nor off
+        let p = over("sw-none", &[]);
+        assert!(!p.has("Fan control on") && !p.has("Fan control off") && !p.has("Fan control is off") && p.has("Fan control"), "{:?}", texts(&p));
+        // stopped a moment ago: the readings still look fresh, the log says exit
+        let log = format!("{} exit: fan headers back to the board default (test)\n", win::now().iso().replace('T', " "));
+        let p = over("sw-exit", &[("fan-status.json", THREE), ("fan-curve.log", &log)]);
+        assert!(p.app.live.log.state == "exit" && !p.has("Fan control on"), "{:?}", texts(&p));
+        // Windows is asked in the first frame, not at the next reading, and the page looks for the answer soon
+        let mut p = over("sw-ask", &[("fan-status.json", THREE)]);
+        let wait = |p: &mut Page| {
+            p.app.read_at = win::awake_ms();
+            let o = p.ctx.run_ui(Default::default(), |ui| p.app.refresh(&ui.ctx().clone()));
+            o.viewport_output[&ViewportId::ROOT].repaint_delay.as_millis()
+        };
+        assert!(p.app.jobs.is_empty());
+        p.app.asked_at = 0;
+        assert!(wait(&mut p) <= 100 && p.app.jobs.len() == 1);
+        assert!(wait(&mut p) <= 100 && p.app.jobs.len() == 1, "asked once");
+        for _ in 0..200 {
+            p.frame(vec![]);
+            if p.app.task.state != "Unknown" {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(p.app.task.state != "Unknown" && p.has("Fan control off"), "{}", p.app.task.state);
+        assert!(wait(&mut p) > 1000);
+        // an answer that never comes does not keep the page busy
+        p.app.task.state = "Unknown".into();
+        p.app.asked_at = win::awake_ms().saturating_sub(3001).max(1);
+        assert!(wait(&mut p) > 1000);
     }
     #[test]
     fn a_theme_is_one_press_away_and_kept() {

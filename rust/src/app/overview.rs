@@ -215,7 +215,7 @@ impl App {
         if !s.live {
             let at = self.live.status.as_ref().map(|s| s.j.get("at").text()).or(Some(self.live.log.time.clone())).and_then(|t| t.get(11..16).map(String::from));
             let last = at.map_or("No readings yet.".into(), |t| format!("Last readings from {t}."));
-            return if self.task.running() { ("No new readings".into(), last) } else { ("Fan control is off".into(), last) };
+            return (match self.fans_on() { Some(true) => "No new readings", Some(false) => "Fan control is off", None => "Looking at the fans" }.into(), last);
         }
         // it speaks for the part that is furthest over its own limit; with none over for the CPU, as always
         let over = |t: Option<f64>, l: Option<f64>| t.zip(l).map(|(t, l)| (net::rint(t) - l) as i64);
@@ -326,11 +326,13 @@ impl App {
         if self.tab_button(ui, p[2], "Settings", false) {
             self.open = true;
         }
-        let on = self.task.running();
+        let known = self.fans_on();
+        let on = known == Some(true);
         let can = !self.busy && self.task.can_toggle();
         let resp = ui.interact(p[4], ui.scope_id().with("power"), Sense::click());
         let r = p[4];
-        ui.painter().text(r.left_center(), Align2::LEFT_CENTER, if on { "Fan control on" } else { "Fan control off" }, semi(14.0), if can { l.text } else { l.dim });
+        let words = match known { Some(true) => "Fan control on", Some(false) => "Fan control off", None => "Fan control" };
+        ui.painter().text(r.left_center(), Align2::LEFT_CENTER, words, semi(14.0), if can { l.text } else { l.dim });
         let b = Rect::from_min_size(pos2(r.right() - 40.0, r.center().y - 10.0), vec2(40.0, 20.0));
         // one blue on every page, whatever the accent of Windows is
         let c = if !on { hex(0x5F6B75) } else if l.dark { hex(0x6DB8F2) } else { hex(0x005FB8) };
@@ -338,7 +340,7 @@ impl App {
         ui.painter().circle_filled(pos2(if on { b.right() - 10.0 } else { b.left() + 10.0 }, b.center().y), 7.0, l.page);
         focus_ring(ui, &resp, &l, r.expand2(vec2(6.0, 0.0)), 6.0);
         let t = format!("{}. {}", self.task.line(), if !can { "" } else if on { "Press to turn off: the fans go back to the board." } else { "Press to turn on." });
-        resp.widget_info(|| WidgetInfo::selected(Role::Button, can, on, format!("Fan task. {t}")));
+        resp.widget_info(|| WidgetInfo::selected(Role::Button, can, on, format!("{words}. {t}")));
         if resp.on_hover_text(t).clicked() && can {
             if on {
                 self.act(ui.ctx(), "Turning off, the fans go back to the board", sys::stop);
