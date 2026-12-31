@@ -345,6 +345,8 @@ mod tests {
         assert!(w.calm.is_none(), "one hot poll starts the count anew");
         // the CPU: what counts is the average of the last minutes
         w.times[1] = 600_000;
+        // without the load of the PC this runs on, which the polls above may have read
+        w.load.clear();
         for (l, calm) in [(20.0, true), (70.0, true), (90.0, false), (0.0, true), (100.0, false)] {
             w.poll(Alive::default(), true, Some(l), true);
             assert_eq!(w.calm.is_some(), calm, "{l}");
