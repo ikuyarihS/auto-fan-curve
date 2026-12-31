@@ -1,8 +1,9 @@
 //! Draws egui's triangles into one bitmap on the CPU. No GPU context: a graphics driver alone would take more memory in
 //! this process than the whole window does.
 
-use egui::epaint::{ClippedPrimitive, ImageData, ImageDelta, Primitive, Vertex};
-use egui::{Color32, Rect, TextureId, TexturesDelta};
+use super::picture::Tris;
+use egui::epaint::{ImageData, ImageDelta, Vertex};
+use egui::{Color32, TextureId, TexturesDelta};
 use std::collections::HashMap;
 
 struct Tex {
@@ -32,6 +33,11 @@ impl Raster {
             self.tex.remove(id);
         }
     }
+    /// all letters as they are now
+    pub fn letters(&mut self, img: egui::ColorImage) {
+        let [w, h] = img.resolution();
+        self.tex.insert(TextureId::default(), Tex { w, h, px: img.pixels().to_vec() });
+    }
     fn set(&mut self, id: TextureId, d: &ImageDelta) {
         let ImageData::Color(img) = &d.image;
         let [w, h] = img.resolution();
@@ -47,28 +53,27 @@ impl Raster {
             }
         }
     }
-    /// `buf`: w x h pixels 0x00RRGGBB
-    pub fn draw(&self, buf: &mut [u32], w: usize, h: usize, ppp: f32, prims: &[ClippedPrimitive]) {
-        for p in prims {
-            let Primitive::Mesh(m) = &p.primitive else { continue };
-            let Some(t) = self.tex.get(&m.texture_id) else { continue };
-            let c = clip(p.clip_rect, ppp, w, h);
-            if c.0 >= c.2 || c.1 >= c.3 {
-                continue;
-            }
-            for i in m.indices.chunks_exact(3) {
-                let v = [&m.vertices[i[0] as usize], &m.vertices[i[1] as usize], &m.vertices[i[2] as usize]];
-                triangle(buf, w, c, ppp, t, v);
-            }
+    /// these triangles of a mesh, cut to `c` (left, top, right, bottom in pixels); `buf`: pixels 0x00RRGGBB, `w` in a row
+    pub fn triangles(&self, buf: &mut [u32], w: usize, c: (i32, i32, i32, i32), t: &Tris) {
+        let Some(tex) = self.tex.get(&t.m.texture_id) else { return };
+        if c.0 >= c.2 || c.1 >= c.3 {
+            return;
+        }
+        // between two pixels a letter is mixed from the four texels around each place: it glides instead of jumping
+        let glide = t.by.iter().any(|b| b.fract() != 0.0);
+        for i in t.m.indices[t.n.start * 3..t.n.end * 3].chunks_exact(3) {
+            let v = [&t.m.vertices[i[0] as usize], &t.m.vertices[i[1] as usize], &t.m.vertices[i[2] as usize]];
+            triangle(buf, w, c, v.map(|v| (v.pos.x * t.ppp + t.by[0], v.pos.y * t.ppp + t.by[1])), tex, v, t.ink, glide);
         }
     }
 }
-fn clip(r: Rect, ppp: f32, w: usize, h: usize) -> (i32, i32, i32, i32) {
-    let q = |v: f32, m: usize| (v * ppp).round().clamp(0.0, m as f32) as i32;
-    (q(r.min.x, w), q(r.min.y, h), q(r.max.x, w), q(r.max.y, h))
-}
-fn triangle(buf: &mut [u32], w: usize, c: (i32, i32, i32, i32), ppp: f32, t: &Tex, v: [&Vertex; 3]) {
-    let mut p = [0, 1, 2].map(|i| (v[i].pos.x * ppp, v[i].pos.y * ppp));
+#[allow(clippy::too_many_arguments)]
+fn triangle(buf: &mut [u32], w: usize, c: (i32, i32, i32, i32), mut p: [(f32, f32); 3], t: &Tex, v: [&Vertex; 3], ink: Color32, glide: bool) {
+    let (px, py) = (p.map(|p| p.0), p.map(|p| p.1));
+    let (lo, hi) = (|v: [f32; 3]| v[0].min(v[1]).min(v[2]), |v: [f32; 3]| v[0].max(v[1]).max(v[2]));
+    if lo(px) >= c.2 as f32 || hi(px) <= c.0 as f32 || lo(py) >= c.3 as f32 || hi(py) <= c.1 as f32 {
+        return;
+    }
     let mut v = v;
     let mut area = (p[1].0 - p[0].0) * (p[2].1 - p[0].1) - (p[2].0 - p[0].0) * (p[1].1 - p[0].1);
     if area == 0.0 || !area.is_finite() {
@@ -91,8 +96,20 @@ fn triangle(buf: &mut [u32], w: usize, c: (i32, i32, i32, i32), ppp: f32, t: &Te
         let y = ((k * t.h as f32) as usize).min(t.h - 1);
         t.px[y * t.w + x]
     };
+    let mixed = |u: f32, k: f32| {
+        let (x, y) = (u * t.w as f32 - 0.5, k * t.h as f32 - 0.5);
+        let (x0, y0) = (x.floor(), y.floor());
+        let (fx, fy) = (x - x0, y - y0);
+        let at = |x: f32, y: f32| t.px[(y.max(0.0) as usize).min(t.h - 1) * t.w + (x.max(0.0) as usize).min(t.w - 1)].to_array();
+        let q = [(at(x0, y0), (1.0 - fx) * (1.0 - fy)), (at(x0 + 1.0, y0), fx * (1.0 - fy)), (at(x0, y0 + 1.0), (1.0 - fx) * fy), (at(x0 + 1.0, y0 + 1.0), fx * fy)];
+        [0, 1, 2, 3].map(|i| (q.iter().map(|q| q.0[i] as f32 * q.1).sum::<f32>() + 0.5) as u8)
+    };
+    let tint = |c: Color32| if ink == Color32::WHITE { c.to_array() } else {
+        let (a, b) = (c.to_array(), ink.to_array());
+        [0, 1, 2, 3].map(|i| ((a[i] as u32 * b[i] as u32 + 127) / 255) as u8)
+    };
     let solid = if flat && same_uv {
-        let (a, b) = (v[0].color.to_array(), texel(v[0].uv.x, v[0].uv.y).to_array());
+        let (a, b) = (tint(v[0].color), texel(v[0].uv.x, v[0].uv.y).to_array());
         Some([0, 1, 2, 3].map(|i| (a[i] as u32 * b[i] as u32 + 127) / 255))
     } else {
         None
@@ -133,19 +150,20 @@ fn triangle(buf: &mut [u32], w: usize, c: (i32, i32, i32, i32), ppp: f32, t: &Te
             }
             continue;
         }
-        // the weights change by the same step from pixel to pixel
+        // The weights change by the same step from pixel to pixel. It is not taken from two places far away: what is lost there
+        // adds up, and a letter would look a little different when only a part of it is drawn again
         let wt = |x: f32| {
             let e = |a: (f32, f32), b: (f32, f32)| ((b.0 - a.0) * (fy - a.1) - (b.1 - a.1) * (x - a.0)) / area;
             [e(p[1], p[2]), e(p[2], p[0]), e(p[0], p[1])]
         };
-        let (mut k, s) = (wt(x0 as f32 + 0.5), {
-            let (a, b) = (wt(0.0), wt(1.0));
-            [b[0] - a[0], b[1] - a[1], b[2] - a[2]]
-        });
-        let col = [0, 1, 2].map(|i| v[i].color.to_array());
+        let (mut k, s) = (wt(x0 as f32 + 0.5), [(p[1].1 - p[2].1) / area, (p[2].1 - p[0].1) / area, (p[0].1 - p[1].1) / area]);
+        let col = [0, 1, 2].map(|i| tint(v[i].color));
         let white = if same_uv { Some(texel(v[0].uv.x, v[0].uv.y).to_array()) } else { None };
         for d in row {
-            let tx = white.unwrap_or_else(|| texel(k[0] * v[0].uv.x + k[1] * v[1].uv.x + k[2] * v[2].uv.x, k[0] * v[0].uv.y + k[1] * v[1].uv.y + k[2] * v[2].uv.y).to_array());
+            let tx = white.unwrap_or_else(|| {
+                let (x, y) = (k[0] * v[0].uv.x + k[1] * v[1].uv.x + k[2] * v[2].uv.x, k[0] * v[0].uv.y + k[1] * v[1].uv.y + k[2] * v[2].uv.y);
+                if glide { mixed(x, y) } else { texel(x, y).to_array() }
+            });
             if tx[3] != 0 {
                 let s = if flat {
                     [0, 1, 2, 3].map(|i| (col[0][i] as u32 * tx[i] as u32 + 127) / 255)
@@ -167,7 +185,7 @@ fn triangle(buf: &mut [u32], w: usize, c: (i32, i32, i32, i32), ppp: f32, t: &Te
 #[cfg(test)]
 mod tests {
     use super::*;
-    use egui::{pos2, Mesh};
+    use egui::{pos2, Mesh, Rect};
     #[test]
     fn a_square_covers_each_pixel_once() {
         let mut r = Raster::default();
@@ -177,7 +195,7 @@ mod tests {
         // half transparent: a pixel drawn twice would be brighter
         m.add_colored_rect(Rect::from_min_max(pos2(1.0, 1.0), pos2(7.0, 5.0)), Color32::from_rgba_premultiplied(100, 0, 0, 128));
         let mut b = vec![0u32; 80];
-        r.draw(&mut b, 10, 8, 1.0, &[ClippedPrimitive { clip_rect: Rect::from_min_max(pos2(0.0, 0.0), pos2(6.0, 8.0)), primitive: Primitive::Mesh(m) }]);
+        r.triangles(&mut b, 10, (0, 0, 6, 8), &Tris { m: std::sync::Arc::new(m), ppp: 1.0, by: [0.0; 2], ink: Color32::WHITE, n: 0..2, clip: [0, 0, 6, 8] });
         for y in 0..8 {
             for x in 0..10 {
                 let want = if (1..6).contains(&x) && (1..5).contains(&y) { 100 << 16 } else { 0 };

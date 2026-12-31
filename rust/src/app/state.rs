@@ -135,7 +135,7 @@ pub fn now(a: &Auto, l: &Log) -> [Option<f64>; 4] {
     if let Some(n) = polled(a, l) {
         return ["cpu", "gpu", "avg", "rpm"].map(|k| n.get(k).num());
     }
-    [&l.cpu, &l.gpu, &l.avg, &l.rpm].map(|t| t.replace(',', "").parse().ok())
+    [&l.cpu, &l.gpu, &l.avg, &l.rpm].map(|t| t.replace(',', "").parse().ok().filter(|v: &f64| v.is_finite()))
 }
 /// is the fan's rpm only the speed set? A Razer laptop through razer-cli reads none back, and an older fan task says nothing about it
 pub fn set_only(a: &Auto, l: &Log) -> bool {
@@ -183,10 +183,43 @@ pub struct Log {
 fn word(s: &str, k: &str) -> String {
     s.split(k).nth(1).map(|r| r.split(' ').next().unwrap_or("").to_string()).unwrap_or_default()
 }
+/// "NaN" and "inf" are what a program writes where it has no number: a dash for people
+fn no_nan(l: &str) -> String {
+    let low = l.to_ascii_lowercase();
+    if !low.contains("nan") && !low.contains("inf") {
+        return l.into();
+    }
+    let mut o = String::with_capacity(l.len());
+    let mut rest = l;
+    while let Some(c) = rest.chars().next() {
+        let n = rest.find(|c: char| !c.is_alphanumeric()).unwrap_or(rest.len());
+        // a sign before it goes with it; a number's unit can stand right behind it
+        let w = &rest[..n];
+        let word = ["NaN", "nan", "Infinity", "infinity", "inf"].into_iter().find(|k| w == *k || w.strip_prefix(k).is_some_and(|u| ["C", "rpm", "W"].contains(&u)));
+        match word {
+            Some(k) => {
+                if o.ends_with(['-', '+']) {
+                    o.pop();
+                }
+                o.push('-');
+                rest = &rest[k.len()..];
+                let unit = rest.find(|c: char| !c.is_alphanumeric()).unwrap_or(rest.len());
+                o += &rest[..unit];
+                rest = &rest[unit..];
+            }
+            None => {
+                let n = n.max(c.len_utf8());
+                o += &rest[..n];
+                rest = &rest[n..];
+            }
+        }
+    }
+    o
+}
 fn tail_lines(p: &Path, bytes: u64) -> Vec<String> {
     let Ok((b, len)) = files::tail(p, bytes) else { return vec![] };
     let t = String::from_utf8_lossy(&b).into_owned();
-    let mut v: Vec<String> = t.lines().filter(|l| !l.trim().is_empty()).map(|l| l.trim_start_matches('\u{feff}').to_string()).collect();
+    let mut v: Vec<String> = t.lines().filter(|l| !l.trim().is_empty()).map(|l| no_nan(l.trim_start_matches('\u{feff}'))).collect();
     if len > bytes && !v.is_empty() {
         v.remove(0);
     }
@@ -355,6 +388,13 @@ pub fn fan_names(cfg: &Path) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_word_for_no_number_becomes_a_dash_and_other_words_stay() {
+        assert_eq!(no_nan("cpu=NaN gpu=-inf avg=NaNC -> NaN rpm fan=infinityrpm | 40%"), "cpu=- gpu=- avg=-C -> - rpm fan=-rpm | 40%");
+        for t in ["info: Nanjing, fan \"Banana\" infeed", "Infinity Fan 2x", "°C, in\u{e9}", ""] {
+            assert_eq!(no_nan(t).replace('-', "Infinity"), t);
+        }
+    }
     #[test]
     fn a_razer_laptop_says_what_its_speed_is_and_who_sets_it() {
         let d = std::env::temp_dir().join(format!("fancurve-state-{}", std::process::id()));

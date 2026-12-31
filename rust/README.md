@@ -9,7 +9,7 @@ by), `rpm` and `why` (what the fan does and why while it is not on the curve, or
 Razer laptop `measured` stands beside it: false = through `razer-cli`, where `rpm` is the speed set and nobody read it.
 
 **A preview.** The normal releases still hold `fan-curve.ps1` and the WPF app; this one is a pre-release of its own
-(tag `rust-v2.4.0`), and 1.x does not offer it as an update; 2.x looks for the newest of all releases, pre-releases too. The part that talks to real hardware (`src/board.rs`) has
+(tag `rust-v2.5.0`), and 1.x does not offer it as an update; 2.x looks for the newest of all releases, pre-releases too. The part that talks to real hardware (`src/board.rs`) has
 driven the fans of one real PC only (Gigabyte, ITE IT8689E, Ryzen 7 7800X3D, RTX 5070): start with the shadow mode below.
 
 | Program | Replaces | What runs |
@@ -250,9 +250,42 @@ sets the fan, and it ends when Paceline ends. It changes nothing; the fan task r
 Fans plugin publishes the same signals from the same files: turn it off in Paceline > Plugins to have one sender. The
 settings are found through the Start with Windows entry, or name them with `"args": ["--plugin", "--config", "<path>"]`.
 
+## The Overview and its themes
+
+The window opens on the Overview: one live picture of the readings, what they mean in a few words, and the controls of every
+day (limit, profile, learning). **All details** has every number and chart, **Settings** the rest. Press a fan or a temperature
+in the picture for its own details.
+
+| Theme | What it shows |
+|---|---|
+| Push (the first one) | heat pushes from the left, each fan pushes back from the right; where they meet is the temperature |
+| Streams | the same as fine lines, with the last 8 minutes below; the limit line can be dragged |
+| Slabs | the same as large calm shapes, with the last 8 minutes below; the limit line can be dragged |
+| Heat against air | the last 8 minutes as a hill, the first fan's air presses on it from above |
+| Orbit | the harder a fan works, the closer it runs to the heat; where on its path it is means nothing. A fan without a speed reading, or one that does not turn, stands still where it is, in grey when nothing is read, and the others swing beside it; many fans get numbers with a list of the names beside |
+| Threads | the last 8 minutes in rows, each fan is a wave |
+
+- **Theme**, at the top right or in Settings, General, shows a small live picture of each. A press changes it at once; the choice
+  is kept in `fan-look.json` beside the settings.
+- Everything that moves is a reading: fans turn and air runs by their rpm (slowed down), heat moves with the CPU's watts. No
+  reading, no movement, and it says so; a speed that was only set, not read, is no reading: that fan stands still in grey.
+  Amber is only what lies over a limit (Heat against air has its own warm colours).
+- The headline speaks for the part that is furthest over its own limit, the CPU or the GPU. The GPU has a limit when the
+  profile sets one (`gpuTargetC`); without one it is never called too hot.
+- The last 8 minutes come from `thermal-log.csv` and from what the window read itself; a time nobody read stays empty.
+- It moves in 30 even steps a second or a little more, each as long as the same number of the screen's own pictures, and none
+  while nothing turns. What moves goes by the time, not by the number of pictures. That takes 8 to 19% of one processor core
+  in a window of 2560 x 1440, by theme: Push and Orbit the least, Streams the most. Only the parts of
+  the window that changed and that you can see are drawn: what another window surely covers is left out. That is a window with
+  the title bar of Windows, or a borderless one whose own pixels are painted whole; one that may be see-through, lets clicks
+  through or is drawn by the graphics card alone does not count. And nothing at all is drawn
+  while the window is minimised, covered, on another desktop, behind the lock screen or while the screen is off. With
+  animations turned off in Windows nothing moves and no page fades.
+- One more theme is one more painter in `src/app/looks.rs` and one line in `THEMES` (`src/app/scene.rs`).
+
 ## The curve of a laptop
 
-- The chart on the dashboard is the curve that runs: the one of the running profile (`profiles.<name>.laptop.curve`), or the
+- The chart in All details is the curve that runs: the one of the running profile (`profiles.<name>.laptop.curve`), or the
   base curve (`curve`) when that profile has none. A point you move changes that one; Settings, Fan curve has both.
 - A dashed line shows what really runs when that is another speed: what was learned (`learned -700 rpm`) and the shift, offset
   or limits of the profile. "curve ... rpm" in the chart is the fan task's own number, the one in the sentence below it.

@@ -75,6 +75,29 @@ This replaces, for the Rust app (rust/src/app/gui.rs) only, every rule below on 
 - Temperature colours: cool, warm from 60, hot from 75 °C, moved in General (`tempWarmC`, `tempHotC` in fan-curve.json);
   the fan task never reads them, so saving them restarts nothing. Power parts, GPU memory and hot spot keep their own limits.
 
+## The Rust window: the Overview and its themes (owner 2026-12-31: "Build all and let me select tbeme on app")
+The first page of the Rust app. The dashboard of the sections below is its page "All details" (without its old title row).
+- Row of tabs, 52 px: Overview, All details, Settings at the left; Theme and the switch of fan control at the right; two rows
+  in a narrow window. The keyboard reaches Settings and the switch first, then the controls, then the rest;
+  what it reaches scrolls into sight.
+- Tokens, dark (the Overview is dark in every Windows theme): page #030508, panel and card #0D1217, control #1A222D, edge
+  #5F6B75, text #EEF0F2, second text #A7B0B9 (#C3CCD4 on the other pages), blue #6DB8F2 on the switch only, amber #F5BB55 only
+  for what lies over a limit, the CPU's or the GPU's own. The picked profile is light (#DFE4E8) with dark words. This replaces the greys #202020 to
+  #373737 of the Rust app; the 1.x app keeps them.
+- Themes, in this order: Push (default), Streams, Slabs, Heat against air (its own warm colours), Orbit, Threads. One layer of
+  readings and motion (`scene.rs`), one painter each (`looks.rs`). A fan is one row of a list with the name the app has, 1 to
+  many; never a place in a case. A name that is cut keeps the number at its end.
+- Words stand on clear ground in every state: the scale of the heat starts right of the large temperatures, and no edge, line or
+  dot runs through a text. A test looks at the pixels under every text in all themes, sizes and scales.
+- Motion means a reading: angle and air by rpm, heat by watts, shapes glide to a new reading in about 0.4 s while the number is
+  the reading at once. While anything moves at least 30 pictures a second in every theme, so many that each stands for the same
+  number of the screen's own; none when nothing moves, without a reading, while the window is covered whole, or with "Animation
+  effects" off. A speed that was only set is no reading: grey, still, "set, not read"; in Orbit it stands on its path and the others swing beside it. A page, a theme or a panel fades in
+  over 160 ms, at once with "Animation effects" off.
+- Only changed tiles of 16 px that can be seen are drawn (`picture.rs`, `visible.rs`). One that was covered is drawn when it shows
+  again, if it is another one by then.
+- Details of one fan or of the temperatures: a panel of 388 px at the right, Close or Esc.
+
 ## Layout: dashboard and Settings panel
 One window: the dashboard, and Settings as a right side panel (owner 2026-12-10). The Settings button (glyph.settings,
 top right of the dashboard) opens or closes it; Back (glyph.back) and Esc close it; in overlay a click on the dimmed

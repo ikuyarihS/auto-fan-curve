@@ -38,7 +38,10 @@ Profiles and smart control (written to fan-control.json; the fan task reads it w
 Test:
   --simulate <json> <temps> [--ambient <C>]   run the control program's -SimTemps on a temp copy of the config
   --render <png> [--config <json>] [--theme dark|light|system] [--width <px>] [--height <px>] [--scale 100|150] [--expand]
-           [--section curve|fans|profiles|task|tuning|driver|about] [--header <name>]   draw offscreen, never shown
+           [--look push|streams|slabs|air|orbit|threads] [--open fan|temps|theme] [--details]
+           [--section curve|fans|profiles|task|tuning|driver|about] [--header <name>] [--frames <n>]
+                                   draw offscreen, never shown: the Overview in a theme, all details, or a page of Settings;
+                                   --frames says what one picture of the live part costs
   --smoke [--config <json>]        build the window without showing it
 Run:
   --task state|start|stop|restart  the fan-curve scheduled task (stop puts the fan back in auto)

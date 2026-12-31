@@ -2493,7 +2493,9 @@ def main():
         again = bad > was and still[0] > held and n < 3
         for p in pcs if bad > was and not again else []:
             # why: what the watcher of that PC had to do
-            print('     log: ' + ' | '.join(l[11:160] for l in p.log().splitlines() if 'watcher:' in l or ' error' in l)[:1500])
+            # "stop:" too: a loop whose watcher was ended from outside hands the fans back and ends as well, and that is no
+            # line of the watcher
+            print('     log: ' + ' | '.join(l[11:160] for l in p.log().splitlines() if 'watcher:' in l or ' error' in l or ' stop:' in l)[:1500] + (' (watcher ended with %s)' % p.p.poll() if hasattr(p, 'p') and p.p.poll() is not None else ''))
         for p in pcs:
             # the loops too, and time to be gone on a busy PC
             if hasattr(p, 'p'):

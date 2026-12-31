@@ -1,7 +1,19 @@
 **Preview.** The fan task, the tray and the window of Auto Fan Curve rewritten in Rust. It reads and writes the same files as 1.x, so your settings and everything it learned carry over, and you can go back at any time.
 
-- Two programs of 1.2 and 4.7 MB; no .NET, no browser engine, no graphics driver. About 10 MB of private memory for all three processes with the window closed.
+- Two programs of 2.1 and 7.7 MB; no .NET, no browser engine, no graphics driver. About 10 MB of private memory for all three processes with the window closed.
 - If the control loop crashes or hangs, a watcher hands the fans back to the board and starts it again. Helper programs end with it.
+
+**New in 2.5.0: the window opens on a live picture.** Heat pushes from the left, each fan pushes back, and where they meet is the temperature. Beside it stand the controls of every day: "Keep CPU under", the profile and learning. Press a fan or a temperature for its details. Every number and chart of before is under "All details", one press away.
+
+**New in 2.5.0: six themes.** Push, Streams, Slabs, Heat against air, Orbit and Threads. Press "Theme" at the top right: each has a small live preview, and one press changes it. Your choice is kept.
+
+**New in 2.5.0: what moves is a real reading.** Fans turn by their rpm and heat moves with the watts of the CPU. A fan that nobody reads stands still in grey, and the window says so. If you turned off "Animation effects" in Windows, nothing moves.
+
+**New in 2.5.0: it stays light.** Only the parts of the picture that change and that you can see are drawn. It rests while the window is minimised, covered by other windows, behind the lock screen or while the screen is off.
+
+**New in 2.5.0: it moves smoothly.** At least 30 even steps a second, as fast on a 60 Hz screen as on a 240 Hz one, in every theme. Numbers and words stand still while the picture moves.
+
+**Fixed in 2.5.0:** with a version newer than the latest release, "Check for updates" now says so, instead of "Up to date" with an older number.
 
 **New in 2.4.0: it updates itself.** Settings, About has "Update now": one press and one question of Windows, then it downloads, checks and installs, and the window opens again in the new version. No page, no zip. If the new version does not drive your fans within 30 seconds, or stops doing so in the first rounds, the old one is put back and started by itself, also after a power cut in the middle, and the card says so. Your settings and what it learned are not touched.
 

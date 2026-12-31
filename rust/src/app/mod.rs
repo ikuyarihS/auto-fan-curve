@@ -3,12 +3,16 @@
 pub mod cli;
 pub mod glance;
 pub mod gui;
+mod looks;
+pub mod picture;
 pub mod plugin;
 pub mod raster;
+pub mod scene;
 pub mod state;
 pub mod store;
 pub mod sys;
 pub mod tray;
+pub mod visible;
 
 use std::path::PathBuf;
 

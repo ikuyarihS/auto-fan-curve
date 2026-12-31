@@ -1,7 +1,9 @@
-//! The window: the dashboard and the Settings page (app/DESIGN.md), a process of its own that exists only while it is
+//! The window: the Overview (overview.rs), all details and the Settings page (app/DESIGN.md), a process of its own that exists only while it is
 //! open. Everything it shows comes from the files the fan task writes; everything it changes goes through `store`.
 
+use super::picture;
 use super::raster::Raster;
+use super::scene;
 use super::glance::{Glance, Reading};
 use super::state::{self, Auto, Control, Log, Status};
 use super::store::{self, edit, Field, Profiles, FIELDS};
@@ -18,9 +20,13 @@ use egui::*;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver};
 
+#[path = "overview.rs"]
+mod overview;
+use overview::{Main, Show};
+
 // ---- tokens (app/DESIGN.md) ----
-#[derive(Clone, Copy)]
-struct Look {
+#[derive(Clone, Copy, PartialEq)]
+pub struct Look {
     dark: bool,
     page: Color32,
     panel: Color32,
@@ -45,10 +51,14 @@ impl Look {
     fn new(dark: bool) -> Look {
         let a = accent(dark);
         if dark {
-            Look { dark, page: hex(0x202020), panel: hex(0x2B2B2B), card: hex(0x2B2B2B), control: hex(0x373737), edge: hex(0x4A4A4A), text: Color32::WHITE, dim: hex(0xD0D0D0), faint: hex(0xB8B8B8), error: hex(0xFF99A4), accent: a, on_accent: Color32::BLACK, cool: hex(0x60CDFF), warm: hex(0xFFA44F), hot: hex(0xFF7B72), ring: hex(0xFFE000) }
+            Look { dark, page: hex(0x030508), panel: hex(0x0D1217), card: hex(0x0D1217), control: hex(0x1A222D), edge: hex(0x5F6B75), text: hex(0xEEF0F2), dim: hex(0xC3CCD4), faint: hex(0xA7B0B9), error: hex(0xFF99A4), accent: a, on_accent: Color32::BLACK, cool: hex(0x60CDFF), warm: hex(0xFFA44F), hot: hex(0xFF7B72), ring: hex(0xFFE000) }
         } else {
             Look { dark, page: hex(0xF3F3F3), panel: hex(0xFBFBFB), card: hex(0xFFFFFF), control: hex(0xF3F3F3), edge: hex(0xC8C8C8), text: hex(0x1A1A1A), dim: hex(0x5C5C5C), faint: hex(0x5C5C5C), error: hex(0xC42B1C), accent: a, on_accent: Color32::WHITE, cool: hex(0x005A9E), warm: hex(0xA04000), hot: hex(0xA82317), ring: hex(0x8A6D00) }
         }
+    }
+    /// the Overview is dark in every Windows theme, with a blue of its own
+    fn night() -> Look {
+        Look { dim: hex(0xA7B0B9), accent: hex(0x6DB8F2), on_accent: hex(0x08222F), ..Look::new(true) }
     }
     fn band(&self, b: Band) -> Color32 {
         match b {
@@ -112,7 +122,6 @@ const G_TRASH: &str = "\u{E74D}";
 const G_FANS: &str = "\u{EC4A}";
 const G_TEMPS: &str = "\u{E9CA}";
 const G_WARN: &str = "\u{E7BA}";
-const G_POWER: &str = "\u{E7E8}";
 const G_CPU: &str = "\u{E950}";
 const G_GPU: &str = "\u{E7F4}";
 const G_WATT: &str = "\u{E945}";
@@ -466,6 +475,8 @@ pub struct App {
     point_w: std::cell::Cell<f32>,
     /// a ThinkPad's readings while no fan task reports them
     glance: Glance,
+    /// the Overview and its live pictures
+    show: Show,
 }
 
 fn t1(v: f64) -> String {
@@ -783,9 +794,11 @@ impl App {
             updating: "",
             drag: None, drag_of: String::new(), points_of: String::new(), curve_pick: None, pair: Default::default(), pair_h: Default::default(), point_w: std::cell::Cell::new(116.0),
             glance: Glance::default(),
+            show: Show::new(&cfg),
             cfg,
         };
         a.load();
+        a.remember();
         a
     }
     /// the form from the file; unsaved edits are gone
@@ -926,6 +939,7 @@ impl App {
                 Msg::Update(r, by_hand) => {
                     (self.update_note, self.update_new) = match r {
                         Ok(r) if Some(r.ver) > sys::ver(sys::VERSION) => (format!("Version {} is out (this is {}).", sys::ver_text(r.ver), sys::VERSION), true),
+                        Ok(r) if Some(r.ver) < sys::ver(sys::VERSION) => (format!("This version, {}, is newer than the latest release.", sys::VERSION), false),
                         Ok(r) => (format!("Up to date: the latest release is {}.", sys::ver_text(r.ver)), false),
                         Err(e) => (format!("Update check failed: {e}"), false),
                     };
@@ -1002,8 +1016,9 @@ impl App {
             }
             if self.follow_theme && system_dark() != self.look.dark {
                 self.look = Look::new(!self.look.dark);
-                set_look(ctx, &self.look);
             }
+            self.show.still = super::visible::still();
+            self.remember();
         }
         let left = (self.read_at + 3000).saturating_sub(now).max(50);
         ctx.request_repaint_after(std::time::Duration::from_millis(left));
@@ -1086,7 +1101,9 @@ impl App {
             ui.data_mut(|d| d.remove_temp::<String>(id));
             text = net::g(*v);
         }
-        let ink = self.look.band(self.box_of(key).map(|k| self.hottest(&k, *v)).unwrap_or(Band::None));
+        // on the Overview a colour means over the limit, and a limit is not
+        let plain = key == "target" && !self.open && self.show.main == Main::Overview;
+        let ink = self.look.band(self.box_of(key).filter(|_| !plain).map(|k| self.hottest(&k, *v)).unwrap_or(Band::None));
         // the one box of the dashboard has its buttons on both sides
         let big_box = key == "target";
         // the unit stands behind the value: "Min fan (rpm)"; the two boxes of a curve point are smaller
@@ -1310,7 +1327,7 @@ impl App {
         (c, g)
     }
 
-    // ---- the dashboard ----
+    // ---- all details, the dashboard of the versions before 2.5 ----
     /// the end of a card: two cards side by side get one height, that of the taller one
     fn even(&self, ui: &mut Ui) {
         let Some(k) = self.pair.get() else { return };
@@ -1595,6 +1612,11 @@ impl App {
             me = Some((active.clone(), tv, win::awake_ms() + 700));
             self.target_note.clear();
         }
+        self.settle(ui, me, tch, save_now, &active, pick, learn);
+    }
+    /// what was pressed in the Profile card or on the Overview; `me`: the limit that is not saved yet
+    #[allow(clippy::too_many_arguments)]
+    fn settle(&mut self, ui: &Ui, me: Option<(String, f64, u64)>, tch: bool, save_now: bool, active: &str, pick: Option<Option<String>>, learn: Option<bool>) {
         self.target = me;
         let due = self.target.as_ref().is_some_and(|t| win::awake_ms() >= t.2 || t.0 != active || (save_now && !tch));
         if due {
@@ -2101,32 +2123,6 @@ impl App {
     }
     fn dashboard(&mut self, ui: &mut Ui) {
         let l = self.look;
-        ui.allocate_ui_with_layout(vec2(ui.available_width(), 52.0), Layout::left_to_right(Align::Center), |ui| {
-            ui.label(RichText::new("Fan curve").font(semi(28.0)).color(l.text));
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if self.button(ui, G_SETTINGS, "Settings", true).clicked() {
-                    self.open = !self.open;
-                }
-                let (r, resp) = ui.allocate_exact_size(vec2(48.0, 48.0), Sense::click());
-                let on = self.task.running();
-                let can = !self.busy && self.task.can_toggle();
-                let c = if on { l.accent } else { l.faint };
-                ui.painter().circle(r.center(), 22.0, if resp.hovered() && can { l.control } else { Color32::TRANSPARENT }, Stroke::new(if on { 3.0 } else { 1.5 }, c));
-                if resp.has_focus() {
-                    ui.painter().circle_stroke(r.center(), 24.0, Stroke::new(1.0, l.accent));
-                }
-                ui.painter().text(r.center(), Align2::CENTER_CENTER, G_POWER, icon(20.0), if on { l.accent } else { l.dim });
-                let t = format!("{}. {}", self.task.line(), if !can { "" } else if on { "Press to turn off: the fans go back to the board." } else { "Press to turn on." });
-                resp.widget_info(|| WidgetInfo::selected(Role::Button, can, on, format!("Fan task. {t}")));
-                if resp.on_hover_text(t).clicked() && can {
-                    if on {
-                        self.act(ui.ctx(), "Turning off, the fans go back to the board", sys::stop);
-                    } else {
-                        self.act(ui.ctx(), "Turning on", sys::start);
-                    }
-                }
-            });
-        });
         for t in [self.load_error.clone(), if self.bar_height() > 0.0 { String::new() } else { self.status.clone() }] {
             if !t.is_empty() {
                 ui.add(Label::new(self.tint(&t, l.dim, 14.0)).wrap());
@@ -2289,6 +2285,7 @@ impl App {
             ui.allocate_ui_with_layout(vec2(w, h), Layout::top_down(Align::LEFT), |ui| {
                 ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
                 ScrollArea::vertical().id_salt(("panel", self.tab as u8)).max_height(h).min_scrolled_height(h).auto_shrink([false, false]).show(ui, |ui| {
+                    overview::follow(ui);
                     ui.set_width((ui.available_width() - 8.0).min(720.0));
                     if !self.load_error.is_empty() {
                         ui.add(Label::new(RichText::new(&self.load_error).color(l.error)).wrap());
@@ -2682,7 +2679,7 @@ impl App {
     fn tab_profiles(&mut self, ui: &mut Ui) {
         let look = self.look;
         let names: Vec<String> = self.live.profiles.list.iter().map(|e| e.name.clone()).collect();
-        let d = self.dim("One profile while you play, another the rest of the time. A profile you pick yourself (dashboard, tray, Ctrl+Alt+F) stays until you pick Auto.");
+        let d = self.dim("One profile while you play, another the rest of the time. A profile you pick yourself (Overview, tray, Ctrl+Alt+F) stays until you pick Auto.");
         group(&look, ui, "Switch by itself", d, |ui| {
             let mut sw = self.sw.clone();
             toggle_line(&look, ui, "Switch automatically", "", &mut sw.1, true);
@@ -2878,6 +2875,8 @@ impl App {
     }
     fn tab_general(&mut self, ui: &mut Ui) {
         let l = self.look;
+        let d = self.small("How the Overview draws your readings. It changes at once.");
+        group(&l, ui, "Theme", d, |ui| self.theme_cards(ui));
         group(&l, ui, "Fan control", "", |ui| {
             let mut on = self.task.running();
             let can = !self.busy && self.task.can_toggle();
@@ -3202,19 +3201,26 @@ impl App {
         }
         self.drawn.clear();
         self.page = None;
-        let l = self.look;
-        CentralPanel::default().frame(Frame::NONE.fill(l.page).inner_margin(Margin { left: 16, right: 10, top: 14, bottom: 0 })).show(ui, |ui| {
-            if self.open {
-                return self.settings(ui);
-            }
-            // a point moved in the chart waits for Save here too
-            let h = ui.available_height() - self.bar_height();
-            ScrollArea::vertical().id_salt("dash").max_height(h).min_scrolled_height(h).auto_shrink([false, false]).show(ui, |ui| {
-                ui.set_width(ui.available_width() - 8.0);
-                self.dashboard(ui);
-            });
-            self.save_bar(ui);
-        });
+        self.show.pics.clear();
+        self.show.lists.clear();
+        let (own, over) = (self.look, !self.open && self.show.main == Main::Overview);
+        let l = if over { Look::night() } else { own };
+        if self.show.worn != Some(l) {
+            self.show.worn = Some(l);
+            set_look(&ctx, &l);
+            *ui.style_mut() = (*ctx.global_style()).clone();
+        }
+        self.look = l;
+        if self.open {
+            CentralPanel::default().frame(Frame::NONE.fill(l.page).inner_margin(Margin { left: 16, right: 10, top: 14, bottom: 0 })).show(ui, |ui| self.settings(ui));
+        } else {
+            CentralPanel::default().frame(Frame::NONE.fill(l.page)).show(ui, |ui| self.main_page(ui));
+        }
+        self.look = own;
+        // another page is drawn at once in its own colours
+        if over != (!self.open && self.show.main == Main::Overview) {
+            ctx.request_repaint();
+        }
         // a box that is gone from its page cannot be put right, so it blocks nothing
         let n = self.bad.len();
         self.bad.retain(|b| self.drawn.contains(&b.0) || b.1 != self.page && b.1.is_some());
@@ -3291,27 +3297,75 @@ pub fn cli(a: &[String], cfg: &Path) -> i32 {
         let _ = tx.send(Msg::Update(Ok(sys::Release { ver, url: String::new() }), true));
         app.jobs.push(rx);
     }
+    if let Some(n) = super::cli::arg(a, "--look") {
+        match scene::THEMES.iter().position(|t| t.id == n) {
+            Some(i) => app.show.theme = i,
+            None => {
+                eprintln!("--look {}", scene::THEMES.iter().map(|t| t.id).collect::<Vec<_>>().join("|"));
+                return 2;
+            }
+        }
+    }
+    if a.iter().any(|x| x == "--details") {
+        app.show.main = Main::Details;
+    }
+    match super::cli::arg(a, "--open") {
+        Some("fan") => app.show.drawer = Some(scene::Hit::Fan(0)),
+        Some("temps") => app.show.drawer = Some(scene::Hit::Temps),
+        Some("theme") => app.show.picker = true,
+        None => {}
+        _ => {
+            eprintln!("--open fan|temps|theme");
+            return 2;
+        }
+    }
+    app.remember();
     let ppp = arg_num(a, "--scale", 150.0) / 100.0;
     let (w, h) = (arg_num(a, "--width", 1180.0), arg_num(a, "--height", 820.0));
     let ctx = Context::default();
     ctx.set_fonts(fonts());
     set_look(&ctx, &app.look);
-    ctx.set_pixels_per_point(ppp);
     let mut r = Raster::default();
     let mut out = None;
-    // a few frames: sizes settle and scroll areas know their content
+    // a few frames: sizes settle, scroll areas know their content, the fans are on their way
     for i in 0..5 {
+        app.show.clock = Some(i as f64 * 0.4);
         let mut inp = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(w, h))), time: Some(i as f64), ..Default::default() };
         inp.viewports.entry(ViewportId::ROOT).or_default().native_pixels_per_point = Some(ppp);
-        let o = ctx.run_ui(inp, |ui| app.ui(ui));
+        let mut o = ctx.run_ui(inp, |ui| app.ui(ui));
         r.textures(&o.textures_delta);
+        o.textures_delta.clear();
         out = Some(o);
     }
+    live_pictures(&mut app, &ctx, &mut r);
     let o = out.unwrap();
-    let prims = ctx.tessellate(o.shapes, ppp);
     let (pw, ph) = ((w * ppp) as usize, (h * ppp) as usize);
+    let parts = picture::parts(ctx.tessellate(o.shapes, ppp), ppp, pw as i32, ph as i32);
     let mut buf = vec![0u32; pw * ph];
-    r.draw(&mut buf, pw, ph, ppp, &prims);
+    let (mut board, mut brush) = (picture::Board::default(), picture::Brush::default());
+    let (size, all) = ((pw as i32, ph as i32), [[0, 0, pw as i32, ph as i32]]);
+    let mut look = 0.0;
+    let mut draw = |app: &App, r: &Raster| {
+        let t = std::time::Instant::now();
+        let v = board.changed(&parts, &app.show.lists, app.show.worn.map_or(app.look.page, |l| l.page), size, &all);
+        look += t.elapsed().as_secs_f64();
+        brush.draw(r, &mut buf, size.0, &parts, &app.show.lists, app.show.worn.map_or(app.look.page, |l| l.page), &v);
+        super::visible::area(&v.iter().map(|s| s.at).collect::<Vec<_>>())
+    };
+    draw(&app, &r);
+    // so many pictures more, as the window draws them while the fans turn: what one costs
+    let n = arg_num(a, "--frames", 0.0) as usize;
+    if n > 0 {
+        let (t0, mut px, mut made) = (std::time::Instant::now(), 0, 0.0);
+        for i in 0..n {
+            app.show.clock = Some(1.6 + i as f64 / scene::RATE);
+            let t1 = std::time::Instant::now();
+            live_pictures(&mut app, &ctx, &mut r);
+            made += t1.elapsed().as_secs_f64();
+            px += draw(&app, &r);
+        }
+        println!("{} pictures, {:.2} ms each ({:.2} to lay out, {:.2} to find what changed), {}% of the window redrawn", n, t0.elapsed().as_secs_f64() * 1000.0 / n as f64, made * 1000.0 / n as f64, look * 1000.0 / n as f64, px * 100 / (n * pw * ph) as i64);
+    }
     if smoke {
         println!("ok fields={} curve={} headers={} errors={} profiles={}", app.form.nums.len(), app.form.curve.len(), app.form.headers.len(), app.form.errors().len(), app.live.profiles.list.len());
         return !app.load_error.is_empty() as i32;
@@ -3339,10 +3393,21 @@ pub fn cli(a: &[String], cfg: &Path) -> i32 {
     }
 }
 
+/// the live pictures as they are now. A letter that comes up between two runs of egui is fetched here: egui would hand it over
+/// with its next page, and a tile that was drawn without it would stay so
+fn live_pictures(app: &mut App, ctx: &Context, r: &mut Raster) {
+    app.frame(ctx);
+    if scene::new_letters() {
+        r.letters(ctx.fonts(|f| f.image()));
+        // the sheet of letters may have grown: where each one is on it is counted anew
+        app.redraw(ctx);
+    }
+}
 // ---- the real window ----
 mod shell {
+    use super::super::visible;
+    use super::picture::{Board, Brush, Part};
     use super::*;
-    use std::num::NonZeroU32;
     use std::rc::Rc;
     use winit::application::ApplicationHandler;
     use winit::event::WindowEvent;
@@ -3363,9 +3428,88 @@ mod shell {
     use egui_winit::accesskit_winit as accesskit;
     struct Win {
         w: Rc<Window>,
+        h: windows_sys::Win32::Foundation::HWND,
         state: egui_winit::State,
-        surface: softbuffer::Surface<Rc<Window>, Rc<Window>>,
-        _ctx: softbuffer::Context<Rc<Window>>,
+        bitmap: Option<visible::Bitmap>,
+    }
+    /// how long the old page fades into the new one, in seconds
+    const FADE: f64 = 0.16;
+    /// When the next pictures are due. Each stands for the same number of the screen's own pictures, the most that still make
+    /// `scene::RATE` a second: 2 on a screen of 60 Hz, 4 on one of 120. So every step is shown equally long
+    pub(super) struct Pace {
+        /// a moment at which the screen begins a picture, and how long one takes in seconds
+        at: std::time::Instant,
+        one: f64,
+        /// looked at Windows last
+        asked: Option<std::time::Instant>,
+    }
+    impl Pace {
+        pub(super) fn new(at: std::time::Instant, one: f64) -> Pace {
+            Pace { at, one, asked: None }
+        }
+        /// so many of the screen's pictures for one of ours. A screen of "60 Hz" often has 59.94
+        pub(super) fn each(one: f64, rate: f64) -> f64 {
+            (1.0 / one / (rate * 0.998)).floor().max(1.0)
+        }
+        /// The moment of the next picture after the one of `was`, and never one that is gone: a picture that comes late is left
+        /// out, and the next one stands where it belongs at its own time
+        pub(super) fn next(&self, was: std::time::Instant, now: std::time::Instant, rate: f64) -> std::time::Instant {
+            let sec = |t: std::time::Instant| if t >= self.at { (t - self.at).as_secs_f64() } else { -(self.at - t).as_secs_f64() };
+            let n = Pace::each(self.one, rate);
+            let mut k = (sec(was) / self.one).round() + n;
+            // the last tenth of a picture is not too late yet
+            let late = (sec(now) / self.one - 0.1).ceil();
+            if k < late {
+                k += ((late - k) / n).ceil() * n;
+            }
+            let t = k * self.one;
+            if t >= 0.0 { self.at + std::time::Duration::from_secs_f64(t) } else { self.at - std::time::Duration::from_secs_f64(-t) }
+        }
+        /// the screen's own times, once a second: they drift away from the clock of the PC
+        fn look(&mut self, w: &Window) {
+            let now = std::time::Instant::now();
+            if self.asked.is_some_and(|t| (now - t).as_secs_f64() < 1.0) {
+                return;
+            }
+            self.asked = Some(now);
+            let hz = w.current_monitor().and_then(|m| m.refresh_rate_millihertz()).map(|h| h as f64 / 1000.0).filter(|h| (20.0..=1000.0).contains(h));
+            match (visible::screen_beat(), hz) {
+                // the times Windows tells are those of the first screen: right for this one if it is as fast
+                (Some((at, one)), hz) if hz.is_none_or(|h| (h * one - 1.0).abs() < 0.03) => (self.at, self.one) = (at, one),
+                (_, Some(h)) => self.one = 1.0 / h,
+                _ => {}
+            }
+        }
+    }
+    #[test]
+    fn every_screen_gets_30_even_pictures_or_more() {
+        let t0 = std::time::Instant::now() + std::time::Duration::from_secs(100);
+        let s = std::time::Duration::from_secs_f64;
+        for (hz, want) in [(59.94, 29.97), (60.0, 30.0), (75.0, 37.5), (100.0, 33.333), (119.88, 29.97), (120.0, 30.0), (144.0, 36.0), (165.0, 33.0), (239.76, 29.97), (240.0, 30.0)] {
+            let p = Pace::new(t0, 1.0 / hz);
+            // woken a little late each time, and once far too late
+            let (mut t, mut v) = (t0 - s(0.5), vec![]);
+            for i in 0..200 {
+                let n = p.next(t, t + s(if i == 100 { 0.1 } else { 0.004 }), scene::RATE);
+                v.push((n - t).as_secs_f64());
+                t = n;
+            }
+            for (i, d) in v.iter().enumerate().skip(1) {
+                let k = d * want;
+                assert!((k - k.round()).abs() < 0.01 && if i == 100 { k > 2.9 } else { (k - 1.0).abs() < 0.01 }, "{hz} Hz, picture {i}: {d}");
+            }
+        }
+        assert_eq!(Pace::each(1.0 / 24.0, scene::RATE), 1.0, "a slow screen gets all it can show");
+    }
+    /// for the tests: when each picture was meant, when it was shown, how long it took, how far its shapes moved
+    struct Proof {
+        file: std::path::PathBuf,
+        rows: String,
+    }
+    struct Fade {
+        old: Vec<u32>,
+        new: Vec<u32>,
+        from: f64,
     }
     pub struct Shell {
         pub app: App,
@@ -3374,33 +3518,173 @@ mod shell {
         win: Option<Win>,
         proxy: EventLoopProxy<Ev>,
         next: Option<std::time::Instant>,
+        pace: Pace,
+        /// the moment the pictures in the window show; none = nothing moved there
+        slot: Option<std::time::Instant>,
+        /// what can be seen of the window, and when that was asked
+        seen: Vec<[i32; 4]>,
+        seen_at: Option<std::time::Instant>,
+        proof: Option<Proof>,
+        /// when egui wants to run again
+        page_at: std::time::Instant,
+        /// what egui made last, and what of it stands in the window
+        parts: Vec<Part>,
+        ppp: f32,
+        board: Board,
+        brush: Brush,
+        key: Option<PageKey>,
+        /// the title bar is dark
+        dark: Option<bool>,
+        fade: Option<Fade>,
+        /// nothing of the window could be seen when it was looked at last
+        hidden: bool,
+        /// the window has not been shown yet
+        first: bool,
         pub error: String,
+    }
+    type PageKey = (Main, bool, u8, usize, Option<u32>, bool);
+    /// does the old page fade into the new one? Not where Windows shows no animations
+    fn fades(was: Option<PageKey>, key: PageKey, still: bool) -> bool {
+        !still && was.is_some_and(|k| k != key)
+    }
+    #[test]
+    fn a_page_fades_only_where_things_may_move() {
+        let (a, b) = ((Main::Overview, false, 0, 0, None, false), (Main::Details, false, 0, 0, None, false));
+        assert!(fades(Some(a), b, false) && !fades(Some(a), a, false) && !fades(None, a, false));
+        assert!(!fades(Some(a), b, true), "less motion: the new page is there at once");
+    }
+    fn soon(sec: f64) -> std::time::Instant {
+        std::time::Instant::now() + std::time::Duration::from_secs_f64(sec.clamp(0.0, 3600.0))
     }
     impl Shell {
         pub fn new(app: App, ctx: Context, proxy: EventLoopProxy<Ev>) -> Shell {
-            Shell { app, ctx, raster: Raster::default(), win: None, proxy, next: None, error: String::new() }
+            Shell { app, ctx, raster: Raster::default(), win: None, proxy, next: None, pace: Pace::new(std::time::Instant::now(), 1.0 / 60.0), slot: None, seen: vec![], seen_at: None, proof: std::env::var_os("FANCURVE_TEST_FRAMES").map(|f| Proof { file: f.into(), rows: String::new() }), page_at: soon(0.0), parts: vec![], ppp: 1.0, board: Board::default(), brush: Brush::default(), key: None, dark: None, fade: None, hidden: false, first: true, error: String::new() }
         }
-        fn paint(&mut self) {
+        /// `page`: egui runs, else only the live pictures move on. What nobody can see is not drawn
+        fn paint(&mut self, page: bool) {
             let Some(w) = &mut self.win else { return };
             let size = w.w.inner_size();
-            let (Some(pw), Some(ph)) = (NonZeroU32::new(size.width), NonZeroU32::new(size.height)) else { return };
-            let inp = w.state.take_egui_input(&w.w);
-            let app = &mut self.app;
-            let o = self.ctx.run_ui(inp, |ui| app.ui(ui));
-            w.state.handle_platform_output(&w.w, o.platform_output);
-            self.raster.textures(&o.textures_delta);
-            let ppp = o.pixels_per_point;
-            let prims = self.ctx.tessellate(o.shapes, ppp);
-            let bg = self.app.look.page;
-            if w.surface.resize(pw, ph).is_ok() {
-                if let Ok(mut b) = w.surface.buffer_mut() {
-                    b.fill((bg.r() as u32) << 16 | (bg.g() as u32) << 8 | bg.b() as u32);
-                    self.raster.draw(&mut b, size.width as usize, size.height as usize, ppp, &prims);
-                    let _ = b.present();
+            if size.width == 0 || size.height == 0 {
+                // minimised: looked at again when Windows says that it is back
+                self.hidden = true;
+                self.next = Some(soon(0.5));
+                return;
+            };
+            let size = (size.width as i32, size.height as i32);
+            let all = [0, 0, size.0, size.1];
+            let began = std::time::Instant::now();
+            // what lies over it is looked for ten times a second, not for each picture
+            if self.first {
+                self.seen = vec![all];
+            } else if page || self.hidden || self.seen_at.is_none_or(|t| (began - t).as_secs_f64() > 0.095) {
+                (self.seen, self.seen_at) = (visible::seen(w.h), Some(began));
+            }
+            let seen = self.seen.clone();
+            // back in sight: the readings are old by now
+            let page = page || self.hidden && !seen.is_empty();
+            // another size: what egui made last has the tiles of the old one
+            let page = page || w.bitmap.as_ref().is_none_or(|b| b.size != size);
+            self.hidden = seen.is_empty();
+            // Everything in the window shows one moment: the one its picture was meant for, not the one it was drawn at. A page
+            // that egui makes in between shows the moment of the last picture, so no step is longer than another
+            let due = self.next.is_some_and(|t| t <= began);
+            let slot = match self.next.filter(|_| due && self.slot.is_some()) {
+                Some(t) if (began - t).as_secs_f64() < 0.1 => t,
+                _ => self.slot.filter(|t| !due && (began - *t).as_secs_f64() < 0.1).unwrap_or(began),
+            };
+            let steps = self.slot != Some(slot);
+            self.app.show.clock = Some(scene::clock_at(slot));
+            if page {
+                let inp = w.state.take_egui_input(&w.w);
+                let app = &mut self.app;
+                scene::letters_anew();
+                let mut o = self.ctx.run_ui(inp, |ui| app.ui(ui));
+                w.state.handle_platform_output(&w.w, o.platform_output);
+                self.raster.textures(&o.textures_delta);
+                o.textures_delta.clear();
+                self.ppp = o.pixels_per_point;
+                // the title bar goes with the page below it
+                let dark = self.app.show.worn.map(|l| l.dark);
+                if self.dark != dark {
+                    self.dark = dark;
+                    w.w.set_theme(dark.map(|d| if d { winit::window::Theme::Dark } else { winit::window::Theme::Light }));
+                }
+                self.parts = picture::parts(self.ctx.tessellate(o.shapes, self.ppp), self.ppp, size.0, size.1);
+                let d = o.viewport_output.get(&ViewportId::ROOT).map(|v| v.repaint_delay).unwrap_or(std::time::Duration::MAX);
+                self.page_at = soon(d.as_secs_f64().min(3600.0));
+            }
+            if self.hidden {
+                self.fade = None;
+                self.slot = None;
+                self.next = Some(soon(0.5));
+                return;
+            }
+            if steps || page {
+                live_pictures(&mut self.app, &self.ctx, &mut self.raster);
+            }
+            let bg = self.app.show.worn.map_or(self.app.look.page, |l| l.page);
+            let key = self.app.page_key();
+            if w.bitmap.as_ref().is_none_or(|b| b.size != size) {
+                // the old one goes first: two of them are twice the memory
+                w.bitmap = None;
+                w.bitmap = visible::Bitmap::new(size.0, size.1);
+            }
+            if let Some(m) = &mut w.bitmap {
+                let (new, b) = (!m.shown, m.pixels());
+                let now = scene::clock();
+                if new {
+                    self.board.forget();
+                    self.fade = None;
+                } else if fades(self.key, key, self.app.show.still) {
+                    self.fade = Some(Fade { old: b.to_vec(), new: vec![0; b.len()], from: now - 0.03 });
+                }
+                self.key = Some(key);
+                let k = self.fade.as_ref().filter(|_| !self.app.show.still).map_or(1.0, |f| (now - f.from) / FADE);
+                let v: Vec<visible::Px> = if let Some(f) = self.fade.as_mut().filter(|f| k < 1.0 && f.old.len() == b.len()) {
+                    let k = (k * k * (3.0 - 2.0 * k) * 256.0) as u32;
+                    for r in &seen {
+                        self.brush.draw(&self.raster, &mut f.new, size.0, &self.parts, &self.app.show.lists, bg, &[picture::Spot::all(*r)]);
+                        for y in r[1]..r[3] {
+                            let q = (y * size.0 + r[0]) as usize..(y * size.0 + r[2]) as usize;
+                            for ((d, a), n) in b[q.clone()].iter_mut().zip(&f.old[q.clone()]).zip(&f.new[q]) {
+                                let c = |m: u32| ((a & m) * (256 - k) + (n & m) * k) >> 8 & m;
+                                *d = c(0xff00ff) | c(0xff00);
+                            }
+                        }
+                    }
+                    self.board.forget();
+                    seen.clone()
+                } else {
+                    self.fade = None;
+                    let v = self.board.changed(&self.parts, &self.app.show.lists, bg, size, &seen);
+                    self.brush.draw(&self.raster, b, size.0, &self.parts, &self.app.show.lists, bg, &v);
+                    picture::together(&v)
+                };
+                m.show(w.h, &v);
+            }
+            if let Some(p) = self.proof.as_mut().filter(|_| steps) {
+                let done = std::time::Instant::now();
+                let far = self.app.show.lists.first().zip(self.app.show.before.first()).map(|(a, b)| a.moved(b)).unwrap_or_default();
+                let at = |k: f64| far.get((far.len() as f64 * k) as usize).copied().unwrap_or(0.0);
+                p.rows += &format!("{:.6} {:.6} {:.3} {} {:.4} {:.4} {}\n", scene::clock_at(slot), scene::clock_at(done), (done - began).as_secs_f64() * 1000.0, far.len(), at(0.5), at(0.95), page as u8);
+                if p.rows.len() > 4000 {
+                    let _ = crate::files::append(&p.file, &std::mem::take(&mut p.rows));
                 }
             }
-            let d = o.viewport_output.get(&ViewportId::ROOT).map(|v| v.repaint_delay).unwrap_or(std::time::Duration::MAX);
-            self.next = std::time::Instant::now().checked_add(d.min(std::time::Duration::from_secs(3600)));
+            // the next picture: a fade, what moves, or a look whether what covered a part of it is gone
+            let now = std::time::Instant::now();
+            let rate = if self.fade.is_some() { Some(2.0 * scene::RATE) } else if self.app.moves() { Some(scene::RATE) } else { None };
+            self.next = match rate {
+                Some(r) => {
+                    self.slot = Some(slot);
+                    self.pace.look(&w.w);
+                    Some(self.pace.next(slot, now, r))
+                }
+                None => {
+                    self.slot = None;
+                    Some(soon(if visible::area(&seen) < visible::area(&[all]) { 0.25 } else { 3600.0 }))
+                }
+            };
         }
         fn close(&mut self, el: &ActiveEventLoop) {
             // a "Keep CPU under" change still waiting is saved first
@@ -3427,14 +3711,20 @@ mod shell {
                 let w = Rc::new(el.create_window(a).map_err(|e| e.to_string())?);
                 let mut state = egui_winit::State::new(self.ctx.clone(), ViewportId::ROOT, &w, Some(w.scale_factor() as f32), None, Some(8192));
                 state.init_accesskit(el, &w, self.proxy.clone());
-                let c = softbuffer::Context::new(w.clone()).map_err(|e| e.to_string())?;
-                let surface = softbuffer::Surface::new(&c, w.clone()).map_err(|e| e.to_string())?;
-                Ok(Win { w, state, surface, _ctx: c })
+                use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+                let h = match w.window_handle().map_err(|e| e.to_string())?.as_raw() {
+                    RawWindowHandle::Win32(h) => h.hwnd.get() as _,
+                    _ => return Err("no window of Windows".into()),
+                };
+                Ok(Win { w, h, state, bitmap: None })
             })();
             match r {
                 Ok(w) => {
                     self.win = Some(w);
-                    self.paint();
+                    visible::watch_screen();
+                    self.paint(true);
+                    // what was drawn before the window is there is not kept by it
+                    self.board.forget();
                     if let Some(w) = &self.win {
                         w.w.set_visible(true);
                         w.w.focus_window();
@@ -3482,7 +3772,24 @@ mod shell {
         fn window_event(&mut self, el: &ActiveEventLoop, _: WindowId, e: WindowEvent) {
             match &e {
                 WindowEvent::CloseRequested => return self.close(el),
-                WindowEvent::RedrawRequested => return self.paint(),
+                WindowEvent::RedrawRequested => {
+                    // a picture that is due in a moment comes first: the page would hold it up
+                    if self.slot.is_some() && self.next.is_some_and(|t| t <= soon(0.004)) {
+                        self.page_at = soon(0.0);
+                        return;
+                    }
+                    self.paint(true);
+                    // the first one the window really shows
+                    if std::mem::take(&mut self.first) {
+                        self.next = Some(soon(0.1));
+                    }
+                    return;
+                }
+                // Windows may have thrown away what stood there
+                WindowEvent::Resized(_) | WindowEvent::Focused(true) => {
+                    self.board.forget();
+                    self.seen_at = None;
+                }
                 _ => {}
             }
             if let Some(w) = &mut self.win {
@@ -3492,21 +3799,26 @@ mod shell {
             }
         }
         fn about_to_wait(&mut self, el: &ActiveEventLoop) {
-            // a minimized window sleeps until it is shown again
-            let hidden = self.win.as_ref().is_some_and(|w| w.w.is_minimized() == Some(true));
-            match self.next {
-                Some(t) if !hidden => {
-                    if t <= std::time::Instant::now() {
-                        self.next = None;
-                        if let Some(w) = &self.win {
-                            w.w.request_redraw();
-                        }
-                        el.set_control_flow(ControlFlow::Wait);
-                    } else {
-                        el.set_control_flow(ControlFlow::WaitUntil(t));
+            let now = std::time::Instant::now();
+            if let Some(at) = self.next.filter(|_| self.win.is_some()) {
+                // egui's page is made after a picture, not just before one
+                let page = !self.hidden && self.page_at <= now && (self.slot.is_none() || at > soon(0.006));
+                if page || at <= now {
+                    // a "Keep CPU under" change is saved also when the window went out of sight before its time
+                    if self.hidden && self.app.target.as_ref().is_some_and(|t| win::awake_ms() >= t.2) {
+                        self.app.save_target();
                     }
+                    self.paint(page);
                 }
-                _ => el.set_control_flow(ControlFlow::Wait),
+            }
+            match self.next {
+                Some(at) => {
+                    let now = std::time::Instant::now();
+                    // a page that is due waits for the picture that comes first
+                    let first = self.hidden || self.slot.is_some() && self.page_at <= now && at <= soon(0.006);
+                    el.set_control_flow(ControlFlow::WaitUntil(if first { at } else { at.min(self.page_at) }))
+                }
+                None => el.set_control_flow(ControlFlow::Wait),
             }
         }
     }
@@ -3523,6 +3835,7 @@ pub fn run(cfg: PathBuf, key: Startup, about: bool) -> i32 {
     let ctx = Context::default();
     ctx.set_fonts(fonts());
     let mut app = App::new(cfg.clone(), key, false, None);
+    app.show.still = super::visible::still();
     if about {
         (app.open, app.tab) = (true, Tab::About);
     }
@@ -3563,6 +3876,7 @@ mod tests {
         dir: PathBuf,
         t: f64,
         w: f32,
+        h: f32,
         nodes: Vec<(String, Rect, bool)>,
     }
     impl Page {
@@ -3579,13 +3893,14 @@ mod tests {
             std::env::set_var("FANCURVE_TEST_TASK", "FanCurveUnitTest");
             let mut app = App::new(c, Startup::test_key(r"Software\FanCurveAppTest\unit").unwrap(), true, Some(true));
             app.headless = false;
+            app.show.main = Main::Details;
             app.read_at = u64::MAX / 2;
             app.update_asked = true;
             let ctx = Context::default();
             ctx.set_fonts(fonts());
             set_look(&ctx, &app.look);
             ctx.enable_accesskit();
-            let mut p = Page { app, ctx, dir, t: 0.0, w: 1180.0, nodes: vec![] };
+            let mut p = Page { app, ctx, dir, t: 0.0, w: 1180.0, h: 4000.0, nodes: vec![] };
             p.frame(vec![]);
             p.frame(vec![]);
             p
@@ -3594,7 +3909,7 @@ mod tests {
             self.t += 0.1;
             // no 3 s refresh here: the files change only when a test says so
             self.app.read_at = win::awake_ms();
-            let i = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(self.w, 4000.0))), time: Some(self.t), events, focused: true, ..Default::default() };
+            let i = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(self.w, self.h))), time: Some(self.t), events, focused: true, ..Default::default() };
             let app = &mut self.app;
             let o = self.ctx.run_ui(i, |ui| app.ui(ui));
             if let Some(u) = o.platform_output.accesskit_update {
@@ -4058,7 +4373,9 @@ mod tests {
         assert_eq!(say("1.0.0", false), Default::default());
         assert_eq!(say("x", false), Default::default());
         assert!(say("x", true).1.contains("no network"));
-        assert!(say("1.0.0", true).1.starts_with("Up to date"));
+        // the newest release may be older than this program: then that is all there is to say
+        assert_eq!(say("1.0.0", true).1, format!("This version, {}, is newer than the latest release.", sys::VERSION));
+        assert_eq!(say(sys::VERSION, true).1, format!("Up to date: the latest release is {}.", sys::VERSION));
     }
     #[test]
     fn the_about_card_says_what_an_update_does() {
@@ -4291,6 +4608,824 @@ mod tests {
             p.frame(vec![]);
             let right = p.nodes.iter().find(|n| n.0.starts_with("Fan -")).unwrap().1.right();
             assert!(right > w - 40.0, "{w}: {right}");
+        }
+    }
+    /// the Overview as it opens, with the readings of a PC with three fans and a pump
+    const THREE: &str = r#"{"version":1,"at":"2026-01-05T08:00:00","headers":[{"name":"CPU Fan","role":"radiator","rpm":1500,"pct":80,"mode":"software","source":["cpu"],"sourceTemp":82,"curve":[[40,26],[88,100]],"curvePct":80,"trimPct":0},{"name":"System Fan #1","role":"case","rpm":900,"pct":40,"mode":"software","source":["gpu"],"sourceTemp":55,"curve":[[35,35],[75,100]]},{"name":"System Fan #2","role":"case","rpm":700,"mode":"default","source":["gpu"]},{"name":"Empty one","role":"empty"},{"name":"System Fan #4 / Pump","role":"pump","rpm":3100,"mode":"readonly"}],"cpuPowerW":88,"temps":[{"key":"cpu","name":"CPU","value":82},{"key":"gpu","name":"GPU","value":55}],"health":[]}"#;
+    fn over(name: &str, files: &[(&str, &str)]) -> Page {
+        let mut p = Page::new(name, CFG, files);
+        p.app.show.main = Main::Overview;
+        p.app.remember();
+        p.frame(vec![]);
+        p.frame(vec![]);
+        p
+    }
+    #[test]
+    fn the_window_opens_on_the_overview_with_every_fan_and_no_guess() {
+        let d = std::env::temp_dir().join(format!("fancurve-first-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("fan-curve.json"), CFG).unwrap();
+        let a = App::new(d.join("fan-curve.json"), Startup::test_key(r"Software\FanCurveAppTest\unit").unwrap(), true, Some(true));
+        assert!(a.show.main == Main::Overview && a.show.theme == 0 && !a.open);
+        let _ = std::fs::remove_dir_all(&d);
+        let p = over("over", &[("fan-status.json", THREE)]);
+        for t in ["CPU Fan, 80%, 1500 rpm", "System Fan #1, 40%, 900 rpm", "System Fan #2, 700, rpm, set by the board", "CPU power 88 W", "Pump, only read 3100 rpm", "Temperatures: CPU 82.0 °C, hot, GPU 55.0 °C, cool"] {
+            assert!(p.has(t), "{t}: {:?}", texts(&p));
+        }
+        assert!(!p.has("Empty one") && p.app.show.shot.fans.len() == 3);
+        // nothing is read: said, no number made up, nothing moves
+        let p = over("over-none", &[]);
+        assert!(p.has("Fan, -, no reading") && p.has("Temperatures: CPU no reading") && p.has("Fan control is off. No readings yet."), "{:?}", texts(&p));
+        assert!(!p.app.moves());
+        // a laptop: one fan, by its real speed
+        let auto = format!(r#"{{"at":"{}","fans":[{{"name":"fan","mode":"razer"}}],"now":{{"cpu":60,"avg":60,"rpm":2500,"measured":true}}}}"#, win::now().iso());
+        let p = over("over-lap", &[("fan-auto.json", &auto)]);
+        assert!(p.has("Fan, 50%, 2500 rpm") && p.app.show.shot.fans.len() == 1 && p.app.moves(), "{:?}", texts(&p));
+        // two rows of the fan task are two fans; the second one gives no speed
+        let auto = auto.replace(r#""mode":"razer"}]"#, r#""mode":"razer"},{"name":"GPU fan","mode":"razer"}]"#);
+        let p = over("over-lap2", &[("fan-auto.json", &auto)]);
+        assert!(p.has("Fan, 50%, 2500 rpm") && p.has("GPU fan, -, no reading"), "{:?}", texts(&p));
+    }
+    #[test]
+    fn a_theme_is_one_press_away_and_kept() {
+        let mut p = over("theme", &[("fan-status.json", THREE)]);
+        for (i, t) in scene::THEMES.iter().enumerate().rev() {
+            p.app.show.picker = false;
+            p.frame(vec![]);
+            p.click("Theme");
+            assert_eq!(p.app.show.pics.len(), 1 + scene::THEMES.len(), "a live preview of each");
+            let turn = p.app.show.motion.orbit;
+            p.click(&format!("Theme {}. {}", t.name, t.says));
+            assert_eq!((p.app.show.theme, scene::read_theme(&p.app.cfg)), (i, i));
+            assert!(p.app.show.motion.orbit >= turn, "nothing starts again");
+            assert!(p.has("CPU Fan, 80%, 1500 rpm"), "{}: {:?}", t.name, texts(&p));
+        }
+        // in Settings too
+        p.click("Close");
+        p.click("Settings");
+        let t = &scene::THEMES[4];
+        p.click(&format!("Theme {}. {}", t.name, t.says));
+        assert_eq!(scene::read_theme(&p.app.cfg), 4);
+        p.click("Back");
+        assert_eq!(p.app.show.theme, 4);
+    }
+    #[test]
+    fn the_overview_has_the_controls_of_every_day() {
+        for i in 0..scene::THEMES.len() {
+            let mut p = over(&format!("controls{i}"), &[("fan-status.json", THREE)]);
+            p.app.show.theme = i;
+            p.frame(vec![]);
+            p.frame(vec![]);
+            p.click("Profile Quiet");
+            assert_eq!(p.ctl().pin.as_deref(), Some("Quiet"));
+            p.click("Profile Auto");
+            assert_eq!(p.ctl().pin, None);
+            p.click("Adjust on the fly (learn from the thermal log)");
+            assert!(!p.ctl().learning);
+            p.click("Keep CPU under, degrees: less");
+            p.app.target.as_mut().unwrap().2 = 0;
+            p.frame(vec![]);
+            assert_eq!(p.cfg().get("profiles").get("Balanced").get("cpuTargetC").num(), Some(74.0));
+            // a fan opens its details, and they close
+            p.click("CPU Fan, 80%, 1500 rpm. Press for its details");
+            assert!(p.app.show.drawer == Some(scene::Hit::Fan(0)) && p.has("Its curve asks for: 80%"), "{:?}", texts(&p));
+            p.click("Close");
+            assert_eq!(p.app.show.drawer, None);
+            p.app.show.drawer = Some(scene::Hit::Temps);
+            p.frame(vec![]);
+            p.frame(vec![]);
+            assert!(p.has("GPU (fan source): 55.0 °C, cool"), "{:?}", texts(&p));
+            p.click("Close");
+            p.click("All details");
+            p.frame(vec![]);
+            assert!(p.app.show.main == Main::Details && p.has("Fan curves") && p.has("System Fan #4 / Pump"));
+        }
+    }
+    #[test]
+    fn every_profile_button_has_room_for_its_name() {
+        let own = CFG.replacen('{', r#"{"profiles":{"Night":{"cpuTargetC":72},"Movie time":{"cpuTargetC":72},"Work":{"cpuTargetC":72}},"#, 1);
+        for (n, cfg) in [(5, CFG), (8, &own)] {
+            let mut p = Page::new(&format!("names{n}"), cfg, &[("fan-status.json", THREE)]);
+            p.app.show.main = Main::Overview;
+            for w in [340.0, 480.0, 700.0, 900.0, 1000.0, 1100.0, 1180.0, 1400.0, 2000.0] {
+                for i in 0..scene::THEMES.len() {
+                    (p.w, p.app.show.theme) = (w, i);
+                    p.frame(vec![]);
+                    p.frame(vec![]);
+                    let b: Vec<_> = p.nodes.iter().filter(|n| n.0.starts_with("Profile ")).collect();
+                    assert_eq!(b.len(), n, "{w}, theme {i}");
+                    for (k, a) in b.iter().enumerate() {
+                        assert!(a.1.height() > 30.0, "{w}, theme {i}: {} is {} high", a.0, a.1.height());
+                        // nothing else that can be pressed or read lies on it
+                        for o in p.nodes.iter().filter(|o| o.0 != a.0 && ["Profile ", "Keep CPU", "Adjust", "Cooling", "Last 8", "Learned", "Fan curves", "CPU power", "Pump"].iter().any(|t| o.0.starts_with(t))) {
+                            assert!(!o.1.shrink(1.0).intersects(a.1.shrink(1.0)), "{w}, theme {i}, {k}: {} on {}", o.0, a.0);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    #[test]
+    fn the_limit_line_is_dragged_and_saved_once() {
+        for i in [1, 2] {
+            let mut p = over(&format!("drag{i}"), &[("fan-status.json", THREE)]);
+            p.app.show.theme = i;
+            p.w = 1180.0;
+            p.frame(vec![]);
+            p.frame(vec![]);
+            let was = std::fs::read_to_string(&p.app.cfg).unwrap();
+            // the scale is what the picture itself says; the line runs on below the fans
+            let hits = p.app.compose(&p.ctx, 0).1;
+            let (x46, deg, y) = hits.iter().find_map(|(h, r)| if let scene::Hit::Limit(x, d) = h { Some((*x, *d, r.bottom() - 60.0)) } else { None }).unwrap();
+            let at = |t: f32| pos2(x46 + (t - 46.0) * deg, y);
+            let e = |q, pressed| Event::PointerButton { pos: q, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+            p.frame(vec![Event::PointerMoved(at(75.0))]);
+            p.frame(vec![e(at(75.0), true)]);
+            for t in [73.0, 70.0, 66.0] {
+                p.frame(vec![Event::PointerMoved(at(t))]);
+            }
+            p.frame(vec![e(at(66.0), false)]);
+            p.frame(vec![]);
+            assert_eq!(p.app.target.as_ref().map(|t| t.1), Some(66.0), "{i}");
+            assert_eq!(std::fs::read_to_string(&p.app.cfg).unwrap(), was, "not while it is dragged");
+            p.app.target.as_mut().unwrap().2 = 0;
+            p.frame(vec![]);
+            assert_eq!(p.cfg().get("profiles").get("Balanced").get("cpuTargetC").num(), Some(66.0));
+        }
+    }
+    #[test]
+    fn every_theme_draws_at_every_width_with_one_to_eight_fans() {
+        for n in [1, 2, 3, 8] {
+            for w in [340.0, 480.0, 700.0, 899.0, 900.0, 1180.0, 2000.0] {
+                let s = J::parse(THREE).unwrap();
+                let mut s2 = s.clone();
+                let one = s.get("headers").arr()[0].clone();
+                s2.set("headers", J::Arr((0..n).map(|i| { let mut h = one.clone(); h.set("name", format!("System Fan #{i}").into()); h }).collect()));
+                let mut p = over(&format!("draw{n}-{w}"), &[("fan-status.json", &s2.compact())]);
+                for i in 0..scene::THEMES.len() {
+                    p.app.show.theme = i;
+                    for _ in 0..2 {
+                        let r = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(w, 820.0))), ..Default::default() };
+                        let app = &mut p.app;
+                        let o = p.ctx.run_ui(r, |ui| app.ui(ui));
+                        for (_, n) in o.platform_output.accesskit_update.iter().flat_map(|u| &u.nodes) {
+                            let x = n.bounds().map(|b| b.x1).unwrap_or(0.0);
+                            if let Some(t) = n.label().or(n.value()) {
+                                assert!(x <= w as f64 + 0.5, "{w}, theme {i}: {t} ends at {x}");
+                            }
+                        }
+                    }
+                    assert!(!p.app.show.lists[0].items.is_empty());
+                    assert_eq!(p.app.show.shot.fans.len(), n);
+                }
+            }
+        }
+    }
+    /// what the fan task of a PC with these temperatures and fans reports now
+    fn report(p: &mut Page, cpu: Option<f64>, gpu: Option<f64>, pct: f64, names: &[String]) {
+        let v = |t: Option<f64>| t.map_or("null".into(), |t| t.to_string());
+        let rpm = pct * 20.0;
+        let hs: Vec<String> = names.iter().map(|n| format!(r#"{{"name":"{n}","role":"case","rpm":{rpm},"pct":{pct},"mode":"software","source":["cpu"],"sourceTemp":{},"curve":[[40,26],[88,100]]}}"#, v(cpu.or(gpu)))).collect();
+        let s = format!(r#"{{"version":1,"at":"{}","headers":[{}],"cpuPowerW":{},"temps":[{{"key":"cpu","name":"CPU","value":{}}},{{"key":"gpu","name":"GPU","value":{}}}],"health":[]}}"#, win::now().iso(), hs.join(","), pct + 20.0, v(cpu), v(gpu));
+        std::fs::write(p.app.cfg.with_file_name("fan-status.json"), s).unwrap();
+        p.app.live = Live::read(&p.app.cfg);
+    }
+    /// the same, and as much of the past as the pictures look back
+    fn readings(p: &mut Page, cpu: Option<f64>, gpu: Option<f64>, pct: f64, names: &[String]) {
+        report(p, cpu, gpu, pct, names);
+        let rpm = pct * 20.0;
+        let t = |t: Option<f64>| t.map_or(String::new(), |t| t.to_string());
+        let fans = names.iter().map(|n| format!("{n}={pct}%/{rpm}rpm/50C/+0")).collect::<Vec<_>>().join("; ");
+        // only the last 5 minutes: the rest was never read
+        let log: String = (1..30).rev().map(|i| format!("{},Balanced,0,{},{},60,10,\"{fans}\",4000,4500\n", win::now().plus(-10.0 * i as f64).log(), t(cpu), t(gpu))).collect();
+        std::fs::write(p.app.cfg.with_file_name("thermal-log.csv"), log).unwrap();
+        p.app.live = Live::read(&p.app.cfg);
+        (p.app.show.hist, p.app.show.motion) = Default::default();
+        p.app.remember();
+    }
+    /// the big picture in a window of this size: (where its texts stand, the pixels under them, their width)
+    fn stage(p: &mut Page, w: f32, h: f32, ppp: f32, at: f64) -> (Vec<[i32; 4]>, Vec<u32>, i32) {
+        p.app.show.clock = Some(at);
+        let i = || {
+            let mut i = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(w, h))), ..Default::default() };
+            i.viewports.entry(ViewportId::ROOT).or_default().native_pixels_per_point = Some(ppp);
+            i
+        };
+        for _ in 0..2 {
+            let app = &mut p.app;
+            app.read_at = win::awake_ms();
+            p.ctx.run_ui(i(), |ui| app.ui(ui)).textures_delta.clear();
+        }
+        let ctx = p.ctx.clone();
+        p.app.show.clock = Some(at + 0.7);
+        p.app.frame(&ctx);
+        let l = p.app.show.lists.remove(0);
+        let (t, l) = (l.texts(), l.without_texts());
+        let (pw, ph) = ((w * ppp) as i32, (h * ppp) as i32);
+        let mut buf = vec![0; (pw * ph) as usize];
+        picture::Brush::default().draw(&Raster::default(), &mut buf, pw, &[picture::Part::Live(0)], &[l], scene::PAGE, &[picture::Spot::all([0, 0, pw, ph])]);
+        (t.into_iter().filter(|t| t[2] <= pw && t[3] <= ph).collect(), buf, pw)
+    }
+    /// texts something runs through: what lies under one has to be of one colour
+    fn unclear(t: &[[i32; 4]], buf: &[u32], w: i32) -> Vec<[i32; 4]> {
+        t.iter().copied().filter(|t| {
+            let (mut lo, mut hi) = ([255u32; 3], [0u32; 3]);
+            for y in t[1] + 1..t[3] - 1 {
+                for x in t[0]..t[2] {
+                    for (k, m) in [16, 8, 0].into_iter().enumerate() {
+                        let v = buf[(y * w + x) as usize] >> m & 255;
+                        (lo[k], hi[k]) = (lo[k].min(v), hi[k].max(v));
+                    }
+                }
+            }
+            (0..3).any(|k| hi[k] > lo[k] + 24)
+        }).collect()
+    }
+    fn on_each_other(t: &[[i32; 4]]) -> Vec<([i32; 4], [i32; 4])> {
+        let s = |t: [i32; 4]| [t[0] + 1, t[1] + 2, t[2] - 1, t[3] - 2];
+        (0..t.len()).flat_map(|i| (0..i).map(move |j| (t[j], t[i]))).filter(|(a, b)| super::super::visible::cut(s(*a), s(*b)).is_some()).collect()
+    }
+    #[test]
+    fn words_and_numbers_stay_where_they_are_while_all_moves() {
+        let mut p = over("steady", &[]);
+        let ctx = p.ctx.clone();
+        for theme in 0..scene::THEMES.len() {
+            p.app.show.theme = theme;
+            for (w, h, ppp) in [(1180.0, 820.0, 1.25), (1180.0, 820.0, 1.0), (640.0, 1300.0, 1.5)] {
+                // the speeds and temperatures change with every reading, their digits too
+                let mut was: Option<Vec<[i32; 4]>> = None;
+                for (k, (cpu, gpu, pct)) in [(58.0, 51.0, 45.0), (59.0, 49.0, 52.0), (57.0, 52.0, 48.0)].into_iter().enumerate() {
+                    readings(&mut p, Some(cpu), Some(gpu), pct, &fan_list(3, "Fan"));
+                    let at = 100.0 * k as f64;
+                    stage(&mut p, w, h, ppp, at);
+                    for j in 0..40 {
+                        p.app.show.clock = Some(at + 1.0 + j as f64 / 30.0);
+                        p.app.frame(&ctx);
+                        // the numbers that ride beside the fans of Orbit are no words
+                        let t: Vec<_> = p.app.show.lists[0].still_texts();
+                        assert!(t.len() > 4);
+                        for a in was.iter().flatten() {
+                            // one that is there again stands where it stood; its foot and the side it is held at stay
+                            if let Some(b) = t.iter().find(|b| (b[1] - a[1]).abs() < 4 && (b[0] - a[0]).abs() < 4 && (b[2] - a[2]).abs() < 4) {
+                                // one digit begins a little further left than another within its own width
+                                let free = 1 + (a[3] - a[1]) / 20;
+                                assert!((b[3] - a[3]).abs() < free && ((b[0] - a[0]).abs() <= free || (b[2] - a[2]).abs() <= free || (b[0] + b[2] - a[0] - a[2]).abs() <= 2), "theme {theme}, {w} at {ppp}: {a:?} went to {b:?}");
+                            }
+                        }
+                        was = Some(t);
+                    }
+                }
+            }
+        }
+        // every digit is as wide as the others, and so is the space that stands for one
+        p.frame(vec![]);
+        let c = scene::Canvas::new(&ctx, Rect::from_min_size(Pos2::ZERO, vec2(340.0, 420.0)), [0, 0, 340, 420], 340.0, false, picture::List::default());
+        for (size, bold) in [(12.0, false), (13.0, false), (14.0, true), (17.0, true), (30.0, true), (56.0, true), (112.0, true)] {
+            let one = c.wide("0000", size, bold);
+            for d in ["1111", "2222", "3333", "4444", "5555", "6666", "7777", "8888", "9999", "\u{2007}\u{2007}\u{2007}\u{2007}"] {
+                assert!((c.wide(d, size, bold) - one).abs() < 0.6, "{d:?} at {size}: {} and {one}", c.wide(d, size, bold));
+            }
+        }
+    }
+    fn fan_list(n: usize, name: &str) -> Vec<String> {
+        (1..=n).map(|i| format!("{name} #{i}")).collect()
+    }
+    #[test]
+    fn words_stand_on_clear_ground_in_every_state() {
+        let mut p = over("clear", &[]);
+        let mut bad: Vec<String> = vec![];
+        for theme in 0..scene::THEMES.len() {
+            p.app.show.theme = theme;
+            for (w, h, ppp, n) in [(340.0, 1500.0, 1.0, 2), (340.0, 1500.0, 1.5, 3), (640.0, 1300.0, 1.25, 3), (900.0, 640.0, 1.5, 3), (1180.0, 820.0, 1.0, 3), (1180.0, 820.0, 1.25, 1), (1180.0, 820.0, 1.25, 8), (1900.0, 1000.0, 1.0, 3)] {
+                for (cpu, gpu, pct) in [(Some(24.0), Some(22.0), 20.0), (Some(31.0), Some(38.0), 30.0), (Some(44.0), None, 60.0), (Some(46.0), Some(44.0), 100.0), (Some(55.0), Some(50.0), 50.0), (Some(88.0), Some(60.0), 90.0), (Some(100.0), Some(97.0), 100.0), (None, Some(48.0), 40.0), (Some(60.0), Some(90.0), 80.0), (None, None, 30.0)] {
+                    readings(&mut p, cpu, gpu, pct, &fan_list(n, "System Fan"));
+                    let (t, buf, pw) = stage(&mut p, w, h, ppp, 5.0 + pct / 7.0);
+                    assert!(t.len() > 4, "{} texts", t.len());
+                    let who = format!("theme {theme}, {w} x {h} at {ppp}, {n} fans, CPU {cpu:?} GPU {gpu:?} {pct}%");
+                    bad.extend(unclear(&t, &buf, pw).iter().map(|t| format!("{who}: something runs through the text at {t:?}")));
+                    bad.extend(on_each_other(&t).iter().map(|t| format!("{who}: texts on each other {t:?}")));
+                }
+            }
+        }
+        assert!(bad.is_empty(), "{} places:\n{}", bad.len(), bad.iter().step_by(bad.len() / 40 + 1).cloned().collect::<Vec<_>>().join("\n"));
+    }
+    #[test]
+    fn forty_fans_in_rows_never_write_over_each_other() {
+        let mut p = over("forty", &[]);
+        let mut bad = vec![];
+        for theme in 0..3 {
+            p.app.show.theme = theme;
+            for n in [8, 16, 24, 40] {
+                for (w, h, ppp) in [(340.0, 420.0, 1.5), (480.0, 820.0, 1.0), (640.0, 820.0, 1.25), (1180.0, 820.0, 1.25)] {
+                    readings(&mut p, Some(60.0), Some(50.0), 45.0, &fan_list(n, "System Fan"));
+                    let (t, ..) = stage(&mut p, w, h, ppp, 5.0);
+                    bad.extend(on_each_other(&t).iter().map(|t| format!("theme {theme}, {n} fans, {w} x {h} at {ppp}: {t:?}")));
+                }
+            }
+        }
+        assert!(bad.is_empty(), "{} places:\n{}", bad.len(), bad.iter().step_by(bad.len() / 20 + 1).cloned().collect::<Vec<_>>().join("\n"));
+    }
+    #[test]
+    fn many_fans_in_orbit_never_write_over_each_other() {
+        let mut p = over("many", &[]);
+        p.app.show.theme = 4;
+        let mut bad = vec![];
+        for n in [2, 3, 6, 8, 12, 16] {
+            for name in ["Fan", "System Fan with a rather long name"] {
+                for (w, h, ppp) in [(340.0, 420.0, 1.5), (340.0, 1700.0, 1.5), (900.0, 640.0, 1.0), (1180.0, 820.0, 1.25)] {
+                    let names = fan_list(n, name);
+                    readings(&mut p, Some(60.0), Some(50.0), 45.0, &names);
+                    for k in 0..12 {
+                        p.app.show.motion.orbit = k as f32 * 0.37;
+                        let (t, ..) = stage(&mut p, w, h, ppp, 2.0 * k as f64);
+                        bad.extend(on_each_other(&t).iter().map(|t| format!("{n} x {name}, {w} at {ppp}, turn {k}: {t:?}")));
+                    }
+                    (p.w, p.h) = (w, 2400.0);
+                    p.frame(vec![]);
+                    p.frame(vec![]);
+                    for f in &names {
+                        assert!(p.has(&format!("{f}, 45%, 900 rpm")), "{f} of {n} at {w}: {:?}", texts(&p));
+                    }
+                }
+            }
+        }
+        assert!(bad.is_empty(), "{} places:\n{}", bad.len(), bad.iter().take(30).cloned().collect::<Vec<_>>().join("\n"));
+    }
+    #[test]
+    fn a_fan_whose_speed_is_only_set_stands_still_and_looks_it() {
+        let auto = |m: &str| format!(r#"{{"at":"{}","fans":[{{"name":"fan","mode":"razer","rpm":3000}}],"now":{{"cpu":60,"avg":60,"rpm":3000{m}}}}}"#, win::now().iso());
+        let mut look = vec![];
+        for (k, m) in [r#","measured":false"#, r#","measured":true"#].into_iter().enumerate() {
+            let mut p = over(&format!("set-only{k}"), &[("fan-auto.json", &auto(m))]);
+            for i in 0..scene::THEMES.len() {
+                (p.app.show.theme, p.w) = (i, 1180.0);
+                p.frame(vec![]);
+                p.frame(vec![]);
+                assert_eq!(p.has("Fan, 60%, 3000 rpm set, not read"), k == 0, "{:?}", texts(&p));
+                let ctx = p.ctx.clone();
+                p.app.show.clock = Some(100.0 * (i + 1) as f64);
+                p.app.frame(&ctx);
+                let at = |p: &Page| { let t = &p.app.show.motion.fans[0]; (t.ang, t.flow, t.way, t.dent, p.app.show.motion.orbit) };
+                let was = at(&p);
+                for j in 1..6 {
+                    p.app.show.clock = Some(100.0 * (i + 1) as f64 + j as f64 * 0.1);
+                    p.app.frame(&ctx);
+                }
+                assert_eq!(at(&p) == was, k == 0, "theme {i}, {m}: {was:?} {:?}", at(&p));
+                assert_eq!(p.app.moves(), k != 0, "theme {i}: pictures asked for");
+                let (_, buf, w) = stage(&mut p, 1180.0, 820.0, 1.0, 0.0);
+                look.push((buf, w));
+            }
+            // another speed is set: nothing glides either
+            if k == 0 {
+                let f = p.app.cfg.with_file_name("fan-auto.json");
+                std::fs::write(&f, auto(m).replace("3000", "4500")).unwrap();
+                p.app.live = Live::read(&p.app.cfg);
+                p.app.show.clock = Some(5000.0);
+                p.frame(vec![]);
+                p.app.show.clock = Some(5000.1);
+                p.frame(vec![]);
+                assert!(p.has("Fan, 90%, 4500 rpm set, not read") && !p.app.moves());
+            }
+        }
+        // grey instead of blue: far less blue in the still picture
+        let blue = |b: &[u32]| b.iter().filter(|p| (*p & 255) > (*p >> 16 & 255) + 40).count();
+        for i in 0..scene::THEMES.len() {
+            if i != 4 {
+                assert!(blue(&look[i].0) * 3 < blue(&look[i + 6].0), "theme {i}: {} {}", blue(&look[i].0), blue(&look[i + 6].0));
+            }
+            assert!(look[i].0 != look[i + 6].0);
+        }
+    }
+    #[test]
+    fn set_not_read_is_never_cut_short() {
+        let auto = format!(r#"{{"at":"{}","fans":[{{"name":"fan","mode":"razer","rpm":3000}}],"now":{{"cpu":60,"avg":60,"rpm":3000,"measured":false}}}}"#, win::now().iso());
+        let mut p = over("set-words", &[("fan-auto.json", &auto)]);
+        for i in 0..scene::THEMES.len() {
+            p.app.show.theme = i;
+            for (w, h, ppp) in [(340.0, 420.0, 1.5), (340.0, 1500.0, 1.0), (640.0, 1300.0, 1.25), (900.0, 640.0, 1.5), (1180.0, 820.0, 1.25)] {
+                scene::CUT.with(|c| c.borrow_mut().clear());
+                let (t, buf, pw) = stage(&mut p, w, h, ppp, 0.0);
+                let cut = scene::CUT.with(|c| c.take());
+                assert!(!cut.iter().any(|t| t.contains("set") || t.contains("read")), "theme {i}, {w} at {ppp}: {cut:?}");
+                assert!(h < 500.0 || (unclear(&t, &buf, pw).is_empty() && on_each_other(&t).is_empty()), "theme {i}, {w} at {ppp}: {:?} {:?}", unclear(&t, &buf, pw), on_each_other(&t));
+            }
+        }
+    }
+    #[test]
+    fn the_middle_of_orbit_keeps_clear_of_its_ring() {
+        let mut p = over("middle", &[]);
+        p.app.show.theme = 4;
+        let mut bad = vec![];
+        for (w, h, ppp) in [(340.0, 420.0, 1.5), (340.0, 420.0, 1.0), (400.0, 420.0, 1.25), (640.0, 480.0, 1.5), (900.0, 640.0, 1.5), (1180.0, 820.0, 1.0)] {
+            for (cpu, gpu) in [(Some(62.0), Some(90.0)), (Some(92.0), Some(90.0)), (Some(100.0), Some(100.0)), (Some(92.0), None), (None, Some(90.0)), (None, None)] {
+                readings(&mut p, cpu, gpu, 60.0, &fan_list(3, "Fan"));
+                // the whole ring, also what is below the edge of the smallest window
+                stage(&mut p, w, h, ppp, 3.0);
+                let who = format!("{w} x {h} at {ppp}, CPU {cpu:?} GPU {gpu:?}");
+                p.app.show.pics[0].clip = [0, 0, 4000, 4000];
+                let (l, hits) = p.app.compose(&p.ctx, 0);
+                let ring = hits.iter().find(|h| h.0 == scene::Hit::Temps).unwrap().1;
+                let (o, r) = (ring.center() * ppp, ring.width() / 2.0 * ppp * 0.9675);
+                let words: Vec<_> = l.texts().into_iter().filter(|t| (o.x - (t[0] + t[2]) as f32 / 2.0).hypot(o.y - (t[1] + t[3]) as f32 / 2.0) < r).collect();
+                assert!(words.len() == 3, "{who}: {} lines", words.len());
+                for t in &words {
+                    // the letters stand on their foot line: free space above and below them is part of the box
+                    let (dx, high) = ((o.x - t[0] as f32).max(t[2] as f32 - o.x), (t[3] - t[1]) as f32);
+                    let dy = (o.y - (t[1] as f32 + high * 0.24)).max(t[3] as f32 - high * 0.22 - o.y);
+                    if dx.hypot(dy) > r {
+                        bad.push(format!("{who}: {t:?} is {:.1} from the middle, the ring {r:.1}", dx.hypot(dy)));
+                    }
+                }
+                bad.extend(on_each_other(&words).iter().filter(|(a, b)| a[3].min(b[3]) - a[1].max(b[1]) > (a[3] - a[1]).min(b[3] - b[1]) / 2).map(|t| format!("{who}: on each other {t:?}")));
+            }
+        }
+        assert!(bad.is_empty(), "{} places:\n{}", bad.len(), bad.join("\n"));
+    }
+    /// two fans of one name, both learned, and one of the longest name
+    fn learnt(name: &str) -> String {
+        let f = |t: f64| format!(r#"{{"name":"{name}","role":"case","rpm":900,"pct":45,"mode":"software","source":["cpu"],"sourceTemp":60,"curve":[[40,26],[88,100]],"curvePct":45,"trimPct":{t}}}"#);
+        format!(r#"{{"version":1,"at":"{}","headers":[{},{}],"cpuPowerW":60,"temps":[{{"key":"cpu","name":"CPU","value":60}}],"health":[]}}"#, win::now().iso(), f(1.0), f(3.0))
+    }
+    /// every text of the page: (as it is seen, is it cut by egui)
+    fn seen_words(p: &mut Page, w: f32, h: f32) -> Vec<(String, bool)> {
+        fn all(s: &Shape, o: &mut Vec<(String, bool)>) {
+            match s {
+                Shape::Vec(v) => v.iter().for_each(|s| all(s, o)),
+                Shape::Text(t) => o.push((t.galley.job.text.clone(), t.galley.elided)),
+                _ => {}
+            }
+        }
+        let mut v = vec![];
+        for _ in 0..2 {
+            p.app.read_at = win::awake_ms();
+            let (app, i) = (&mut p.app, RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(w, h))), ..Default::default() });
+            let mut o = p.ctx.run_ui(i, |ui| app.ui(ui));
+            o.textures_delta.clear();
+            v.clear();
+            o.shapes.iter().for_each(|s| all(&s.shape, &mut v));
+        }
+        v
+    }
+    #[test]
+    fn two_fans_of_one_name_have_one_learned_value() {
+        let mut p = over("learnt-two", &[("fan-status.json", &learnt("CPU Fan"))]);
+        let v = seen_words(&mut p, 1180.0, 820.0);
+        for t in ["CPU Fan +3% learned", "CPU Fan +3%"] {
+            assert!(v.contains(&(t.into(), false)), "{t}: {v:?}");
+        }
+        assert!(!v.iter().any(|t| t.0.contains("+1%")), "{v:?}");
+        // the tile opens the fan it speaks of
+        p.click("Learned: CPU Fan +3%");
+        assert!(p.app.show.drawer == Some(scene::Hit::Fan(1)) && p.has("Learned on top: +3%"), "{:?}", texts(&p));
+        // off is off in both
+        p.app.show.drawer = None;
+        p.app.live.ctl.learning = false;
+        let v = seen_words(&mut p, 1180.0, 820.0);
+        assert!(v.iter().any(|t| t.0 == "off") && v.iter().any(|t| t.0.starts_with("Off, ")), "{v:?}");
+    }
+    #[test]
+    fn a_very_long_name_ends_where_its_place_ends() {
+        let long = "Radiator push pull fans at the front behind the dust filter ".repeat(8);
+        for name in [long.trim().to_string(), long.replace(' ', ""), format!("{}#12", "W".repeat(3000))] {
+            let mut p = over("learnt-long", &[("fan-status.json", &learnt(&name))]);
+            for theme in 0..scene::THEMES.len() {
+                p.app.show.theme = theme;
+                for w in [340.0, 480.0, 640.0, 900.0, 1180.0] {
+                    let v = seen_words(&mut p, w, 2400.0);
+                    let who = format!("theme {theme}, {w}, {} letters", name.len());
+                    // the value is never what is cut, in no theme and at no width
+                    assert!(v.iter().any(|t| t.0.contains('…') && t.0.ends_with(" +3% learned") && !t.1), "{who}: {:?}", v.iter().filter(|t| t.0.contains("learned")).collect::<Vec<_>>());
+                    assert!(!v.iter().any(|t| t.1 && (t.0.ends_with('%') || t.0.contains("learned"))), "{who}");
+                }
+                if name.len() > 1000 {
+                    continue;
+                }
+                for (w, h, ppp) in [(340.0, 1500.0, 1.5), (640.0, 1300.0, 1.25), (900.0, 640.0, 1.0), (1180.0, 820.0, 1.0)] {
+                    for n in [1, 3, 8] {
+                        readings(&mut p, Some(60.0), Some(50.0), 45.0, &vec![name.clone(); n]);
+                        let (t, buf, pw) = stage(&mut p, w, h, ppp, 3.0);
+                        let who = format!("theme {theme}, {w} at {ppp}, {n} fans");
+                        assert!(t.iter().all(|t| t[0] >= 0), "{who}: over the left edge");
+                        assert!(unclear(&t, &buf, pw).is_empty() && on_each_other(&t).is_empty(), "{who}: {:?} {:?}", unclear(&t, &buf, pw), on_each_other(&t));
+                    }
+                }
+                std::fs::write(p.app.cfg.with_file_name("fan-status.json"), learnt(&name)).unwrap();
+                p.app.live = Live::read(&p.app.cfg);
+                p.app.remember();
+            }
+        }
+    }
+    #[test]
+    fn a_name_that_is_cut_keeps_its_number() {
+        let mut p = over("cut", &[]);
+        p.frame(vec![]);
+        let c = scene::Canvas::new(&p.ctx, Rect::from_min_size(Pos2::ZERO, vec2(340.0, 420.0)), [0, 0, 340, 420], 340.0, false, picture::List::default());
+        let two = ["System Fan #1", "System Fan #2"].map(|n| c.cut_to(n, 66.0, 13.0, false));
+        assert!(two[0] != two[1] && two[0].starts_with("Sys") && two[0].ends_with("…#1"), "{two:?}");
+        assert!(c.cut_to("Radiator at the front", 66.0, 13.0, false).ends_with("…"));
+    }
+    #[test]
+    fn the_headline_speaks_for_the_part_furthest_over_its_limit() {
+        let mut p = over("headline", &[]);
+        let gpu = |g: f64| format!(r#"{{"cpuTargetC":70,"gpuTargetC":{g}}}"#);
+        let set = |p: &Page, b: &str| std::fs::write(&p.app.cfg, CFG.replacen('{', &format!(r#"{{"profiles":{{"Balanced":{b}}},"#), 1)).unwrap();
+        set(&p, &gpu(75.0));
+        let say = |p: &mut Page, cpu: Option<f64>, g: Option<f64>| {
+            readings(p, cpu, g, 50.0, &fan_list(3, "Fan"));
+            p.frame(vec![]);
+            p.frame(vec![]);
+            let r = p.nodes.iter().find(|n| n.0.contains("limit.") || n.0.starts_with("No CPU reading")).map(|n| n.0.clone());
+            r.unwrap_or_else(|| panic!("{:?}", texts(p)))
+        };
+        assert_eq!(say(&mut p, Some(55.0), Some(90.0)), "Too hot. GPU 15 °C over its limit.");
+        assert_eq!(say(&mut p, Some(82.0), Some(80.0)), "Too hot. 12 °C over your limit.");
+        assert_eq!(say(&mut p, Some(72.0), Some(90.0)), "Too hot. GPU 15 °C over its limit.");
+        assert_eq!(say(&mut p, None, Some(90.0)), "Too hot. GPU 15 °C over its limit.");
+        assert_eq!(say(&mut p, Some(55.0), Some(70.0)), "Calm. 15 °C under your limit.");
+        assert_eq!(say(&mut p, Some(55.0), Some(75.4)), "Holding steady. 15 °C under your limit.", "at its limit, not over it");
+        // a little over is not calm either
+        assert_eq!(say(&mut p, Some(50.0), Some(77.0)), "Holding steady. GPU 2 °C over its limit.");
+        assert!(say(&mut p, None, Some(60.0)).starts_with("No CPU reading"));
+        // no limit of its own: never over one
+        set(&p, r#"{"cpuTargetC":70}"#);
+        assert_eq!(say(&mut p, Some(55.0), Some(90.0)).split(". ").last(), Some("15 °C under your limit."));
+    }
+    #[test]
+    fn heat_against_air_marks_the_gpu_over_its_own_limit() {
+        let mut p = over("air-gpu", &[]);
+        p.app.show.theme = 3;
+        let amber = |b: &[u32]| b.iter().filter(|p| **p == 0xF5BB55).count();
+        let mut go = |own: &str, g: f64| {
+            std::fs::write(&p.app.cfg, CFG.replacen('{', &format!(r#"{{"profiles":{{"Balanced":{{"cpuTargetC":70{own}}}}},"#), 1)).unwrap();
+            readings(&mut p, Some(55.0), Some(g), 50.0, &fan_list(3, "Fan"));
+            let (t, buf, _) = stage(&mut p, 1180.0, 820.0, 1.0, 3.0);
+            (t.len(), amber(&buf))
+        };
+        let (calm, over, none) = (go(r#","gpuTargetC":75"#, 60.0), go(r#","gpuTargetC":75"#, 90.0), go("", 90.0));
+        assert_eq!((calm.1, none.1), (0, 0), "nothing over, or no limit: no amber");
+        assert!(over.1 > 200 && over.0 == calm.0 + 1, "its line and the words of its limit: {calm:?} {over:?}");
+    }
+    #[test]
+    fn a_value_that_is_no_number_never_reaches_the_screen() {
+        let at = |s: f64| win::now().plus(-s).log();
+        let csv = format!("{},B,0,NaN,inf,-inf,12,\"fan=NaN%/1rpm/2C/0\"\n{},B,0,70,60,90,12,\"fan=40%/900rpm/2C/0\"\n{},B,0,NaN,NaN,NaN,12,\"fan=NaNrpm/NaNrpm/2C/0\"\n", at(60.0), at(40.0), at(20.0));
+        let log = format!("{} fan backend: razer (direct, x)\n{} cpu=NaN gpu=inf avg=NaN -> NaN rpm fan=NaN | curve=NaN final=NaN why=\"NaN C\" profile=Balanced\n", at(10.0), at(5.0));
+        let mut p = over("nan", &[("thermal-log.csv", &csv), ("fan-curve.log", &log), ("fan-auto.json", &format!(r#"{{"at":"{}"}}"#, win::now().iso()))]);
+        for i in 0..scene::THEMES.len() {
+            p.app.show.theme = i;
+            for (main, d, open) in [(Main::Overview, None, false), (Main::Overview, Some(scene::Hit::Fan(0)), false), (Main::Overview, Some(scene::Hit::Temps), false), (Main::Details, None, false), (Main::Details, None, true)] {
+                (p.app.show.main, p.app.show.drawer, p.app.open, p.app.tab) = (main, d, open, Tab::About);
+                p.frame(vec![]);
+                p.frame(vec![]);
+                let bad: Vec<_> = texts(&p).into_iter().filter(|t| t.contains("NaN") || t.split(|c: char| !c.is_alphabetic()).any(|w| w == "inf")).collect();
+                assert!(bad.is_empty(), "theme {i}, {main:?}, {d:?}: {bad:?}");
+            }
+        }
+        assert_eq!(p.app.show.hist.peak().map(|p| p.0), Some(70.0));
+    }
+    #[test]
+    fn a_name_of_dots_is_cut_and_nothing_breaks() {
+        let mut p = over("dots", &[]);
+        let names = [".".repeat(80), format!("{}x", ".".repeat(70)), format!("{} . . . .", "A".repeat(60)), "...".into()];
+        for w in [340.0, 900.0, 1180.0] {
+            for i in 0..scene::THEMES.len() {
+                p.app.show.theme = i;
+                readings(&mut p, Some(60.0), Some(50.0), 45.0, &names);
+                stage(&mut p, w, 1500.0, 1.0, 1.0);
+            }
+        }
+    }
+    #[test]
+    fn the_second_fan_of_one_name_opens_its_own_details() {
+        let s = THREE.replace("System Fan #1", "CPU Fan").replace(r#""curve":[[35,35],[75,100]]},"#, r#""curve":[[35,35],[75,100]],"curvePct":41},"#);
+        let mut p = over("one-name", &[("fan-status.json", &s)]);
+        for i in 0..scene::THEMES.len() {
+            (p.app.show.theme, p.app.show.drawer) = (i, None);
+            p.frame(vec![]);
+            p.frame(vec![]);
+            p.click("CPU Fan, 40%, 900 rpm. Press for its details");
+            assert!(p.has("Its curve asks for: 41%") && p.has("Turns at: 900 rpm") && p.has("What it cools: Case fans") && !p.has("Its curve asks for: 80%"), "theme {i}: {:?}", texts(&p));
+        }
+        // and its own past
+        let s = &p.app.show;
+        assert_eq!([0, 1].map(|i| s.hist.fan(&s.shot.fans[i].key, 0.0)), [Some(80.0), Some(40.0)]);
+    }
+    #[test]
+    fn every_control_can_be_pressed_in_the_smallest_window() {
+        for i in 0..scene::THEMES.len() {
+            let mut p = over(&format!("small{i}"), &[("fan-status.json", THREE)]);
+            (p.app.show.theme, p.w, p.h) = (i, 340.0, 420.0);
+            p.frame(vec![]);
+            p.frame(vec![]);
+            // down to it as with the wheel, then pressed
+            let press = |p: &mut Page, name: &str| {
+                for _ in 0..60 {
+                    let r = p.nodes.iter().find(|n| n.0.starts_with(name)).unwrap_or_else(|| panic!("no {name}: {:?}", texts(p))).1;
+                    if r.top() >= 100.0 && r.bottom() <= 416.0 {
+                        assert!(r.left() >= 0.0 && r.right() <= 340.0, "{name}: {r}");
+                        let over: Vec<_> = p.nodes.iter().filter(|o| o.1 != r && o.1.height() < 120.0 && ["Profile ", "Keep CPU", "Adjust", "Last 8", "Fan curves"].iter().any(|t| o.0.starts_with(t)) && !(name.starts_with("Keep") && o.0.starts_with("Keep")) && o.1.shrink(1.0).intersects(r.shrink(1.0))).map(|o| &o.0).collect();
+                        assert!(over.is_empty(), "theme {i}: {over:?} on {name}");
+                        let q = r.center();
+                        p.press(q, PointerButton::Primary);
+                        return;
+                    }
+                    let d = if r.top() < 100.0 { 60.0 } else { -60.0 };
+                    p.frame(vec![Event::PointerMoved(pos2(170.0, 300.0)), Event::MouseWheel { unit: MouseWheelUnit::Point, delta: vec2(0.0, d), phase: TouchPhase::Move, source: egui::MouseWheelSource::Wheel, modifiers: Modifiers::NONE }]);
+                    for _ in 0..4 {
+                        p.frame(vec![]);
+                    }
+                }
+                panic!("theme {i}: {name} never comes into sight");
+            };
+            for n in ["Quiet", "Balanced", "Cool", "Game"] {
+                press(&mut p, &format!("Profile {n}"));
+                assert_eq!(p.ctl().pin.as_deref(), Some(n), "theme {i}");
+            }
+            press(&mut p, "Profile Auto");
+            assert_eq!(p.ctl().pin, None);
+            press(&mut p, "Adjust on the fly");
+            assert!(!p.ctl().learning);
+            press(&mut p, "Keep CPU under, degrees: less");
+            assert_eq!(p.app.target.as_ref().map(|t| t.1), Some(74.0));
+            press(&mut p, "Cooling check");
+            assert!(p.app.show.main == Main::Details);
+        }
+    }
+    #[test]
+    fn letters_that_come_up_between_two_pages_are_drawn_whole() {
+        let mut p = over("letters", &[]);
+        p.app.show.theme = 4;
+        readings(&mut p, Some(60.0), Some(50.0), 45.0, &fan_list(3, "Fan"));
+        p.app.show.clock = Some(1.0);
+        let ctx = Context::default();
+        ctx.set_fonts(fonts());
+        set_look(&ctx, &p.app.look);
+        let mut r = Raster::default();
+        for _ in 0..2 {
+            scene::letters_anew();
+            p.app.read_at = win::awake_ms();
+            let app = &mut p.app;
+            let i = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1180.0, 820.0))), ..Default::default() };
+            let mut o = ctx.run_ui(i, |ui| app.ui(ui));
+            r.textures(&o.textures_delta);
+            o.textures_delta.clear();
+        }
+        let draw = |r: &Raster, app: &App| {
+            let mut b = vec![0; 1180 * 820];
+            picture::Brush::default().draw(r, &mut b, 1180, &[picture::Part::Live(0)], &app.show.lists, scene::PAGE, &[picture::Spot::all([0, 0, 1180, 820])]);
+            b
+        };
+        // no page any more, but words that were not there before
+        for (k, name) in ["Fan", "Qxjz", "WVKY & GJ", "ßäöü"].into_iter().enumerate() {
+            p.app.show.motion.orbit = k as f32 * 0.5;
+            p.app.show.shot.fans[0].name = name.into();
+            live_pictures(&mut p.app, &ctx, &mut r);
+            let mut all = Raster::default();
+            all.letters(ctx.fonts(|f| f.image()));
+            assert!(draw(&r, &p.app) == draw(&all, &p.app), "{name}: letters are missing");
+        }
+    }
+    /// Random readings while random parts of the window are covered: once nothing covers it the window shows what a fresh
+    /// drawing of that moment shows. A soft edge that is drawn in parts may be rounded the other way, and two can lie on each
+    /// other: 2 of 255
+    #[test]
+    fn what_was_covered_is_right_when_it_shows_again() {
+        std::thread::scope(|s| {
+            for theme in 0..scene::THEMES.len() {
+                s.spawn(move || (0..2).for_each(|seed| covered_and_shown(theme, seed, 250)));
+            }
+        });
+    }
+    fn covered_and_shown(theme: usize, seed: u32, steps: usize) {
+        let name = scene::THEMES[theme].id;
+        let mut p = over(&format!("covered-{name}-{seed}"), &[]);
+        p.app.show.theme = theme;
+        let fans = fan_list(3, "System Fan #");
+        readings(&mut p, Some(50.0), Some(45.0), 40.0, &fans);
+        // as large as the window opens, at 125 %
+        let (ppp, w, h) = (1.25, 1475, 1025);
+        let size = (w, h);
+        let all = [0, 0, w, h];
+        let ctx = Context::default();
+        ctx.set_fonts(fonts());
+        set_look(&ctx, &p.app.look);
+        let mut r = Raster::default();
+        let page = |p: &mut Page, r: &mut Raster| {
+            let mut i = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(w as f32 / ppp, h as f32 / ppp))), ..Default::default() };
+            i.viewports.entry(ViewportId::ROOT).or_default().native_pixels_per_point = Some(ppp);
+            scene::letters_anew();
+            p.app.read_at = win::awake_ms();
+            let app = &mut p.app;
+            let mut o = ctx.run_ui(i, |ui| app.ui(ui));
+            r.textures(&o.textures_delta);
+            o.textures_delta.clear();
+            picture::parts(ctx.tessellate(o.shapes, ppp), ppp, w, h)
+        };
+        let mut dice = 77 + theme as u32 + 100 * seed;
+        let mut any = |n: i32| {
+            dice = dice.wrapping_mul(1664525).wrapping_add(1013904223);
+            (dice >> 16) as i32 % n
+        };
+        let (mut board, mut brush, mut clock) = (picture::Board::default(), picture::Brush::default(), 1.0);
+        // the bitmap, and what of it was put into the window
+        let (mut buf, mut shown, mut fresh) = (vec![0u32; (w * h) as usize], vec![0u32; (w * h) as usize], vec![0u32; (w * h) as usize]);
+        let off = |a: u32, b: u32| [16, 8, 0].iter().map(|m| (a >> m & 255).abs_diff(b >> m & 255)).max().unwrap_or(0);
+        let mut looked = 0;
+        for k in 0..steps {
+            let above: Vec<[i32; 4]> = match any(4) {
+                0 => vec![all],
+                1 => vec![[any(w), 0, w, h]],
+                2 => (0..3).map(|_| { let (x, y) = (any(w), any(h)); [x, y, x + 100 + any(700), y + 100 + any(500)] }).collect(),
+                _ => vec![],
+            };
+            if any(3) > 0 {
+                report(&mut p, Some(40.0 + any(55) as f64), Some(35.0 + any(55) as f64), any(101) as f64, &fans);
+                p.app.remember();
+            }
+            // a few pictures on the way to the readings, or at once there after a pause
+            for part in 0..2 {
+                clock += [0.034, 0.3, 3.0][any(3) as usize];
+                p.app.show.clock = Some(clock);
+                let parts = page(&mut p, &mut r);
+                live_pictures(&mut p.app, &ctx, &mut r);
+                let seen = if part == 0 { super::super::visible::uncovered(&[all], &above) } else { vec![all] };
+                let bg = p.app.show.worn.map_or(p.app.look.page, |l| l.page);
+                // covered whole the window draws nothing at all
+                if seen.is_empty() {
+                    continue;
+                }
+                let v = board.changed(&parts, &p.app.show.lists, bg, size, &seen);
+                brush.draw(&r, &mut buf, w, &parts, &p.app.show.lists, bg, &v);
+                for q in picture::together(&v) {
+                    for y in q[1]..q[3] {
+                        let q = (y * w + q[0]) as usize..(y * w + q[2]) as usize;
+                        shown[q.clone()].copy_from_slice(&buf[q]);
+                    }
+                }
+                if part == 0 {
+                    continue;
+                }
+                picture::Brush::default().draw(&r, &mut fresh, w, &parts, &p.app.show.lists, bg, &[picture::Spot::all(all)]);
+                looked += 1;
+                for (what, b) in [("bitmap", &buf), ("window", &shown)] {
+                    let bad: Vec<usize> = (0..b.len()).filter(|i| b[*i] != fresh[*i] && off(b[*i], fresh[*i]) > 2).collect();
+                    let far = bad.iter().map(|i| off(b[*i], fresh[*i])).max();
+                    let mut tiles: Vec<_> = bad.iter().map(|i| (*i as i32 % w / 16 * 16, *i as i32 / w / 16 * 16)).collect();
+                    tiles.sort_unstable();
+                    tiles.dedup();
+                    assert!(bad.is_empty(), "{name}, seed {seed}, step {k}, {what}: {} pixels are old, by up to {far:?}, in tiles {:?}, covered by {above:?}", bad.len(), &tiles[..tiles.len().min(12)]);
+                }
+            }
+        }
+        assert_eq!(looked, steps);
+    }
+    #[test]
+    fn the_note_of_a_saved_limit_stays_above_what_is_below_it() {
+        for (i, w) in (0..scene::THEMES.len()).flat_map(|i| [(i, 340.0), (i, 1180.0)]) {
+            let mut p = over(&format!("note{i}-{w}"), &[("fan-status.json", THREE)]);
+            (p.app.show.theme, p.w, p.h) = (i, w, 1500.0);
+            for (note, top) in [("Saved: Balanced keeps the CPU under 70 °C.", false), ("Not saved: the file is held by another program, and that takes a few more words to say", true)] {
+                p.app.target_note = note.into();
+                p.frame(vec![]);
+                p.frame(vec![]);
+                let keep = p.nodes.iter().find(|n| n.0 == format!("Keep CPU under. {note}")).expect("the note").1;
+                p.app.read_at = win::awake_ms();
+                let (app, input) = (&mut p.app, RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(w, 1500.0))), ..Default::default() });
+                let mut o = p.ctx.run_ui(input, |ui| app.ui(ui));
+                o.textures_delta.clear();
+                let mut low = 0.0f32;
+                for s in &o.shapes {
+                    if let Shape::Text(t) = &s.shape {
+                        let r = t.galley.rect.translate(t.pos.to_vec2());
+                        if t.galley.job.text.contains("aved") && r.top() > keep.top() {
+                            low = low.max(r.bottom());
+                        }
+                    }
+                }
+                assert!(low > 0.0 && low <= keep.bottom() + 1.0, "theme {i}, {w}: {low} below {keep}");
+                assert_eq!(p.nodes.iter().any(|n| n.0 == note), top, "the whole reason at the top");
+            }
+        }
+    }
+    #[test]
+    fn the_keyboard_brings_what_it_reaches_into_sight() {
+        for i in 0..scene::THEMES.len() {
+            let mut p = over(&format!("tab{i}"), &[("fan-status.json", THREE)]);
+            (p.app.show.theme, p.w, p.h) = (i, 340.0, 420.0);
+            p.frame(vec![]);
+            p.frame(vec![]);
+            let mut seen = 0;
+            for _ in 0..40 {
+                p.frame(vec![Event::Key { key: Key::Tab, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE }]);
+                for _ in 0..40 {
+                    p.frame(vec![]);
+                }
+                let r = p.ctx.memory(|m| m.focused()).and_then(|f| p.ctx.read_response(f)).expect("something has the keyboard");
+                assert!(r.interact_rect.height() > r.rect.height().min(200.0) - 2.0, "theme {i}: {:?} of {:?} is in sight", r.interact_rect, r.rect);
+                seen += (r.rect.width() > 0.0) as u32;
+            }
+            assert_eq!(seen, 40);
         }
     }
     // four tests, so they run side by side

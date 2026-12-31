@@ -291,6 +291,42 @@ def window(mk):
 
 
 @test
+def window_gets_narrower(mk):
+    """a picture that is due between a new size and the next page: it was drawn from the page of the old size, and that broke the window"""
+    os.environ['FANCURVE_TEST_SCREEN'] = '1'
+    try:
+        a = mk('--tray')
+    finally:
+        del os.environ['FANCURVE_TEST_SCREEN']
+
+    def report():
+        # shapes move only for a speed that was read just now
+        f = {'name': 'CPU Fan', 'role': 'case', 'rpm': 1200, 'pct': 50, 'mode': 'software', 'source': ['cpu'], 'sourceTemp': 60, 'curve': [[40, 26], [88, 100]]}
+        s = {'version': 1, 'at': time.strftime('%Y-%m-%dT%H:%M:%S'), 'headers': [f], 'cpuPowerW': 60, 'temps': [{'key': 'cpu', 'name': 'CPU', 'value': 60}], 'health': []}
+        json.dump(s, open(os.path.join(a.dir, 'fan-status.json'), 'w'))
+    report()
+    a.until(a.tray)
+    a.open()
+    time.sleep(2)
+    h, pid, r = a.win(), a.child(), W.RECT()
+    u32.GetWindowRect(W.HWND(h), ctypes.byref(r))
+    x = usage(pid)
+    n = 0
+    while n < 60 and a.alive(pid):
+        u32.SetWindowPos(W.HWND(h), None, 0, 0, r.right - r.left - n % 2 * 300, r.bottom - r.top - n % 3 * 100, 0x4016)
+        time.sleep(0.15)
+        n += 1
+        if n % 20 == 0:
+            report()
+    time.sleep(1)
+    y = usage(pid) if a.alive(pid) else None
+    time.sleep(2)
+    z = usage(pid) if a.alive(pid) else None
+    lives = bool(y and z and u32.SendMessageTimeoutW(W.HWND(h), 0, 0, 0, 2, 2000, ctypes.byref(ctypes.c_size_t())))
+    ok(lives and z[4] - y[4] < 1, 'narrower and wider %d times while shapes move: the window answers%s' % (n, ', %.0f%% of one core after it' % ((z[4] - y[4]) / 2 * 100) if y and z else ' no more, it has ended'))
+
+
+@test
 def restart_outlives_its_window(mk):
     """steer of 2026-12-24: the restart of the fan task finishes although its window or command is ended by force"""
     t = mk.task(stophangs='', deaf='')

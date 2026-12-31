@@ -27,6 +27,7 @@ _update/
 lhm/
 # v1.2.0 profiles and learning: the live choices (app), the script's report, what it learned, the thermal log
 fan-control.json
+fan-look.json
 fan-auto.json
 fan-learn.json
 fan-learn.json.bad
