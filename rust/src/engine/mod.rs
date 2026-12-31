@@ -213,6 +213,7 @@ pub struct Engine {
     pub learn_dirty: bool,
     /// a fan took a speed from this run
     pub drove: bool,
+    pub update: Option<crate::update::Watch>,
     /// fan-learn.json could not be read and still lies there
     pub learn_bad: bool,
     pub learn_saved: T,
@@ -710,6 +711,7 @@ impl Engine {
             learn: Default::default(),
             learn_dirty: false,
             drove: false,
+            update: Some(crate::update::Watch::new()),
             learn_bad: false,
             learn_saved: net::T_MIN,
             lap_lr: None,
@@ -1890,6 +1892,27 @@ impl Engine {
             self.save_learn_file();
         }
         self.fail_streak = 0;
+        self.look_after_update(cpu, gpu);
+    }
+    /// an update asks who drives the fans here; or it is a calm moment to look for one
+    fn look_after_update(&mut self, cpu: Option<f64>, gpu: Option<f64>) {
+        if self.sim || self.dry || self.opt.once || self.opt.shadow {
+            return;
+        }
+        let Some(mut u) = self.update.take() else { return };
+        let game = self.auto_hit.as_ref().is_some_and(|h| h.2 == 1) || self.gpu_load.is_some_and(|l| l >= 30.0);
+        let cool = |t: Option<f64>, target: f64| t.is_none_or(|t| t <= target - 10.0);
+        // the ceiling is also on when a temperature is lost: that is no heat, unless another one that is read is over its limit
+        let over = |t: Option<f64>, lim: f64| t.is_some_and(|t| t >= lim);
+        let hot = self.ceil && (!self.ceil_loss || over(cpu, self.pc.ceil_c) || over(gpu, self.pc.gpu_ceil_c));
+        let unknown = self.ceil_loss || cpu.is_none() && gpu.is_none() || self.parts.iter().any(|p| p.since.is_some());
+        let quiet = cool(cpu, self.cpu_target) && cool(gpu, self.gpu_target) && !hot && self.prev_boost == 0 && !game;
+        let n = if self.per_header { self.hdrs.iter().filter(|h| h.ours()).count() as i32 } else { 0 };
+        let me = crate::update::Alive { fan: self.fan.into(), n, ours: self.drove && !self.razer_rests(), hot, unknown, every: self.interval().min(crate::update::SLOWEST), ..Default::default() };
+        if let Some(l) = u.poll(me, quiet, self.cpu_load, self.ctl.auto_update) {
+            self.log(&l);
+        }
+        self.update = Some(u);
     }
     /// no CPU and no GPU temp: full speed while the ceiling holds (it names the sensor loss)
     fn poll_no_temp(&mut self, verify: bool) -> Result<(), String> {
@@ -2001,9 +2024,14 @@ impl Engine {
             }
             if !self.sim {
                 // short naps: a stop request, the end of the watcher and the sign of life are handled within a second
-                let end = win::awake_ms() + (self.interval() * 1000.0) as u64;
+                let (from, every) = (win::awake_ms(), (self.interval() * 1000.0) as u64);
                 loop {
                     let n = win::awake_ms();
+                    let mut end = from + every;
+                    if let Some(u) = self.update.as_ref().filter(|u| u.asked()) {
+                        u.answer();
+                        end = end.min(from + (crate::update::SLOWEST * 1000.0) as u64);
+                    }
                     if n >= end || self.stop_path.exists() || thinkpad::quit() {
                         break;
                     }

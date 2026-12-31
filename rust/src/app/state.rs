@@ -19,6 +19,8 @@ pub struct Control {
     pub pins: Vec<(String, i32)>,
     pub pin_rpm: Option<i32>,
     pub reset_at: String,
+    /// new versions are installed without asking
+    pub auto_update: bool,
 }
 impl Control {
     pub fn read(cfg: &Path) -> Control {
@@ -29,10 +31,14 @@ impl Control {
             pins: j.get("pins").entries().iter().filter_map(|(k, v)| v.num().map(|v| (k.clone(), net::rint(v.clamp(20.0, 100.0)) as i32))).collect(),
             pin_rpm: j.get("pinRpm").num().map(|v| v.clamp(500.0, 10000.0) as i32),
             reset_at: j.get("resetLearnAt").text(),
+            auto_update: is_true(j.get("autoUpdate")),
         }
     }
     pub fn write(&self, cfg: &Path) -> Result<(), String> {
-        let o = obj! { "pin" => self.pin.clone(), "learning" => self.learning, "pins" => J::Obj(self.pins.iter().map(|(k, v)| (k.clone(), (*v).into())).collect()), "pinRpm" => self.pin_rpm, "resetLearnAt" => &self.reset_at };
+        let mut o = obj! { "pin" => self.pin.clone(), "learning" => self.learning, "pins" => J::Obj(self.pins.iter().map(|(k, v)| (k.clone(), (*v).into())).collect()), "pinRpm" => self.pin_rpm, "resetLearnAt" => &self.reset_at };
+        if self.auto_update {
+            o.set("autoUpdate", true.into());
+        }
         files::write_atomic(&cfg.with_file_name("fan-control.json"), &o.pretty())
     }
     /// read, changed and written in one go, so a click here never undoes one made elsewhere a moment before

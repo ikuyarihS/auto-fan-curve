@@ -44,7 +44,9 @@ Run:
   --task state|start|stop|restart  the fan-curve scheduled task (stop puts the fan back in auto)
   --task restore-auto [--config <json>]   only the fan back to auto
   --startup state|on|off [--exe <path>]   the Start with Windows entry
-  --update check                   GitHub Releases update check
+  --update check                   is a newer version out?
+  --update now|back                install the newest version, or go back to the one before (Windows asks once)
+  --update auto [on|off]           new versions are installed without asking, at a calm moment
   --driver check|verify <file>|fetch   the CPU temp driver (PawnIO); fetch never runs it
   --plugin [--config <json>]       as a Paceline plugin: started by Paceline, publishes the readings, ends with it
 Control program (fan-curve.exe -Help lists its switches): -Once -DryRun -Shadow -Config -AmbientOnce -SimTemps -Generate -Calibrate -RestoreAuto
@@ -124,7 +126,33 @@ pub fn run(a: &[String]) -> Option<i32> {
                     1
                 }
             },
-            _ => fail!(Some(2), "usage: --update check"),
+            v @ ("now" | "back") => match crate::update::run::ask_for(if v == "now" { "now" } else { "back" }) {
+                Ok(_) => {
+                    let s = crate::update::State::read(&crate::update::folder());
+                    println!("update {} version={} previous={} {}", s.result, s.version, if s.previous.is_empty() { "none" } else { &s.previous }, s.text);
+                    ["failed", "undone"].contains(&s.result.as_str()) as i32
+                }
+                Err(e) => {
+                    println!("{e}");
+                    1
+                }
+            },
+            "auto" => {
+                let want = pos(a, 2);
+                let c = match want {
+                    Some(v @ ("on" | "off")) => state::Control::change(&cfg, |c| c.auto_update = v == "on"),
+                    None => Ok(state::Control::read(&cfg)),
+                    _ => fail!(Some(2), "usage: --update auto [on|off]"),
+                };
+                match c {
+                    Ok(c) => {
+                        println!("update auto={}", if c.auto_update { "on" } else { "off" });
+                        0
+                    }
+                    Err(e) => fail!(Some(1), "not saved: {e}"),
+                }
+            }
+            _ => fail!(Some(2), "usage: --update check|now|back|auto [on|off]"),
         },
         "--driver" => driver(a),
         "--plugin" => super::plugin::run(a),

@@ -51,6 +51,10 @@ struct Tray {
     window_fails: u32,
     window_at: u64,
     window_hung: u32,
+    /// the next window opens on About (an update brought it back)
+    about: bool,
+    /// a version whose app did not start: not tried again
+    dead: String,
     names: Vec<String>,
     tip: String,
     hotkey: bool,
@@ -148,7 +152,36 @@ impl Tray {
         for m in sys::new_toasts(&self.cfg) {
             self.balloon("Cooling check", &m, true);
         }
+        self.follow_update();
         self.update();
+    }
+    /// an update put another version of this program in its place: that one takes over, with the window when it was asked for
+    /// by hand; one that came by itself waits until the window is closed
+    fn follow_update(&mut self) {
+        let s = crate::update::State::read(&crate::update::folder());
+        let auto = s.by == "auto";
+        if s.version.is_empty() || s.version == sys::VERSION || s.version == self.dead || s.busy() || self.busy.is_some() || self.quit || auto && self.window.is_some() {
+            return;
+        }
+        let exe = crate::update::dir().join(crate::update::PROGRAMS[1]);
+        if std::fs::read(&exe).ok().and_then(|b| crate::update::mark(&b, crate::update::PROGRAMS[1])).as_ref() != Some(&s.version) {
+            return;
+        }
+        use std::os::windows::process::CommandExt;
+        let go = |flags| {
+            let mut c = Command::new(&exe);
+            c.arg("--config").arg(&self.cfg).arg("--after-update").arg(if auto { "--tray" } else { "--about" });
+            c.creation_flags(flags).spawn()
+        };
+        let ok = go(win::BREAKAWAY).or_else(|_| go(0)).is_ok_and(|c| !win::wait_child(&c, 1500));
+        if ok {
+            // it waits for this one to end
+            self.quit = true;
+            unsafe { PostQuitMessage(0) };
+        } else {
+            self.balloon("Fan Curve", &format!("The window of version {} did not start, so this one stays. The fan task is not affected.", s.version), true);
+            self.dead = s.version;
+        }
     }
     fn open(&mut self) {
         if let Some(w) = &mut self.window {
@@ -167,6 +200,9 @@ impl Tray {
         let Ok(exe) = std::env::current_exe() else { return };
         let mut c = Command::new(exe);
         c.arg("--window").arg("--config").arg(&self.cfg);
+        if std::mem::take(&mut self.about) {
+            c.arg("--about");
+        }
         match win::spawn_in(win::Job::with_door(), &mut c, 0) {
             Ok(w) => {
                 // the click that opened it may bring it to the front
@@ -407,8 +443,17 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
 }
 
 /// the tray until Exit. `open` = with the window
-pub fn run(cfg: PathBuf, open: bool) -> i32 {
-    let (lock, first) = win::Mutex::new(&event_name(&cfg, ""));
+/// `after`: the one before this has just been updated and is on its way out
+pub fn run(cfg: PathBuf, open: bool, about: bool, after: bool) -> i32 {
+    let t0 = win::awake_ms();
+    let (lock, first) = loop {
+        let (l, first) = win::Mutex::new(&event_name(&cfg, ""));
+        if first || !after || win::awake_ms() > t0 + 20_000 {
+            break (l, first);
+        }
+        drop(l);
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    };
     if !first {
         // a second start shows the window of the first
         signal(&event_name(&cfg, ".Show"));
@@ -440,6 +485,8 @@ pub fn run(cfg: PathBuf, open: bool) -> i32 {
             window_fails: 0,
             window_at: 0,
             window_hung: 0,
+            about,
+            dead: String::new(),
             names: vec![],
             tip: String::new(),
             hotkey: RegisterHotKey(h, HOTKEY, MOD_ALT | MOD_CONTROL | MOD_NOREPEAT, 0x46) != 0,

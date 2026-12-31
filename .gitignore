@@ -41,5 +41,8 @@ rust/target/
 rust/tools/dlltool/target/
 fan-defaults.json
 shadow/
+# the kept version and the record of an update, beside the two programs (not rust/src/update)
+/update/
+rust/update/
 !rust/Cargo.lock
 !rust/tools/dlltool/Cargo.lock

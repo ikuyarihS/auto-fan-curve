@@ -10,6 +10,8 @@ use super::tray;
 use crate::engine::headers::{header_errors, on_curve};
 use crate::engine::{cfg_on, curve_json, Curve};
 use crate::json::J;
+use crate::net::T;
+use crate::update::{self, State};
 use crate::{fanwrite, net, obj, win};
 use egui::text::{LayoutJob, TextFormat};
 use egui::*;
@@ -229,6 +231,8 @@ enum Msg {
     Task(Task, String),
     /// true = the button, false = the look when the window opens
     Update(Result<sys::Release, String>, bool),
+    /// the update program ended; Err = it never got to say how it went
+    Updated(Result<(), String>),
     Driver(Result<sys::Release, String>),
     Installed(Result<String, String>),
     Cities(Result<Vec<Place>, String>),
@@ -444,6 +448,11 @@ pub struct App {
     update_note: String,
     update_new: bool,
     update_asked: bool,
+    /// how far the update program is, as it says itself
+    updater: State,
+    updater_at: u64,
+    /// "now" or "back": this window started it and waits for its end
+    updating: &'static str,
     drag: Option<usize>,
     /// whose curve the chart and the boxes of Settings held in the last frame ("" = the base curve)
     drag_of: String,
@@ -769,6 +778,9 @@ impl App {
             update_note: String::new(),
             update_new: false,
             update_asked: false,
+            updater: State::read(&update::folder()),
+            updater_at: 0,
+            updating: "",
             drag: None, drag_of: String::new(), points_of: String::new(), curve_pick: None, pair: Default::default(), pair_h: Default::default(), point_w: std::cell::Cell::new(116.0),
             glance: Glance::default(),
             cfg,
@@ -918,8 +930,15 @@ impl App {
                         Err(e) => (format!("Update check failed: {e}"), false),
                     };
                     if !by_hand {
-                        self.status = format!("{} Settings, About opens its page.", self.update_note);
+                        self.status = format!("{} Settings, About installs it.", self.update_note);
                     }
+                }
+                Msg::Updated(r) => {
+                    self.updating = "";
+                    self.updater = State::read(&update::folder());
+                    // how it went is in the state; this is what never got that far
+                    self.update_note = r.err().unwrap_or_default();
+                    self.update_new &= self.updater.result != "none";
                 }
                 Msg::Driver(r) => match r {
                     Ok(r) => self.driver_latest = Some(r.ver),
@@ -948,6 +967,14 @@ impl App {
     }
     fn refresh(&mut self, ctx: &Context) {
         let now = win::awake_ms();
+        let quick = !self.updating.is_empty() || self.updater.busy();
+        if now >= self.updater_at + if quick { 300 } else { 3000 } {
+            self.updater_at = now;
+            self.updater = State::read(&update::folder());
+        }
+        if quick {
+            ctx.request_repaint_after(std::time::Duration::from_millis(300));
+        }
         if now >= self.read_at + 3000 || now < self.read_at {
             self.read_at = now;
             self.live = Live::read(&self.cfg);
@@ -3027,24 +3054,99 @@ impl App {
             ui.add(Label::new(self.small(self.loc_note.clone())).wrap());
         }
     }
+    /// what goes on with an update now: (words, how far it is)
+    fn update_step(&self) -> Option<(String, f32)> {
+        let s = &self.updater;
+        if !s.busy() {
+            // the program is not there yet: Windows asks first
+            return (!self.updating.is_empty()).then(|| ("Starting. Windows may ask for your permission".into(), 0.02));
+        }
+        let to = if s.to.is_empty() { "the new version" } else { &s.to };
+        Some(match s.phase.as_str() {
+            "look" => ("Looking for the newest version".into(), 0.05),
+            "download" => (format!("Downloading {to}: {}%", s.percent), 0.1 + s.percent as f32 * 0.005),
+            "check" => (format!("Checking {to}"), 0.65),
+            "wait" => (format!("It is too hot to install {to} now. It goes on by itself when the PC is cooler"), 0.7),
+            "try" => (format!("{to} runs. It is watched for a few rounds before the old version is let go"), 0.93),
+            "undo" => (format!("Taking {to} out again and putting the old version back"), 0.9),
+            _ => (format!("Installing {to}. The PC runs its fans itself for some seconds"), 0.85),
+        })
+    }
+    /// how the last update went, when that is still worth a line: (words, it went wrong)
+    fn update_result(&self) -> Option<(String, bool)> {
+        let s = &self.updater;
+        let days = T::parse(&s.at).map(|t| win::now().since(t) / 86400.0)?;
+        match s.result.as_str() {
+            "updated" | "back" if s.version == sys::VERSION && days < 7.0 => Some((s.text.clone(), false)),
+            "updated" | "back" if s.version != sys::VERSION && days < 7.0 => Some((format!("{} The window opens again in a moment.", s.text), false)),
+            "undone" if days < 30.0 => Some((s.text.clone(), true)),
+            "failed" if days < 1.0 => Some((format!("Not updated: {}.", s.text.trim_end_matches('.')), true)),
+            _ => None,
+        }
+    }
+    fn update_card(&mut self, ui: &mut Ui) {
+        let look = self.look;
+        let step = self.update_step();
+        let auto = self.live.ctl.auto_update;
+        group(&look, ui, &format!("Auto Fan Curve {}", sys::VERSION), "", |ui| {
+            let mut wrong = false;
+            if let Some((t, f)) = &step {
+                ui.add(Label::new(RichText::new(t).color(look.text)).wrap());
+                let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width().min(420.0), 4.0), Sense::hover());
+                resp.widget_info(|| WidgetInfo::labeled(Role::ProgressIndicator, true, format!("{:.0}%", f * 100.0)));
+                ui.painter().rect_filled(r, 2.0, look.edge);
+                ui.painter().rect_filled(Rect::from_min_size(r.min, vec2(r.width() * f, 4.0)), 2.0, look.accent);
+                ui.add_space(4.0);
+            } else {
+                if let Some((t, bad)) = self.update_result() {
+                    wrong = bad;
+                    ui.add(Label::new(RichText::new(t).color(if bad { look.error } else { look.text })).wrap());
+                }
+                if !self.update_note.is_empty() {
+                    let more = if self.update_new && auto && !["undone", "back"].contains(&self.updater.result.as_str()) { " It is installed by itself at a calm moment." } else { "" };
+                    ui.add(Label::new(self.dim(format!("{}{more}", self.update_note))).wrap());
+                }
+            }
+            let free = step.is_none();
+            let mut start = None;
+            ui.horizontal_wrapped(|ui| {
+                if self.update_new {
+                    let b = Button::new(RichText::new("Update now").color(if free { look.on_accent } else { look.faint })).fill(if free { look.accent } else { look.control });
+                    if ui.add_enabled(free, b).clicked() {
+                        start = Some("now");
+                    }
+                }
+                if self.button(ui, G_SYNC, "Check for updates", free && self.update_note != "Checking").clicked() {
+                    self.update_note = "Checking".into();
+                    self.job(ui.ctx(), || Msg::Update(sys::check_update(), true));
+                }
+                let prev = &self.updater.previous;
+                if !prev.is_empty() && prev != sys::VERSION && ui.add_enabled(free, Button::new(format!("Go back to {prev}"))).clicked() {
+                    start = Some("back");
+                }
+                if wrong && self.update_new && ui.button("Open the release page").clicked() {
+                    sys::open_page(sys::RELEASES);
+                }
+            });
+            if let Some(v) = start {
+                self.updating = v;
+                self.update_note.clear();
+                self.job(ui.ctx(), move || Msg::Updated(update::run::ask_for(v)));
+            }
+            ui.add_space(4.0);
+            let mut on = auto;
+            if toggle_line(&look, ui, "Update by itself", "Looks for a new version once a day and installs it without asking, while the PC is cool and no game runs. Fan control must be on.", &mut on, true) {
+                self.set_control(|c| c.auto_update = on);
+            }
+        });
+    }
     fn tab_about(&mut self, ui: &mut Ui) {
         let look = self.look;
         if !self.driver_asked && !self.headless {
             self.driver_asked = true;
             self.job(ui.ctx(), || Msg::Driver(sys::latest_driver()));
         }
-        let d = self.dim(self.update_note.clone());
-        group(&look, ui, &format!("Auto Fan Curve {}", sys::VERSION), d, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                if self.button(ui, G_SYNC, "Check for updates", self.update_note != "Checking").clicked() {
-                    self.update_note = "Checking".into();
-                    self.job(ui.ctx(), || Msg::Update(sys::check_update(), true));
-                }
-                if self.update_new && ui.button("Open the release page").clicked() {
-                    sys::open_page(sys::RELEASES);
-                }
-            });
-        });
+        self.update_card(ui);
         let d = self.dim("The CPU temp, the board's fan headers and a ThinkPad's fan are read through PawnIO, a signed driver (https://pawnio.eu). Without it the fans follow the GPU temp only and no board header and no ThinkPad fan is set. The fan of a Razer laptop needs no driver and no other program.");
         group(&look, ui, "Sensor driver", d, |ui| {
             let l = &self.live.log;
@@ -3182,6 +3284,12 @@ pub fn cli(a: &[String], cfg: &Path) -> i32 {
     }
     if !smoke {
         app.task = sys::query();
+    }
+    // the card as it is once this version is known to be out
+    if let Some(ver) = super::cli::arg(a, "--latest").and_then(sys::ver) {
+        let (tx, rx) = channel();
+        let _ = tx.send(Msg::Update(Ok(sys::Release { ver, url: String::new() }), true));
+        app.jobs.push(rx);
     }
     let ppp = arg_num(a, "--scale", 150.0) / 100.0;
     let (w, h) = (arg_num(a, "--width", 1180.0), arg_num(a, "--height", 820.0));
@@ -3403,7 +3511,7 @@ mod shell {
         }
     }
 }
-pub fn run(cfg: PathBuf, key: Startup) -> i32 {
+pub fn run(cfg: PathBuf, key: Startup, about: bool) -> i32 {
     use winit::event_loop::EventLoop;
     let el = match EventLoop::<shell::Ev>::with_user_event().build() {
         Ok(e) => e,
@@ -3414,7 +3522,10 @@ pub fn run(cfg: PathBuf, key: Startup) -> i32 {
     };
     let ctx = Context::default();
     ctx.set_fonts(fonts());
-    let app = App::new(cfg.clone(), key, false, None);
+    let mut app = App::new(cfg.clone(), key, false, None);
+    if about {
+        (app.open, app.tab) = (true, Tab::About);
+    }
     set_look(&ctx, &app.look);
     let p = el.create_proxy();
     let q = std::sync::Mutex::new(p.clone());
@@ -3948,6 +4059,44 @@ mod tests {
         assert_eq!(say("x", false), Default::default());
         assert!(say("x", true).1.contains("no network"));
         assert!(say("1.0.0", true).1.starts_with("Up to date"));
+    }
+    #[test]
+    fn the_about_card_says_what_an_update_does() {
+        let mut p = Page::new("updater", CFG, &[]);
+        (p.app.open, p.app.tab) = (true, Tab::About);
+        p.frame(vec![]);
+        p.frame(vec![]);
+        assert!(!p.has("Update now") && p.has("Check for updates") && !p.has("Go back to"));
+        assert!(!p.ctl().auto_update, "off for whoever never asked for it");
+        p.click("Update by itself");
+        assert!(p.ctl().auto_update);
+        p.click("Update by itself");
+        assert!(!p.ctl().auto_update);
+        let (tx, rx) = channel();
+        tx.send(Msg::Update(Ok(sys::Release { ver: (99, 0, 0), url: String::new() }), true)).unwrap();
+        p.app.jobs.push(rx);
+        p.frame(vec![]);
+        p.frame(vec![]);
+        assert!(p.has("Version 99.0.0 is out") && p.has("Update now") && !p.has("Open the release page"));
+        let now = win::now().iso();
+        let mut show = |phase: &str, result: &str, text: &str, version: &str, previous: &str, at: &str| {
+            p.app.updater = update::State { phase: phase.into(), percent: 40, to: "99.0.0".into(), result: result.into(), text: text.into(), version: version.into(), previous: previous.into(), at: at.into(), ..Default::default() };
+            p.app.updater_at = u64::MAX / 2;
+            p.frame(vec![]);
+            p.frame(vec![]);
+            texts(&p).into_iter().cloned().collect::<Vec<_>>().join("\n")
+        };
+        for (phase, words) in [("look", "Looking for"), ("download", "Downloading 99.0.0: 40%"), ("check", "Checking 99.0.0"), ("wait", "too hot"), ("install", "Installing 99.0.0"), ("try", "99.0.0 runs"), ("undo", "Taking 99.0.0 out")] {
+            assert!(show(phase, "", "", sys::VERSION, "", &now).contains(words), "{phase}");
+        }
+        assert!(!show("install", "", "", sys::VERSION, "", "2026-01-01T00:00:00").contains("Installing"), "an update that was ended is over");
+        let t = show("", "updated", "Updated to X.", sys::VERSION, "1.9.0", &now);
+        assert!(t.contains("Updated to X.") && t.contains("Go back to 1.9.0") && !t.contains("Open the release page"));
+        let t = show("", "undone", "99.0.0 did not work here (it said nothing), so 2 is back.", sys::VERSION, "", &now);
+        assert!(t.contains("did not work here") && t.contains("Open the release page") && !t.contains("Go back to"));
+        assert!(show("", "failed", "GitHub cannot be reached", sys::VERSION, "", &now).contains("Not updated: GitHub cannot be reached."));
+        let before = std::fs::read_to_string(p.app.cfg.with_file_name("fan-control.json")).unwrap();
+        assert!(!before.contains("autoUpdate"), "{before}");
     }
     #[test]
     fn a_laptop_shows_the_reading_of_now_not_the_logs_last_line() {

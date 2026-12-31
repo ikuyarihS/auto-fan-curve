@@ -123,6 +123,12 @@ jobs:
             $null = $p.Handle
             if (-not $p.WaitForExit(30000)) { $p.Kill(); throw "$e $a did not end" }
             if ($p.ExitCode -ne 0) { throw "$e $a ended with $($p.ExitCode)" }
+            # an update takes a program only by this mark
+            $v = if ($e -eq 'fan-curve.exe') { '-Version' } else { '--version' }
+            $p = Start-Process "dist\pkg\$e" $v -PassThru -NoNewWindow -RedirectStandardOutput "dist\$e.version.txt"
+            $null = $p.Handle
+            if (-not $p.WaitForExit(30000)) { $p.Kill(); throw "$e $v did not end" }
+            if ((Get-Content "dist\$e.version.txt" -Raw).Trim() -ne "<afc-version $e $env:VER>") { throw "$e does not say that it is $env:VER" }
           }
           Compress-Archive dist\pkg\* "dist\auto-fan-curve-rust-$env:VER.zip"
 

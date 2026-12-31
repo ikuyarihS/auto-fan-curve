@@ -13,12 +13,13 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub fn exe_dir() -> PathBuf {
     std::env::current_exe().ok().and_then(|p| p.parent().map(|p| p.to_path_buf())).unwrap_or_default()
 }
+/// a copy kept by an update (update\<version>) looks from the folder of the two programs, as they do
 fn up(name: &str) -> Option<PathBuf> {
-    exe_dir().ancestors().take(6).map(|d| d.join(name)).find(|p| p.is_file())
+    crate::update::dir().ancestors().take(6).map(|d| d.join(name)).find(|p| p.is_file())
 }
 /// fan-curve.json next to the exe or up to five folders above it, else where a first run writes it
 pub fn find_config() -> PathBuf {
-    up("fan-curve.json").or_else(|| up("fan-curve.ps1").or_else(|| up("fan-curve.exe")).map(|p| p.with_file_name("fan-curve.json"))).unwrap_or_else(|| exe_dir().join("fan-curve.json"))
+    up("fan-curve.json").or_else(|| up("fan-curve.ps1").or_else(|| up("fan-curve.exe")).map(|p| p.with_file_name("fan-curve.json"))).unwrap_or_else(|| crate::update::dir().join("fan-curve.json"))
 }
 /// the config the fan task runs with
 pub fn is_live(cfg: &Path) -> bool {
@@ -83,18 +84,20 @@ fn com() {
 pub fn task_name() -> String {
     std::env::var("FANCURVE_TEST_TASK").ok().filter(|n| !n.is_empty()).unwrap_or("RazerFanCurve".into())
 }
-fn with_task<R>(f: impl FnOnce(&windows::Win32::System::TaskScheduler::IRegisteredTask) -> windows::core::Result<R>) -> Result<R, Task> {
-    use windows::core::BSTR;
+fn with_root<R>(f: impl FnOnce(&windows::Win32::System::TaskScheduler::ITaskFolder) -> windows::core::Result<R>) -> windows::core::Result<R> {
     use windows::Win32::System::Com::*;
     use windows::Win32::System::TaskScheduler::*;
     use windows::Win32::System::Variant::VARIANT;
     com();
-    let r = (|| unsafe {
+    unsafe {
         let s: ITaskService = CoCreateInstance(&TaskScheduler, None, CLSCTX_INPROC_SERVER)?;
         let e = VARIANT::default();
         s.Connect(&e, &e, &e, &e)?;
-        f(&s.GetFolder(&BSTR::from("\\"))?.GetTask(&BSTR::from(task_name()))?)
-    })();
+        f(&s.GetFolder(&windows::core::BSTR::from("\\"))?)
+    }
+}
+fn with_task<R>(f: impl FnOnce(&windows::Win32::System::TaskScheduler::IRegisteredTask) -> windows::core::Result<R>) -> Result<R, Task> {
+    let r = with_root(|r| unsafe { f(&r.GetTask(&windows::core::BSTR::from(task_name()))?) });
     r.map_err(|e| if e.code().0 as u32 == 0x8007_0002 { Task::new("NotFound", "") } else { Task::new("Error", e.message()) })
 }
 /// tests: a folder that stands for the task (state.txt, log.txt), so the real one is never reached
@@ -104,7 +107,17 @@ fn stub() -> Option<PathBuf> {
 fn stub_row(d: &Path, s: &str) {
     let _ = crate::files::append(&d.join("log.txt"), &format!("{} {s}\n", std::process::id()));
 }
+/// tests of the update: the file "real" in the stand-in folder makes it start the engine of this folder (a simulated PC)
+fn stub_runs(d: &Path) -> bool {
+    d.join("real").exists() && !win::is_admin()
+}
+fn stub_engine(d: &Path) -> Option<win::Proc> {
+    std::fs::read_to_string(d.join("pid.txt")).ok()?.trim().parse().ok().and_then(win::Proc::open).filter(|p| !p.gone(0))
+}
 pub fn query() -> Task {
+    if let Some(d) = stub().filter(|d| stub_runs(d)) {
+        return Task::new(if stub_engine(&d).is_some() { "Running" } else { "Ready" }, "");
+    }
     if let Some(d) = stub() {
         let mut s = std::fs::read_to_string(d.join("state.txt")).unwrap_or("NotFound".into()).trim().to_string();
         // the stand-in fan task obeys the stop request, unless it is one that does not
@@ -137,6 +150,15 @@ fn run_task() -> Result<(), Task> {
             let _ = std::fs::write(d.join("startfails"), (left - 1).to_string());
             stub_row(&d, "start refused");
             return Err(Task::new("Error", "refused"));
+        }
+        if stub_runs(&d) {
+            use std::os::windows::process::CommandExt;
+            let mut c = std::process::Command::new(crate::update::dir().join("fan-curve.exe"));
+            c.arg("-Config").arg(find_config()).creation_flags(win::NO_WINDOW).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+            let c = c.spawn().map_err(|e| Task::new("Error", e.to_string()))?;
+            let _ = std::fs::write(d.join("pid.txt"), c.id().to_string());
+            stub_row(&d, &format!("start {}", c.id()));
+            return Ok(());
         }
         let _ = std::fs::write(d.join("state.txt"), "Running");
         stub_row(&d, "start");
@@ -182,6 +204,13 @@ fn ask_stop(cfg: &Path, ms: u64, word: &str) -> bool {
 }
 fn end_task() -> Task {
     let r = match stub() {
+        Some(d) if stub_runs(&d) => {
+            if let Some(p) = stub_engine(&d) {
+                p.kill();
+            }
+            stub_row(&d, "end");
+            Ok(())
+        }
         Some(d) => {
             // one that Windows carries out late
             if let Some(s) = std::fs::read_to_string(d.join("latestop")).ok().and_then(|n| n.trim().parse().ok()) {
@@ -225,6 +254,117 @@ pub fn stop() -> Task {
         }
     }
 }
+// ---- what an update asks of the task ----
+/// Ends the fan task for a moment: it hands the fans back itself, as in a restart; one that does not is ended, and the fans
+/// are handed back for it. `sound`: the program in place is one that can do that
+pub fn pause(sound: bool) -> Result<(), String> {
+    let cfg = find_config();
+    // one that may be broken gets less time to answer: the old one is waiting
+    let own = ask_stop(&cfg, if sound { 20000 } else { 6000 }, "restart");
+    if !own {
+        let t = end_task();
+        if t.state == "Error" || t.running() {
+            return Err(format!("the fan task did not stop{}", if t.detail.is_empty() { String::new() } else { format!(": {}", t.detail) }));
+        }
+    }
+    if !wait_lock_free(15000) {
+        return Err("another fan control runs".into());
+    }
+    // a record that is still there names fans nobody handed back
+    if sound && (!own || unreturned()) {
+        restore_auto(&cfg)?;
+    }
+    Ok(())
+}
+pub fn unreturned() -> bool {
+    find_config().with_file_name("fan-defaults.json").exists()
+}
+/// no restart of the task by the window while this is held
+pub fn hold_restart() -> Option<win::Mutex> {
+    let t0 = Instant::now();
+    loop {
+        let (l, made) = win::Mutex::new(&restart_lock());
+        if made || t0.elapsed() > Duration::from_secs(150) {
+            return l;
+        }
+        drop(l);
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+/// the program the fan task runs; None = there is no such task
+pub fn task_program() -> Result<Option<String>, String> {
+    use windows::core::Interface;
+    use windows::Win32::System::TaskScheduler::*;
+    if stub().is_some() {
+        return Ok(None);
+    }
+    let r = with_task(|t| unsafe {
+        let a: IExecAction = t.Definition()?.Actions()?.get_Item(1)?.cast()?;
+        let mut p = Default::default();
+        a.Path(&mut p)?;
+        Ok(p.to_string())
+    });
+    match r {
+        Ok(p) => Ok(Some(p)),
+        Err(t) if t.state == "NotFound" => Ok(None),
+        Err(t) => Err(format!("the fan task cannot be read: {}", t.detail)),
+    }
+}
+fn recovery_name() -> String {
+    task_name() + "-update"
+}
+fn xml(s: &str) -> String {
+    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+}
+fn recovery_who(user: &str, group: &str) -> String {
+    match (user, group) {
+        ("", "") => "<GroupId>S-1-5-32-544</GroupId>".into(),
+        ("", g) => format!("<GroupId>{}</GroupId>", xml(g)),
+        (u, _) => format!("<UserId>{}</UserId><LogonType>InteractiveToken</LogonType>", xml(u)),
+    }
+}
+fn recovery_xml(exe: &str, who: &str, from: &str) -> String {
+    format!(
+        r#"<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task"><RegistrationInfo><Description>Auto Fan Curve: puts the old version back when an update is cut off. Gone when the update is done.</Description></RegistrationInfo><Triggers><LogonTrigger><Enabled>true</Enabled></LogonTrigger><TimeTrigger><Repetition><Interval>PT1M</Interval><StopAtDurationEnd>false</StopAtDurationEnd></Repetition><StartBoundary>{from}</StartBoundary><Enabled>true</Enabled></TimeTrigger></Triggers><Principals><Principal id="A">{who}<RunLevel>HighestAvailable</RunLevel></Principal></Principals><Settings><MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy><DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries><StopIfGoingOnBatteries>false</StopIfGoingOnBatteries><StartWhenAvailable>true</StartWhenAvailable><ExecutionTimeLimit>PT0S</ExecutionTimeLimit><Priority>5</Priority></Settings><Actions Context="A"><Exec><Command>{}</Command><Arguments>--updater recover</Arguments></Exec></Actions></Task>"#,
+        xml(exe)
+    )
+}
+/// Windows starts `exe` --updater recover after each sign-in and once a minute, from a minute from now on
+pub fn set_recovery(exe: &Path) -> Result<(), String> {
+    if let Some(d) = stub() {
+        return std::fs::write(d.join("recovery.txt"), exe.to_string_lossy().as_bytes()).map_err(|e| e.to_string());
+    }
+    use windows::core::BSTR;
+    use windows::Win32::System::TaskScheduler::*;
+    // the account of the fan task; without one, whichever admin is signed in
+    let who = with_task(|t| unsafe {
+        let p = t.Definition()?.Principal()?;
+        let (mut u, mut g) = (BSTR::new(), BSTR::new());
+        p.UserId(&mut u)?;
+        let _ = p.GroupId(&mut g);
+        Ok((u.to_string(), g.to_string()))
+    });
+    let (user, group) = who.unwrap_or_default();
+    put_recovery(&recovery_xml(&exe.to_string_lossy(), &recovery_who(&user, &group), &win::now().plus(60.0).iso()), TASK_CREATE_OR_UPDATE.0)
+}
+fn put_recovery(xml: &str, how: i32) -> Result<(), String> {
+    use windows::core::BSTR;
+    use windows::Win32::System::TaskScheduler::*;
+    use windows::Win32::System::Variant::VARIANT;
+    let e = VARIANT::default();
+    with_root(|f| unsafe { f.RegisterTask(&BSTR::from(recovery_name()), &BSTR::from(xml), how, &e, &e, TASK_LOGON_NONE, &e).map(|_| ()) }).or_else(|e| match e.code().is_ok() {
+        true => Ok(()), // only looked at: fine, and there is no task to hand back
+        false => Err(e.message()),
+    })
+}
+pub fn drop_recovery() {
+    if let Some(d) = stub() {
+        let _ = std::fs::remove_file(d.join("recovery.txt"));
+        return;
+    }
+    let _ = with_root(|f| unsafe { f.DeleteTask(&windows::core::BSTR::from(recovery_name()), 0) });
+}
+
 fn restart_lock() -> String {
     lock_name() + ".restart"
 }
@@ -342,17 +482,23 @@ pub fn finish_restart(always: bool) -> Task {
     t
 }
 pub fn run_control(cfg: &Path, args: &[&str], ms: u64) -> Result<win::Out, String> {
-    let p = control_program(cfg).ok_or("fan-curve.exe not found next to the app")?;
+    run_engine(&control_program(cfg).ok_or("fan-curve.exe not found next to the app")?, cfg, args, ms)
+}
+fn run_engine(p: &Path, cfg: &Path, args: &[&str], ms: u64) -> Result<win::Out, String> {
     let mut a: Vec<String> = args.iter().map(|s| s.to_string()).collect();
     a.extend(["-Config".to_string(), std::path::absolute(cfg).map_err(|e| e.to_string())?.to_string_lossy().into_owned()]);
     win::run(&p.to_string_lossy(), &a, ms).map_err(|e| e.to_string())?.ok_or(format!("{} did not finish in {} s and was ended", p.display(), ms / 1000))
 }
 pub fn restore_auto(cfg: &Path) -> Result<(), String> {
+    restore_auto_by(&control_program(cfg).ok_or("fan-curve.exe not found next to the app")?, cfg)
+}
+/// the fans back to the board, by this copy of fan-curve.exe
+pub fn restore_auto_by(engine: &Path, cfg: &Path) -> Result<(), String> {
     if !cfg.exists() {
         return Err("no fan-curve.json found, so the fan backend is unknown".into());
     }
     for _ in 0..4 {
-        let r = run_control(cfg, &["-RestoreAuto"], 60000)?;
+        let r = run_engine(engine, cfg, &["-RestoreAuto"], 60000)?;
         match r.code {
             0 => return Ok(()),
             4 => {
@@ -563,6 +709,10 @@ fn latest(repo: &str, stub: &str, path: &str, asset: &dyn Fn(&str) -> bool) -> R
     Ok(Release { ver: v, url })
 }
 pub fn check_update() -> Result<Release, String> {
+    if std::env::var("FANCURVE_UPDATE_FEED").unwrap_or_default().is_empty() {
+        // what the update itself would take
+        return crate::update::newest().map(|r| Release { ver: r.ver, url: format!("{RELEASES}/tag/rust-v{}", ver_text(r.ver)) });
+    }
     // 2.x is out as pre-releases, which releases/latest leaves out
     latest("ikuyarihS/auto-fan-curve", "FANCURVE_UPDATE_FEED", "releases?per_page=30", &|n| n.ends_with(".zip"))
 }
@@ -769,6 +919,23 @@ pub fn new_toasts(cfg: &Path) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// Windows itself reads the task of an update; nothing is registered
+    #[test]
+    fn windows_takes_the_task_that_looks_after_an_update() {
+        std::env::set_var("FANCURVE_TEST_TASK", "FanCurveUnitTest");
+        const LOOK_ONLY: i32 = 1;
+        for who in ["<GroupId>S-1-5-32-544</GroupId>", "<UserId>S-1-5-18</UserId>", "<UserId>S-1-5-18</UserId><LogonType>InteractiveToken</LogonType>"] {
+            let x = recovery_xml(r"C:\Program Files (x86)\a & b\update\2.4.0\FanCurveApp.exe", who, &win::now().plus(60.0).iso());
+            assert_eq!(put_recovery(&x, LOOK_ONLY), Ok(()), "{who}");
+        }
+        assert!(put_recovery("<Task/>", LOOK_ONLY).is_err());
+        // whatever a name holds, the task stays whole: at worst Windows does not know the account
+        assert_eq!(recovery_who(r"PC\Tom & <Jerry>", "x"), r"<UserId>PC\Tom &amp; &lt;Jerry&gt;</UserId><LogonType>InteractiveToken</LogonType>");
+        assert_eq!((recovery_who("", "R&D").as_str(), recovery_who("", "").as_str()), ("<GroupId>R&amp;D</GroupId>", "<GroupId>S-1-5-32-544</GroupId>"));
+        let whole = |who: &str| put_recovery(&recovery_xml("a.exe", who, &win::now().iso()), LOOK_ONLY).err().unwrap_or_default();
+        let broken = whole("<UserId>Tom & Jerry</UserId>");
+        assert!(!broken.is_empty() && whole(&recovery_who("Tom & Jerry", "")) != broken);
+    }
     #[test]
     fn toasts_once_per_raise() {
         let i = |id: &str, s: &str| crate::obj! { "id" => id, "since" => s, "message" => id };

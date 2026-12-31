@@ -3,6 +3,14 @@
 - Two programs of 1.2 and 4.7 MB; no .NET, no browser engine, no graphics driver. About 10 MB of private memory for all three processes with the window closed.
 - If the control loop crashes or hangs, a watcher hands the fans back to the board and starts it again. Helper programs end with it.
 
+**New in 2.4.0: it updates itself.** Settings, About has "Update now": one press and one question of Windows, then it downloads, checks and installs, and the window opens again in the new version. No page, no zip. If the new version does not drive your fans within 30 seconds, or stops doing so in the first rounds, the old one is put back and started by itself, also after a power cut in the middle, and the card says so. Your settings and what it learned are not touched.
+
+**New in 2.4.0:** "Update by itself" in the same place, off until you turn it on. It looks once a day and installs without a question, but only while the PC is cool and calm: not in a game, not with a full screen program in front, not while the CPU works hard, not in a call or a recording as far as it can see one, not right after a start or a wake-up.
+
+**New in 2.4.0:** "Go back to x" puts the version before this one in place again.
+
+**Coming from 2.3.1 or older:** put this version in by hand one last time. Exit the app, turn the fan task off, unpack the zip over the old files and start the app.
+
 **Fixed in 2.3.1: over the target the fans go up.** With the CPU 11 °C over its target the fans could stay at 70% "for the least noise": a table of past temperatures, read while the PC had more or less to do, said that more fan does not help. That rule is gone, and a table learned before does no harm; nothing has to be reset. 5 °C or more over the CPU or GPU target for about 20 seconds now brings the fans up within about a minute, to full speed if it takes that, also past what the profile takes off ("offsetPct") or lets learning add ("learnUpPct"); 3 to 5 °C over does the same at a slower pace. A highest speed you set for a fan, a pinned fan, "Adjust on the fly" turned off and the limit for too hot work as before, and a short spike still does not make the fans jump. The same goes for the one fan of a laptop. **So the fans get louder under load**, and stay at full speed for as long as the target is out of reach. For less noise raise "Keep CPU under", or set a highest speed for the fan.
 
 **Changed in 2.3.1:** the fans come down slowly after that: they stay up until it was under the target for 90 seconds, then go down 1 to 5% every 30 seconds, so a load that comes and goes does not make them rise and fall. After a load, short bursts now and then do not hold them up: they go down 1 to 2% every 30 seconds. The text says what happens: "11 C over target: fan up to 90%", or "at full speed, still 6 C over: more fan cannot cool it further".
@@ -73,4 +81,4 @@
 
 - Works with boards that have an ITE Super I/O chip (most Gigabyte boards, some ASRock, MSI and Biostar), with Razer laptops and with Lenovo ThinkPads. On other boards stay on 1.x. Laptops of other makers (Asus, Dell, HP, MSI) are not supported: temperatures are shown and nothing is written to them, as each has a hidden way of its own to the fan.
 - Needs the PawnIO driver, as 1.x does, and an installed 1.x for its settings file.
-- It does not update itself, and 1.x does not offer it as an update.
+- It updates itself from 2.4.0 on. 1.x does not offer it as an update.

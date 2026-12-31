@@ -416,6 +416,83 @@ pub fn is_admin() -> bool {
         ok && e.TokenIsElevated != 0
     }
 }
+/// a security descriptor from its text; freed when dropped
+struct Rules(*mut core::ffi::c_void);
+impl Drop for Rules {
+    fn drop(&mut self) {
+        unsafe { LocalFree(self.0) };
+    }
+}
+const DACL_AND_OWNER: u32 = windows_sys::Win32::Security::OWNER_SECURITY_INFORMATION | windows_sys::Win32::Security::DACL_SECURITY_INFORMATION;
+fn rules(sddl: &str) -> Result<Rules, String> {
+    use windows_sys::Win32::Security::Authorization::*;
+    let mut d = std::ptr::null_mut();
+    let ok = unsafe { ConvertStringSecurityDescriptorToSecurityDescriptorW(wide(sddl).as_ptr(), SDDL_REVISION_1, &mut d, std::ptr::null_mut()) };
+    if ok != 0 { Ok(Rules(d)) } else { Err(std::io::Error::last_os_error().to_string()) }
+}
+fn rules_text(d: *mut core::ffi::c_void) -> String {
+    use windows_sys::Win32::Security::Authorization::*;
+    unsafe {
+        let (mut s, mut n) = (std::ptr::null_mut(), 0);
+        if ConvertSecurityDescriptorToStringSecurityDescriptorW(d, SDDL_REVISION_1, DACL_AND_OWNER, &mut s, &mut n) == 0 {
+            return String::new();
+        }
+        let t = String::from_utf16_lossy(std::slice::from_raw_parts(s, n as usize)).trim_end_matches('\0').to_string();
+        LocalFree(s as _);
+        t
+    }
+}
+fn open_ruled(p: &std::path::Path, access: u32, share: u32, make: u32, flags: u32, d: Option<&Rules>) -> std::io::Result<std::fs::File> {
+    use std::os::windows::io::FromRawHandle;
+    use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
+    let sa = SECURITY_ATTRIBUTES { nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32, lpSecurityDescriptor: d.map_or(std::ptr::null_mut(), |d| d.0), bInheritHandle: 0 };
+    let h = unsafe { windows_sys::Win32::Storage::FileSystem::CreateFileW(wide(p).as_ptr(), access, share, &sa, make, flags, std::ptr::null_mut()) };
+    if h == INVALID_HANDLE_VALUE { Err(std::io::Error::last_os_error()) } else { Ok(unsafe { std::fs::File::from_raw_handle(h) }) }
+}
+/// Admins and Windows itself may write, everybody on the PC may read; whoever owns a file in it gets nothing extra
+const ADMIN_FOLDER: &str = "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)(A;OICI;RC;;;OW)";
+/// The folder `p` that only admins can write, made when it is not there. Held open: nobody can rename it, or a folder above it,
+/// until the handle is dropped. Err = one is there that was made by somebody else, or Windows cannot guard it
+pub fn admin_folder(p: &std::path::Path) -> Result<std::fs::File, String> {
+    guarded_folder(p, ADMIN_FOLDER)
+}
+fn guarded_folder(p: &std::path::Path, sddl: &str) -> Result<std::fs::File, String> {
+    use std::os::windows::fs::MetadataExt;
+    use windows_sys::Win32::Security::Authorization::*;
+    use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
+    use windows_sys::Win32::Storage::FileSystem::*;
+    let want = rules(sddl)?;
+    let sa = SECURITY_ATTRIBUTES { nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32, lpSecurityDescriptor: want.0, bInheritHandle: 0 };
+    unsafe {
+        if CreateDirectoryW(wide(p).as_ptr(), &sa) == 0 && GetLastError() != ERROR_ALREADY_EXISTS {
+            return Err(std::io::Error::last_os_error().to_string());
+        }
+    }
+    let f = open_ruled(p, FILE_GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, None).map_err(|e| e.to_string())?;
+    let a = f.metadata().map_err(|e| e.to_string())?.file_attributes();
+    if a & FILE_ATTRIBUTE_DIRECTORY == 0 || a & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Err(format!("{} is no plain folder", p.display()));
+    }
+    let mut d = std::ptr::null_mut();
+    let r = unsafe { GetSecurityInfo(f.as_raw_handle(), SE_FILE_OBJECT, DACL_AND_OWNER, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), &mut d) };
+    if r != 0 {
+        return Err(format!("Windows error {r}"));
+    }
+    let have = Rules(d);
+    // Windows adds a flag of its own to the text ("AI")
+    let plain = |t: String| t.replace("D:PAI(", "D:P(");
+    let (have, want) = (plain(rules_text(have.0)), plain(rules_text(want.0)));
+    if have.is_empty() || have != want {
+        return Err(format!("{} is not guarded: {have}", p.display()));
+    }
+    Ok(f)
+}
+/// a file that one program at a time holds; with admin rights nobody else can even open it
+pub fn admin_file(p: &std::path::Path) -> Result<std::fs::File, String> {
+    use windows_sys::Win32::Storage::FileSystem::*;
+    let d = if is_admin() { Some(rules("O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)")?) } else { None };
+    open_ruled(p, FILE_GENERIC_READ | FILE_GENERIC_WRITE, 0, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, d.as_ref()).map_err(|e| e.to_string())
+}
 /// Some(true) = a battery (a laptop, or a UPS Windows lists as one); None = Windows does not say
 pub fn battery() -> Option<bool> {
     unsafe {
@@ -442,6 +519,50 @@ pub fn reg_text(sub: &str, name: &str) -> Option<String> {
     let mut n = std::mem::size_of_val(&b) as u32;
     let r = unsafe { RegGetValueW(HKEY_LOCAL_MACHINE, wide(sub).as_ptr(), wide(name).as_ptr(), RRF_RT_REG_SZ, std::ptr::null_mut(), b.as_mut_ptr() as *mut _, &mut n) };
     (r == 0).then(|| from_wide(&b))
+}
+/// The programs that use the microphone, the camera or a screen recording of Windows now, as Windows itself notes it for the
+/// signed-in user. A program that is gone does not count, whatever its last note says
+pub fn listens() -> Vec<String> {
+    const STORE: &str = r"Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore";
+    let subs = |path: &str| {
+        let mut v = vec![];
+        unsafe {
+            let mut k = std::ptr::null_mut();
+            if RegOpenKeyExW(HKEY_CURRENT_USER, wide(path).as_ptr(), 0, KEY_READ, &mut k) == 0 {
+                let mut b = [0u16; 512];
+                let mut n = b.len() as u32;
+                while RegEnumKeyExW(k, v.len() as u32, b.as_mut_ptr(), &mut n, std::ptr::null(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut()) == 0 {
+                    v.push(String::from_utf16_lossy(&b[..n as usize]));
+                    n = b.len() as u32;
+                }
+                RegCloseKey(k);
+            }
+        }
+        v
+    };
+    let time = |path: &str, name: &str| {
+        let (mut t, mut n) = (0u64, 8u32);
+        (unsafe { RegGetValueW(HKEY_CURRENT_USER, wide(path).as_ptr(), wide(name).as_ptr(), RRF_RT_REG_QWORD, std::ptr::null_mut(), &mut t as *mut u64 as *mut _, &mut n) } == 0).then_some(t)
+    };
+    let mut v = vec![];
+    let mut run: Option<Vec<String>> = None;
+    for what in ["microphone", "webcam", "graphicsCaptureProgrammatic", "graphicsCaptureWithoutBorder"] {
+        for own in ["", r"\NonPackaged"] {
+            let at = format!(r"{STORE}\{what}{own}");
+            for s in subs(&at) {
+                let p = format!(r"{at}\{s}");
+                if time(&p, "LastUsedTimeStart").is_none_or(|t| t == 0) || time(&p, "LastUsedTimeStop") != Some(0) {
+                    continue;
+                }
+                let exe = s.rsplit('#').next().unwrap_or("").to_lowercase();
+                let run = run.get_or_insert_with(|| processes().into_iter().map(|p| p.2.to_lowercase()).collect());
+                if own.is_empty() || run.contains(&exe) {
+                    v.push(s);
+                }
+            }
+        }
+    }
+    v
 }
 /// (idle, all) CPU time of the whole PC so far
 pub fn cpu_times() -> (u64, u64) {
@@ -601,6 +722,24 @@ unsafe fn session_window(tx: &std::sync::mpsc::Sender<Result<(), String>>) {
 // ---- HTTPS ----
 /// GET over WinHTTP with a limit per step; Err says why. `max` bytes at most
 pub fn https_get(url: &str, sec: u32, max: usize) -> Result<(u32, Vec<u8>), String> {
+    get(url, sec, max, &Get::default(), &mut |_, _| true)
+}
+#[derive(Clone, Copy)]
+pub struct Get {
+    /// go where the answer points to (never from https to http)
+    pub redirects: bool,
+    /// the server's certificate must also hold with the roots of this PC alone, without the ones a user added for himself
+    pub pc_roots: bool,
+    /// http, and only to this PC itself (tests)
+    pub local: bool,
+}
+impl Default for Get {
+    fn default() -> Get {
+        Get { redirects: true, pc_roots: false, local: false }
+    }
+}
+/// `seen(bytes so far, bytes in all or 0)` false = given up
+pub fn get(url: &str, sec: u32, max: usize, how: &Get, seen: &mut dyn FnMut(usize, usize) -> bool) -> Result<(u32, Vec<u8>), String> {
     struct H(*mut core::ffi::c_void);
     impl Drop for H {
         fn drop(&mut self) {
@@ -610,28 +749,44 @@ pub fn https_get(url: &str, sec: u32, max: usize) -> Result<(u32, Vec<u8>), Stri
         }
     }
     let err = |w: &str| format!("{w} failed (Windows error {})", unsafe { GetLastError() });
-    let (host, path) = match url.strip_prefix("https://") {
-        Some(r) => r.split_once('/').map(|(h, p)| (h, format!("/{p}"))).unwrap_or((r, "/".into())),
-        None => return Err("not an https address".into()),
+    let local = url.strip_prefix("http://127.0.0.1:").filter(|_| how.local);
+    let (host, port, path) = match (url.strip_prefix("https://"), local) {
+        (Some(r), _) => r.split_once('/').map(|(h, p)| (h, 443, format!("/{p}"))).unwrap_or((r, 443, "/".into())),
+        (_, Some(r)) => r.split_once('/').and_then(|(n, p)| Some(("127.0.0.1", n.parse().ok()?, format!("/{p}")))).ok_or("not an address")?,
+        _ => return Err("not an https address".into()),
     };
     unsafe {
-        let s = H(WinHttpOpen(wide("auto-fan-curve").as_ptr(), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, std::ptr::null(), std::ptr::null(), 0));
+        let s = H(WinHttpOpen(wide("auto-fan-curve").as_ptr(), if local.is_some() { WINHTTP_ACCESS_TYPE_NO_PROXY } else { WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY }, std::ptr::null(), std::ptr::null(), 0));
         if s.0.is_null() {
             return Err(err("open"));
         }
         let ms = (sec * 1000) as i32;
         WinHttpSetTimeouts(s.0, ms, ms, ms, ms);
-        let c = H(WinHttpConnect(s.0, wide(host).as_ptr(), 443, 0));
-        let r = H(WinHttpOpenRequest(c.0, wide("GET").as_ptr(), wide(&path).as_ptr(), std::ptr::null(), std::ptr::null(), std::ptr::null(), WINHTTP_FLAG_SECURE));
+        let c = H(WinHttpConnect(s.0, wide(host).as_ptr(), port, 0));
+        let r = H(WinHttpOpenRequest(c.0, wide("GET").as_ptr(), wide(&path).as_ptr(), std::ptr::null(), std::ptr::null(), std::ptr::null(), if local.is_some() { 0 } else { WINHTTP_FLAG_SECURE }));
         if r.0.is_null() {
             return Err(err("request"));
+        }
+        if !how.redirects {
+            let v = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
+            if WinHttpSetOption(r.0, WINHTTP_OPTION_REDIRECT_POLICY, &v as *const _ as *const _, 4) == 0 {
+                return Err(err("request"));
+            }
         }
         if WinHttpSendRequest(r.0, std::ptr::null(), 0, std::ptr::null(), 0, 0, 0) == 0 || WinHttpReceiveResponse(r.0, std::ptr::null_mut()) == 0 {
             return Err(err("connection"));
         }
-        let mut code = 0u32;
-        let mut n = 4u32;
-        WinHttpQueryHeaders(r.0, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, std::ptr::null(), &mut code as *mut _ as *mut _, &mut n, std::ptr::null_mut());
+        // after a redirect it is another server that answers, with a certificate of its own
+        if how.pc_roots && local.is_none() && !final_host(r.0).is_some_and(|h| pc_trusts(r.0, &h)) {
+            return Err("the certificate of the server is not one this PC trusts".into());
+        }
+        let number = |what: u32| {
+            let (mut v, mut n) = (0u32, 4u32);
+            let ok = WinHttpQueryHeaders(r.0, what | WINHTTP_QUERY_FLAG_NUMBER, std::ptr::null(), &mut v as *mut _ as *mut _, &mut n, std::ptr::null_mut()) != 0;
+            ok.then_some(v)
+        };
+        let code = number(WINHTTP_QUERY_STATUS_CODE).unwrap_or(0);
+        let all = number(WINHTTP_QUERY_CONTENT_LENGTH).unwrap_or(0) as usize;
         let mut out = vec![];
         let mut b = vec![0u8; 16384];
         loop {
@@ -646,9 +801,61 @@ pub fn https_get(url: &str, sec: u32, max: usize) -> Result<(u32, Vec<u8>), Stri
             if out.len() > max {
                 return Err("the answer is too large".into());
             }
+            if !seen(out.len(), all) {
+                return Err("it took too long".into());
+            }
         }
         Ok((code, out))
     }
+}
+/// the server that gave the answer; None = not over https
+unsafe fn final_host(request: *mut core::ffi::c_void) -> Option<String> {
+    let mut b = vec![0u16; 8192];
+    let mut n = (b.len() * 2) as u32;
+    if WinHttpQueryOption(request, WINHTTP_OPTION_URL, b.as_mut_ptr() as *mut _, &mut n) == 0 {
+        return None;
+    }
+    let u = String::from_utf16_lossy(&b[..b.iter().position(|c| *c == 0).unwrap_or(0)]);
+    let h = u.strip_prefix("https://")?.split(['/', '?', '#']).next()?.trim_end_matches(":443").to_string();
+    (!h.is_empty() && h.bytes().all(|b| b.is_ascii_alphanumeric() || b".-".contains(&b))).then_some(h)
+}
+/// does the server's certificate hold for `host` with the roots of the machine only?
+unsafe fn pc_trusts(request: *mut core::ffi::c_void, host: &str) -> bool {
+    use windows_sys::Win32::Security::Cryptography::*;
+    let mut cert: *const CERT_CONTEXT = std::ptr::null();
+    let mut n = std::mem::size_of_val(&cert) as u32;
+    if WinHttpQueryOption(request, WINHTTP_OPTION_SERVER_CERT_CONTEXT, &mut cert as *mut _ as *mut _, &mut n) == 0 || cert.is_null() {
+        return false;
+    }
+    let mut para = std::mem::zeroed::<CERT_CHAIN_PARA>();
+    para.cbSize = std::mem::size_of_val(&para) as u32;
+    let mut chain: *mut CERT_CHAIN_CONTEXT = std::ptr::null_mut();
+    let mut ok = false;
+    // HCCE_LOCAL_MACHINE
+    let machine = 1 as HCERTCHAINENGINE;
+    if CertGetCertificateChain(machine, cert, std::ptr::null(), (*cert).hCertStore, &para, 0, std::ptr::null(), &mut chain) != 0 {
+        let mut name = wide(host);
+        let mut ssl = std::mem::zeroed::<HTTPSPolicyCallbackData>();
+        ssl.Anonymous.cbStruct = std::mem::size_of_val(&ssl) as u32;
+        ssl.dwAuthType = AUTHTYPE_SERVER;
+        ssl.pwszServerName = name.as_mut_ptr();
+        let mut p = std::mem::zeroed::<CERT_CHAIN_POLICY_PARA>();
+        p.cbSize = std::mem::size_of_val(&p) as u32;
+        p.pvExtraPolicyPara = &mut ssl as *mut _ as *mut _;
+        let mut st = std::mem::zeroed::<CERT_CHAIN_POLICY_STATUS>();
+        st.cbSize = std::mem::size_of_val(&st) as u32;
+        ok = CertVerifyCertificateChainPolicy(CERT_CHAIN_POLICY_SSL, chain, &p, &mut st) != 0 && st.dwError == 0;
+        CertFreeCertificateChain(chain);
+    }
+    CertFreeCertificateContext(cert);
+    ok
+}
+/// the SHA-256 in hex; "" = Windows could not work it out
+pub fn sha256(b: &[u8]) -> String {
+    use windows_sys::Win32::Security::Cryptography::*;
+    let mut h = [0u8; 32];
+    let r = unsafe { BCryptHash(BCRYPT_SHA256_ALG_HANDLE, std::ptr::null_mut(), 0, b.as_ptr(), b.len() as u32, h.as_mut_ptr(), 32) };
+    if r == 0 { h.iter().map(|b| format!("{b:02x}")).collect() } else { String::new() }
 }
 
 /// a named shared memory block, read only (HWiNFO)
@@ -690,5 +897,48 @@ impl Drop for View {
             UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: self.p as *mut _ });
             CloseHandle(self.h);
         }
+    }
+}
+
+#[cfg(test)]
+mod update_tests {
+    use super::*;
+    /// the same rules as the real folder, but for an owner that a test may name: itself
+    #[test]
+    fn a_folder_somebody_else_made_is_not_taken() {
+        let d = std::env::temp_dir().join(format!("fancurve-guard-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let e = guarded_folder(&d, ADMIN_FOLDER).unwrap_err();
+        let owner = e.split_once("not guarded: O:").unwrap().1.split_once("D:").unwrap().0.to_string();
+        let own = ADMIN_FOLDER.replacen("O:BA", &format!("O:{owner}"), 1);
+        assert!(guarded_folder(&d, &own).is_err(), "the owner is right, who may write is not");
+        let p = d.join("update");
+        let h = guarded_folder(&p, &own).unwrap();
+        assert!(std::fs::rename(&p, d.join("x")).is_err(), "held");
+        assert!(guarded_folder(&p, &own).is_ok(), "the second time it is there already");
+        assert!(guarded_folder(&p, ADMIN_FOLDER).is_err());
+        if !is_admin() {
+            assert!(std::fs::write(p.join("x"), "x").is_err(), "an ordinary program does not write there");
+        }
+        drop(h);
+        let _ = std::fs::remove_dir(&p);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+    /// by hand only: the real server, the first bytes of a real release
+    #[test]
+    #[ignore]
+    fn github_answers_and_its_certificates_hold() {
+        let r = crate::update::newest().unwrap();
+        let mut n = 0;
+        let how = Get { redirects: true, pc_roots: true, local: false };
+        let e = get(&r.url(), 20, 64 << 20, &how, &mut |b, all| {
+            n = b;
+            assert_eq!(all, r.size);
+            false
+        });
+        assert_eq!((e, n > 0), (Err("it took too long".into()), true));
+        let e = get(&r.url(), 20, 1000, &Get { redirects: false, ..how }, &mut |_, _| true).unwrap();
+        assert_eq!(e.0, 302);
     }
 }

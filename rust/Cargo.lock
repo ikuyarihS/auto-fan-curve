@@ -366,10 +366,11 @@ dependencies = [
 
 [[package]]
 name = "auto-fan-curve"
-version = "2.3.1"
+version = "2.4.0"
 dependencies = [
  "egui",
  "egui-winit",
+ "flate2",
  "png",
  "softbuffer",
  "windows",

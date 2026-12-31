@@ -345,10 +345,11 @@ pub struct Control {
     pub pins: Map<i32>,
     pub pin_rpm: Option<f64>,
     pub reset_at: String,
+    pub auto_update: bool,
 }
 impl Default for Control {
     fn default() -> Self {
-        Control { pin: None, learning: true, pins: Map::new(), pin_rpm: None, reset_at: String::new() }
+        Control { pin: None, learning: true, pins: Map::new(), pin_rpm: None, reset_at: String::new(), auto_update: false }
     }
 }
 
@@ -440,6 +441,7 @@ impl Engine {
         if raw.get("resetLearnAt").truthy() {
             n.reset_at = raw.get("resetLearnAt").text();
         }
+        n.auto_update = is_true(raw.get("autoUpdate"));
         let mut ps: Vec<_> = n.pins.0.clone();
         ps.sort_by_key(|x| x.0.to_lowercase());
         self.log(&format!(

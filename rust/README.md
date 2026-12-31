@@ -9,7 +9,7 @@ by), `rpm` and `why` (what the fan does and why while it is not on the curve, or
 Razer laptop `measured` stands beside it: false = through `razer-cli`, where `rpm` is the speed set and nobody read it.
 
 **A preview.** The normal releases still hold `fan-curve.ps1` and the WPF app; this one is a pre-release of its own
-(tag `rust-v2.3.1`), and 1.x does not offer it as an update; 2.x looks for the newest of all releases, pre-releases too. The part that talks to real hardware (`src/board.rs`) has
+(tag `rust-v2.4.0`), and 1.x does not offer it as an update; 2.x looks for the newest of all releases, pre-releases too. The part that talks to real hardware (`src/board.rs`) has
 driven the fans of one real PC only (Gigabyte, ITE IT8689E, Ryzen 7 7800X3D, RTX 5070): start with the shadow mode below.
 
 | Program | Replaces | What runs |
@@ -174,6 +174,59 @@ to 5000 rpm.
 | it answers no read at all | the hand-back is written all the same, for 3 s; the record stays, as nobody can tell that it worked |
 | the embedded controller answers late, or a program was ended in the middle of a read and its answer stands there | a late answer of our own is fetched and thrown away; one that nobody has fetched for 2 s as well (Windows fetches its own within milliseconds) |
 
+## Updates
+
+Settings, About has it all. **Update now** stands beside "Version x is out": one press and one question of Windows, then it
+downloads, checks and installs, and the window opens again by itself in the new version. **Update by itself** (off until you
+turn it on) looks once a day and installs without a question or a window, while fan control is on. **Go back to x** puts the version
+before this one in place again. The same from a console: `FanCurveApp.exe --update check|now|back` and `--update auto on|off`.
+
+By itself it waits for a good moment: not in the first 15 minutes after a start or a wake-up, then 5 minutes in a row with CPU
+and GPU at least 10 °C under their targets, the graphics card mostly idle, the CPU at 50% or less on average, no game with a profile
+rule, no full screen program in front. It also waits while something is recorded or you are in a call, as far as it can see that: a
+program uses the microphone or the camera, or a recorder (OBS, Streamlabs, XSplit, Bandicam, Camtasia) is open. One that listens all the time
+holds it up for as long as it runs; Update now does not wait for any of this.
+By hand it waits only while a temperature that is read is at its hard limit, 10 minutes at most. A temperature that cannot be read is no heat
+and holds up neither.
+
+What happens, step by step (`src/update`):
+
+1. The list of releases is read from `api.github.com/repos/ikuyarihS/auto-fan-curve`, over https. Only a higher version counts, with
+   the tag `rust-v<version>` and the one file `auto-fan-curve-rust-<version>.zip`. The address of the file is built in the program,
+   not taken from the answer.
+2. The zip must have the size and the SHA-256 that GitHub gives for it. Each file in it must be one a release may bring:
+   the two programs, texts, PawnIO modules; never a setting, another program or a path out of the folder. Both programs must carry
+   the version of the tag, and both must run here (`-Version`). Two files of one name are refused. Until now the installed copy was not
+   touched. By itself it does not fetch a release that was refused here again, unless its file on GitHub changes.
+   One that could not be started, as with a virus scanner that holds it, is not refused: it is tried again the next day.
+3. The files that will be replaced are copied to `update\<old version>`, with their SHA-256. `update\journal.json` says what is under
+   way, and a task `RazerFanCurve-update` looks after it, once a minute and after each sign-in.
+4. The fan task stops and hands the fans back to the board. The files are replaced, each in one step: there is never half a file. The
+   fan task starts.
+5. The new engine must drive the same fans as the old one within 30 s. Then it is watched for 3 more whole control rounds and 10 s at
+   least, at its own "Check every": one that hangs, ends or lets go of a fan has failed. That takes 10 s as a rule, and 90 s with a check
+   every 30 s; the fans are driven meanwhile. Time the PC sleeps does not count. Then the window's program follows, the journal is closed and
+   the task of step 3 is deleted.
+
+If anything goes wrong from step 4 on, the old files are put back, checked by their SHA-256, the old engine starts, and the card says why. After a power cut
+or a crash the task of step 3 does the same. A version that failed is not installed by itself again; one that was only cut off gets one
+more try. A file that another program holds (a virus scanner) is not the fault of the version: it is tried again the next day. When the old
+files cannot be put back for that reason, the task of step 3 goes on trying, once a minute, and a broken engine is not started meanwhile: the
+board has the fans, and the card says so.
+
+- `fan-curve.json`, `fan-control.json`, `fan-learn.json` and the other files of your settings are never written, moved or read by an update.
+- An ordinary program cannot steer it. The updater runs with admin rights, takes one word (`now`, `auto`, `back` or `recover`) and
+  no address, path or file, ignores every environment variable of ours, and trusts only certificates the PC itself trusts,
+  not those of one user. The folder `update` can be written by admins only; one that somebody else made is moved aside.
+- That is as good as the folder of the programs. In `Program Files` only admins can write. In a folder every user can write to, another program can
+  replace the two programs with or without an update.
+- The programs are not signed, so the question of Windows says "Unknown publisher".
+- The two programs need a drive with NTFS for it. While the fan task is off the new engine is not tried, only `-Version`, and
+  the card says that.
+- Known limit: when somebody deletes the task `RazerFanCurve-update` by hand and the power then goes in the middle of the exchange, nothing looks
+  at the open journal until the next press of a button. The engine that is there starts at sign-in.
+- 2.3.1 and older cannot update themselves: put 2.4.0 in by hand once (exit the app, turn the fan task off, unpack the zip over the old files).
+
 ## Every program it starts
 
 - `razer-cli`, `nvidia-smi` and HWiNFO run in a Windows job object: they end with the fan task, also after a crash. One
@@ -184,6 +237,8 @@ to 5000 rpm.
   it starts a task that is not running, also when the stop hangs or lands late; refused all that time, it puts the fans back
   on auto and tries once more (at most 2.5 min in all). A second restart, and Turn off, wait
   for the first one.
+- **The update** (`FanCurveApp.exe --updater`, no window) runs outside the job of the program that started it, as it stops both on
+  its way. It ends by itself: after 25 min at most, 3 min once the exchange began. What it left open the task of the update puts right.
 - The window is ended with the tray. A window that stops answering is ended by the tray after 10 to 15 s.
 - Exit finishes a running turn on or off first. The PawnIO installer is the one program that may outlive the app.
 
@@ -237,8 +292,7 @@ place, `first_config` in `src/engine/mod.rs`. A `fan-curve.json` that exists is 
 
 - A short spike does not keep a laptop's fan fast for minutes (see [Short spikes](#short-spikes)), and a floor of 0% from an older version is
   learned again once. The headers of a board are as before.
-- The app checks for updates (at opening and on a click) and opens the release page; it does not install them (the
-  release holds the WPF app).
+- The app updates itself, also without being asked, and can go back one version (see [Updates](#updates)). 1.x installs on a click only.
 - A header the board does not take back is run at 100%. 1.x only logs it.
 - A lost reading never slows a fan and never ends the ceiling it caused, until fan control is turned off and on; a write for a faster fan does not wait for the
   pause after a hung `razer-cli`; the restart of the fan task outlives its window (all three: see Safety).
@@ -268,8 +322,11 @@ py -3 tests\rust_faults.py --exe rust\target\release\fan-curve.exe     # each pa
 py -3 tests\rust_app.py --exe rust\target\release\FanCurveApp.exe      # tray, window and plugin on a hidden desktop
 py -3 tests\rust_spike.py --exe rust\target\release\fan-curve.exe      # short spikes and heat that lasts, against 2.2.0
 py -3 tests\rust_hot.py --exe rust\target\release\fan-curve.exe        # over the target the fans go up, then down calmly
+py -3 tests\rust_update.py --dir rust\target\release --newer <2.4.1> <2.4.2>   # updates, refusals, bad versions, power cuts
 ```
 
+`rust_update.py` has a server on this PC in the place of GitHub. The two folders after `--newer` hold the same two programs, built from a copy of
+the tree with a higher version in `Cargo.toml` and `Cargo.lock`. The program knows that server only while it has no admin rights.
 `rust_compare.py` shows a case as INTENDED when a reading is lost in it (see above; `--strict` counts it as well);
 `--script <fan-curve.ps1>` compares with another script. The tests hold every program they start by its handle: nothing they
 did not start is ended or counted. `rust_compare.py --day <thermal-log.csv>` replays a recorded day as well (about an hour: the script is slow).
