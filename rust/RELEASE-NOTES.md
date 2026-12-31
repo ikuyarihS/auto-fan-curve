@@ -3,6 +3,8 @@
 - Two programs of 2.1 and 7.7 MB; no .NET, no browser engine, no graphics driver. About 10 MB of private memory for all three processes with the window closed.
 - If the control loop crashes or hangs, a watcher hands the fans back to the board and starts it again. Helper programs end with it.
 
+**Fixed in 2.5.1: a PC with the same name as its user can update itself.** "Update now" ended there with "nothing was changed: Windows did not take the task that looks after an update", because Windows took the name of the user for the PC. 2.4.0 and 2.5.0 on such a PC cannot fetch this version: put it in by hand once. Exit the app, turn the fan task off, unpack the zip over the old files and start the app. Any other PC with 2.4.0 or newer updates itself as before.
+
 **New in 2.5.0: the window opens on a live picture.** Heat pushes from the left, each fan pushes back, and where they meet is the temperature. Beside it stand the controls of every day: "Keep CPU under", the profile and learning. Press a fan or a temperature for its details. Every number and chart of before is under "All details", one press away.
 
 **New in 2.5.0: six themes.** Push, Streams, Slabs, Heat against air, Orbit and Threads. Press "Theme" at the top right: each has a small live preview, and one press changes it. Your choice is kept.

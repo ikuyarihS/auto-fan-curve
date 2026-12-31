@@ -416,6 +416,30 @@ pub fn is_admin() -> bool {
         ok && e.TokenIsElevated != 0
     }
 }
+/// the name of this PC, as Windows puts it before the accounts it has itself
+pub fn pc_name() -> String {
+    let mut b = [0u16; 256];
+    let mut n = b.len() as u32;
+    let ok = unsafe { windows_sys::Win32::System::WindowsProgramming::GetComputerNameW(b.as_mut_ptr(), &mut n) };
+    if ok != 0 { from_wide(&b) } else { String::new() }
+}
+/// what Windows knows by this name: its SID, and what it is (SidTypeUser, SidTypeDomain ...)
+pub fn account(name: &str) -> Option<(String, i32)> {
+    use windows_sys::Win32::Security::{Authorization::ConvertSidToStringSidW, LookupAccountNameW};
+    // a SID takes 68 bytes at most
+    let (mut sid, mut dom, mut kind) = ([0u64; 9], [0u16; 1024], 0);
+    let (mut a, mut b) = (std::mem::size_of_val(&sid) as u32, dom.len() as u32);
+    unsafe {
+        let mut s = std::ptr::null_mut();
+        if LookupAccountNameW(std::ptr::null(), wide(name).as_ptr(), sid.as_mut_ptr() as _, &mut a, dom.as_mut_ptr(), &mut b, &mut kind) == 0 || ConvertSidToStringSidW(sid.as_mut_ptr() as _, &mut s) == 0 {
+            return None;
+        }
+        let n = (0..).take_while(|i| *s.add(*i) != 0).count();
+        let t = String::from_utf16_lossy(std::slice::from_raw_parts(s, n));
+        LocalFree(s as _);
+        Some((t, kind))
+    }
+}
 /// a security descriptor from its text; freed when dropped
 struct Rules(*mut core::ffi::c_void);
 impl Drop for Rules {

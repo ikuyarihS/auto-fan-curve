@@ -9,7 +9,7 @@ by), `rpm` and `why` (what the fan does and why while it is not on the curve, or
 Razer laptop `measured` stands beside it: false = through `razer-cli`, where `rpm` is the speed set and nobody read it.
 
 **A preview.** The normal releases still hold `fan-curve.ps1` and the WPF app; this one is a pre-release of its own
-(tag `rust-v2.5.0`), and 1.x does not offer it as an update; 2.x looks for the newest of all releases, pre-releases too. The part that talks to real hardware (`src/board.rs`) has
+(tag `rust-v2.5.1`), and 1.x does not offer it as an update; 2.x looks for the newest of all releases, pre-releases too. The part that talks to real hardware (`src/board.rs`) has
 driven the fans of one real PC only (Gigabyte, ITE IT8689E, Ryzen 7 7800X3D, RTX 5070): start with the shadow mode below.
 
 | Program | Replaces | What runs |
@@ -226,6 +226,7 @@ board has the fans, and the card says so.
 - Known limit: when somebody deletes the task `RazerFanCurve-update` by hand and the power then goes in the middle of the exchange, nothing looks
   at the open journal until the next press of a button. The engine that is there starts at sign-in.
 - 2.3.1 and older cannot update themselves: put 2.4.0 in by hand once (exit the app, turn the fan task off, unpack the zip over the old files).
+- 2.4.0 and 2.5.0 cannot update themselves on a PC with the same name as its user: put 2.5.1 in by hand once, in the same way.
 
 ## Every program it starts
 

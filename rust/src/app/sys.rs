@@ -316,6 +316,25 @@ fn recovery_name() -> String {
 fn xml(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
 }
+fn is_sid(s: &str) -> bool {
+    let p: Vec<&str> = s.split('-').collect();
+    p.len() > 3 && p[0].eq_ignore_ascii_case("S") && p[1..].iter().all(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+/// The SID of the account `name`. The task gives a name without its PC, and on a PC named like its user that name is the PC, no
+/// account: then the one of that name on this PC (`pc`) counts. `find`: what Windows knows by a name (win::account);
+/// `kinds`: what it may be. Not found: the name as it is
+fn account_sid(name: &str, kinds: &[i32], pc: &str, find: &dyn Fn(&str) -> Option<(String, i32)>) -> String {
+    if name.is_empty() || is_sid(name) {
+        return name.into();
+    }
+    let of = |n: &str| find(n).filter(|f| kinds.contains(&f.1)).map(|f| f.0);
+    of(name).or_else(|| if name.contains('\\') { None } else { of(&format!(r"{pc}\{name}")) }).unwrap_or(name.into())
+}
+/// the account of the fan task, for the task of an update
+fn recovery_account(user: &str, group: &str, pc: &str, find: &dyn Fn(&str) -> Option<(String, i32)>) -> String {
+    use windows_sys::Win32::Security::{SidTypeAlias, SidTypeGroup, SidTypeUser, SidTypeWellKnownGroup};
+    recovery_who(&account_sid(user, &[SidTypeUser], pc, find), &account_sid(group, &[SidTypeGroup, SidTypeAlias, SidTypeWellKnownGroup], pc, find))
+}
 fn recovery_who(user: &str, group: &str) -> String {
     match (user, group) {
         ("", "") => "<GroupId>S-1-5-32-544</GroupId>".into(),
@@ -345,7 +364,7 @@ pub fn set_recovery(exe: &Path) -> Result<(), String> {
         Ok((u.to_string(), g.to_string()))
     });
     let (user, group) = who.unwrap_or_default();
-    put_recovery(&recovery_xml(&exe.to_string_lossy(), &recovery_who(&user, &group), &win::now().plus(60.0).iso()), TASK_CREATE_OR_UPDATE.0)
+    put_recovery(&recovery_xml(&exe.to_string_lossy(), &recovery_account(&user, &group, &win::pc_name(), &win::account), &win::now().plus(60.0).iso()), TASK_CREATE_OR_UPDATE.0)
 }
 fn put_recovery(xml: &str, how: i32) -> Result<(), String> {
     use windows::core::BSTR;
@@ -935,6 +954,60 @@ mod tests {
         let whole = |who: &str| put_recovery(&recovery_xml("a.exe", who, &win::now().iso()), LOOK_ONLY).err().unwrap_or_default();
         let broken = whole("<UserId>Tom & Jerry</UserId>");
         assert!(!broken.is_empty() && whole(&recovery_who("Tom & Jerry", "")) != broken);
+    }
+    /// what the fan task says about its account, and the account the task of an update names
+    #[test]
+    fn the_task_of_an_update_names_its_account_by_the_sid() {
+        // what Windows would know; 1 a user, 2 to 5 a group, the PC itself, a group of the PC, one that is always there
+        let known = [
+            ("tom", "S-1-5-21-7", 3), (r"tom\tom", "S-1-5-21-7-1001", 1), // a PC named like its user
+            ("Mary Jane", "S-1-5-21-7-1002", 1), (r"CORP\ann", "S-1-5-21-8-1103", 1), (r"AzureAD\Mary Jane", "S-1-12-1-1-2-3-4", 1),
+            (r"MicrosoftAccount\ann@example.com", "S-1-11-96-1", 1), ("Users", "S-1-5-32-545", 4), (r"tom\Users", "S-1-5-21-7-1003", 1),
+            ("SYSTEM", "S-1-5-18", 5), ("INTERACTIVE", "S-1-5-4", 5), ("Lab", "S-1-5-21-9", 3), (r"tom\Lab", "S-1-5-21-7-1004", 4),
+        ];
+        let asked = std::cell::RefCell::new(vec![]);
+        let find = |n: &str| {
+            asked.borrow_mut().push(n.to_string());
+            known.iter().find(|k| k.0.eq_ignore_ascii_case(n)).map(|k| (k.1.to_string(), k.2))
+        };
+        for (name, want, asks) in [
+            ("Tom", "S-1-5-21-7-1001", 2),
+            ("Mary Jane", "S-1-5-21-7-1002", 1),
+            (r"CORP\ann", "S-1-5-21-8-1103", 1),
+            (r"AzureAD\Mary Jane", "S-1-12-1-1-2-3-4", 1),
+            (r"MicrosoftAccount\ann@example.com", "S-1-11-96-1", 1),
+            ("Users", "S-1-5-21-7-1003", 2), // a user named like a group
+            ("S-1-5-21-7-1001", "S-1-5-21-7-1001", 0),
+            // nothing found, or no user: as it is
+            ("Bob & Co", "Bob &amp; Co", 2),
+            (r"CORP\bob", r"CORP\bob", 1),
+            ("SYSTEM", "SYSTEM", 2),
+            ("S-1-x", "S-1-x", 2),
+        ] {
+            asked.borrow_mut().clear();
+            assert_eq!(recovery_account(name, "", "TOM", &find), format!("<UserId>{want}</UserId><LogonType>InteractiveToken</LogonType>"), "{name}");
+            assert_eq!(asked.borrow().len(), asks, "{name}: {:?}", asked.borrow());
+        }
+        // a task of a group stays one of a group
+        for (name, want) in [("Users", "S-1-5-32-545"), ("INTERACTIVE", "S-1-5-4"), ("Lab", "S-1-5-21-7-1004"), ("S-1-5-32-544", "S-1-5-32-544"), ("Tom", "Tom"), ("R&D", "R&amp;D"), ("", "S-1-5-32-544")] {
+            assert_eq!(recovery_account("", name, "TOM", &find), format!("<GroupId>{want}</GroupId>"), "{name}");
+        }
+    }
+    /// the user of this PC, by the real Windows; nothing is registered
+    #[test]
+    fn windows_takes_the_sid_of_the_user() {
+        std::env::set_var("FANCURVE_TEST_TASK", "FanCurveUnitTest");
+        let look = |who: &str| put_recovery(&recovery_xml("a.exe", who, &win::now().plus(60.0).iso()), 1);
+        let whoami = std::env::var("SystemRoot").unwrap() + r"\System32\whoami.exe";
+        let o = win::run(&whoami, &["/user", "/fo", "csv", "/nh"].map(String::from), 30000).unwrap().unwrap();
+        let (name, sid) = o.out.trim().trim_matches('"').split_once("\",\"").expect("whoami");
+        let who = recovery_account(name, "", &win::pc_name(), &win::account);
+        assert_eq!(who, recovery_who(sid, ""));
+        assert_eq!(look(&who), Ok(()));
+        // the fault of 2.5.0: the bare name of the PC is no account
+        let pc = win::pc_name();
+        assert!(win::account(&pc).is_some_and(|a| a.1 != windows_sys::Win32::Security::SidTypeUser));
+        assert!(look(&recovery_who(&pc, "")).is_err_and(|e| e.contains("UserId")));
     }
     #[test]
     fn toasts_once_per_raise() {
