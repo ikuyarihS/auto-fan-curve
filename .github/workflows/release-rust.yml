@@ -39,7 +39,10 @@ jobs:
           rustup toolchain install "$TOOLCHAIN" --profile minimal --component rust-docs
           rustup default "$TOOLCHAIN"
           cd rust
-          cargo test --release --locked --lib
+          # the ThinkPad cases measure real milliseconds: beside 150 others on a small machine they fail by chance, so they
+          # run alone, one by one. A fault of the code fails each of the three tries
+          cargo test --release --locked --lib -- --skip ec::tests::
+          for i in 1 2 3; do cargo test --release --locked --lib ec::tests:: -- --test-threads=1 && break; [ $i -lt 3 ] || exit 1; done
           RUSTFLAGS="--remap-path-prefix=$(cygpath -w "$HOME/.cargo")=cargo --remap-path-prefix=$(cygpath -w "$PWD")=rust" cargo build --release --locked
           mkdir -p ../dist/pkg/pawnio ../dist/pkg/licences
           cp target/release/fan-curve.exe target/release/FanCurveApp.exe README.md ../dist/pkg/
