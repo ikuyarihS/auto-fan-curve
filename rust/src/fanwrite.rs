@@ -186,9 +186,11 @@ pub fn razer(what: Razer) -> Vec<String> {
 
 /// A Razer laptop's fan to a speed, the program's own way: the mode it is in first, on record before the first write, manual
 /// where it is not, then the speed to both zones, then read back. false = it did not stay: another program has it. A fan taken
-/// out of automatic here that then takes no speed goes back to it at once: manual without a speed of ours is no state to leave
+/// out of automatic here that then takes no speed goes back to it at once: manual without a speed of ours is no state to leave.
+/// On a laptop that does not tell its real speed the write counts only when mode and set speed read back as they were written
 pub fn blade(b: &Blade, rpm: i32, d: &mut Defaults, cli: &str) -> Result<bool, Fail> {
     let rpm = rpm.clamp(RPM_MIN, RPM_MAX) / 100 * 100;
+    let (mut taken, mut no) = (false, None);
     for _ in 0..2 {
         let was = b.last();
         let now = match b.modes() {
@@ -201,6 +203,7 @@ pub fn blade(b: &Blade, rpm: i32, d: &mut Defaults, cli: &str) -> Result<bool, F
         d.take_razer(cli).map_err(Fail::Refused)?;
         let mut bad = None;
         let auto: Vec<_> = ZONES.into_iter().zip(now.into_iter().flatten()).filter(|x| !x.1.manual).collect();
+        taken |= !auto.is_empty();
         for (z, m) in &auto {
             bad = bad.or(b.put_mode(*z, m.power, true, Permit(())).err());
         }
@@ -211,19 +214,32 @@ pub fn blade(b: &Blade, rpm: i32, d: &mut Defaults, cli: &str) -> Result<bool, F
             }
         }
         if let Some(e) = bad {
-            if !auto.is_empty() && !b.stuck() {
+            if taken && !b.stuck() {
                 let _ = blade_back(b, crate::win::beat);
             }
             return Err(e);
         }
         match b.holds(rpm) {
+            Ok(true) => return Ok(true),
             // taken by the laptop, only not to be read
-            Ok(true) | Err(Fail::Refused(_) | Fail::Slow(_)) => return Ok(true),
-            Ok(false) => {}
-            Err(e) => return Err(e),
+            Err(Fail::Refused(_) | Fail::Slow(_)) if !b.no_real() => return Ok(true),
+            Err(e @ Fail::Gone(_)) => return Err(e),
+            Err(e) => no = Some(e),
+            Ok(false) if b.no_real() && b.last().is_some_and(|m| m.iter().all(|m| m.manual)) => {
+                let has = ZONES.map(|z| b.set_rpm(z).map(|r| r.to_string()).unwrap_or("not read".into()));
+                no = Some(Fail::Refused(format!("the laptop has the speed {} / {} rpm after {rpm} was written", has[0], has[1])));
+            }
+            Ok(false) => no = None,
+        }
+        if b.stuck() {
+            break;
         }
     }
-    Ok(false)
+    let Some(e) = no else { return Ok(false) };
+    if taken && !b.stuck() {
+        let _ = blade_back(b, crate::win::beat);
+    }
+    Err(e)
 }
 /// A Razer laptop's fan back to the laptop, read back. One that is there already is not written. For up to 3 s while the
 /// device gives no answer; Err(Refused) only when it is certain that the fan did not go back

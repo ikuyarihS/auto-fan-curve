@@ -45,6 +45,8 @@ struct Tray {
     /// polled on a thread of its own: Task Scheduler can take its time
     task: Arc<Mutex<Task>>,
     busy: Option<Receiver<Task>>,
+    /// what runs now is an "on"
+    turned_on: bool,
     note: String,
     window: Option<(Child, Option<win::Job>)>,
     window_hint: bool,
@@ -67,6 +69,16 @@ fn put(dst: &mut [u16], s: &str) {
     let v: Vec<u16> = s.encode_utf16().take(dst.len() - 1).collect();
     dst[..v.len()].copy_from_slice(&v);
     dst[v.len()] = 0;
+}
+/// the fan did not take the speed of this app: who has it
+fn not_ours(a: &Auto) -> Option<&'static str> {
+    match a.j.get("now").get("has").text().as_str() {
+        _ if !a.fresh => None,
+        "laptop" => Some(", the laptop has the fan"),
+        "other" => Some(", the fan is not as set"),
+        "open" => Some(", fan speed not known"),
+        _ => None,
+    }
 }
 impl Tray {
     fn data(&self) -> NOTIFYICONDATAW {
@@ -100,7 +112,7 @@ impl Tray {
         let (s, c, a) = self.read();
         let t = self.task.lock().unwrap().clone();
         let st = format!("Fan curve: {}", if self.busy.is_some() { "working" } else { t.word() });
-        let mut tip = format!("{st}, {}{}", a.active(&s, &c), if a.ceiling().is_some() { ", ceiling" } else if !a.lost().is_empty() { ", a temp is not read" } else { "" });
+        let mut tip = format!("{st}, {}{}", a.active(&s, &c), if let Some(w) = not_ours(&a).filter(|_| t.running()) { w } else if a.ceiling().is_some() { ", ceiling" } else if !a.lost().is_empty() { ", a temp is not read" } else { "" });
         if tip.encode_utf16().count() > 127 {
             tip = st;
         }
@@ -115,7 +127,7 @@ impl Tray {
     fn tick(&mut self) {
         if let Some(t) = self.busy.as_ref().and_then(|r| r.try_recv().ok()) {
             self.busy = None;
-            if t.state == "Error" {
+            if t.state == "Error" || t.state == "NotFound" && !t.detail.is_empty() || self.turned_on && !t.running() {
                 self.balloon("Fan curve", &t.detail, true);
             }
             self.note = t.detail.clone();
@@ -217,8 +229,8 @@ impl Tray {
             return;
         }
         let (tx, rx) = channel();
-        std::thread::spawn(move || drop(tx.send(if on { sys::start() } else { sys::stop() })));
-        self.busy = Some(rx);
+        std::thread::spawn(move || drop(tx.send(if on { sys::turn_on() } else { sys::stop() })));
+        (self.busy, self.turned_on) = (Some(rx), on);
         self.update();
     }
     fn pick(&mut self, p: Option<String>) {
@@ -479,6 +491,7 @@ pub fn run(cfg: PathBuf, open: bool, about: bool, after: bool) -> i32 {
             icon: make_icon(),
             task: task.clone(),
             busy: None,
+            turned_on: false,
             note: String::new(),
             window: None,
             window_hint: false,

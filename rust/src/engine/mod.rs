@@ -107,6 +107,9 @@ pub struct Engine {
     pub board_nodes: Vec<usize>,
     pub cpu_at: Option<T>,
     pub pawnio: bool,
+    /// the CPU sensor did not open at the start: when it is looked for again, and the wait between two tries
+    cpu_shut: Option<(T, f64)>,
+    shut_why: String,
     pub backend_pref: String,
     pub fan: &'static str,
     pub fan_why: String,
@@ -621,6 +624,8 @@ impl Engine {
             board_nodes: vec![],
             cpu_at: None,
             pawnio: true,
+            cpu_shut: None,
+            shut_why: String::new(),
             backend_pref: String::new(),
             fan: "none",
             fan_why: "not detected".into(),
@@ -1434,16 +1439,19 @@ impl Engine {
                 .collect();
             return (txt, rows);
         }
-        let txt = format!("fan={}rpm/{}rpm/{}C/{}", self.current, read.map(|r| r.to_string()).unwrap_or("-".into()), tmax.map(net::f1).unwrap_or("-".into()), net::signed0(self.lap_trim as f64));
+        // a speed the fan did not take is none that it has: the log of temperatures and the window get no number for it
+        let has = self.razer_has();
+        let set = if has.is_empty() { Some(self.current) } else { None };
+        let txt = format!("fan={}rpm/{}rpm/{}C/{}", set.map_or("-".into(), |r| r.to_string()), read.map(|r| r.to_string()).unwrap_or("-".into()), tmax.map(net::f1).unwrap_or("-".into()), net::signed0(self.lap_trim as f64));
         let note = if self.ceil { format!("hard ceiling: {}", self.ceil_why) } else if self.ctl.pin_rpm.is_some() { "pinned in the app".into() } else { String::new() };
         let note = std::iter::once(note).chain(self.lost_rows().into_iter().map(|r| r.text)).filter(|s| !s.is_empty()).collect::<Vec<_>>().join("; ");
-        let mut row = obj! { "name" => "fan", "role" => "laptop", "mode" => self.fan, "rpm" => self.current, "trimRpm" => self.lap_trim, "learnWhy" => self.lap_lr.as_ref().map(|l| l.why.clone()).unwrap_or_default(),
+        let mut row = obj! { "name" => "fan", "role" => "laptop", "mode" => self.fan, "rpm" => set, "trimRpm" => self.lap_trim, "learnWhy" => self.lap_lr.as_ref().map(|l| l.why.clone()).unwrap_or_default(),
             "gainC10" => r1(self.lap_lr.as_ref().and_then(|l| l.gain)), "settleSec" => self.learn.tau.get("fan").map(|t| net::rint(*t)), "floorPct" => r1(self.floor("fan")), "pinnedRpm" => self.ctl.pin_rpm, "note" => note };
         if self.on_thinkpad() || self.razer_reads() {
             row.set("rpm", read.into());
         }
         if self.fan == "razer" && self.razer_reads() {
-            row.set("setRpm", self.current.into());
+            row.set("setRpm", set.into());
         }
         if let Some(l) = self.tp_level() {
             // 1 to 7, 0 = the firmware runs it
@@ -1552,6 +1560,7 @@ impl Engine {
                     self.log(&format!("HWiNFO start failed: {e}"));
                 }
             }
+            self.look_for_driver();
             cpu = self.cpu_temp();
             self.log_sources();
             gpu = self.gpu_temp();
@@ -1837,13 +1846,7 @@ impl Engine {
         } else if target != self.current || re {
             self.set_rpm(target, re)?;
             let tok = tok + &self.tp_word();
-            let again = re && target == self.current;
-            if self.razer_rests() {
-                // the speed was not taken: a "->" line would say it was
-                self.log(&format!("{head} target={target} not set, the laptop's own automatic has the fan{tok} | {why}"));
-            } else if !(again && self.razer_hush()) {
-                self.log(&format!("{head} -> {target} rpm{tok}{} | {why}", if again { " (re-assert)" } else { "" }));
-            }
+            self.say_set(&head, target, &tok, &why, re && target == self.current, target != self.current || self.opt.once);
             if target != self.current {
                 self.last_change = now;
             }
@@ -1856,14 +1859,14 @@ impl Engine {
         }
         self.last_sig = sig;
         if !self.per_header {
-            let lap = if self.on_thinkpad() { self.tp_lap(fr) } else if self.razer_reads() { self.razer_lap() } else { Some(health::Lap { cmd: self.current as f64, read: fr.map(|r| r as f64), min: self.min_rpm as f64, max: self.max_rpm as f64 }) };
+            let lap = if self.on_thinkpad() { self.tp_lap(fr) } else if self.razer_asks() { self.razer_lap() } else { Some(health::Lap { cmd: self.current as f64, read: fr.map(|r| r as f64), min: self.min_rpm as f64, max: self.max_rpm as f64 }) };
             self.update_health(cpu, lap);
         }
         self.avg_now = Some(tavg);
         self.poll_files(wall, cpu, gpu, fr, Some(tmax));
         Ok(())
     }
-    /// is the speed read back here? Not of a Razer laptop through razer-cli, and not in a simulated run
+    /// is the speed read back here? Not of a Razer laptop through razer-cli or one that does not tell it, and not in a simulated run
     fn reads_fan(&self) -> bool {
         ["none", "lhm", "thinkpad"].contains(&self.fan) || self.razer_reads()
     }
@@ -1878,14 +1881,18 @@ impl Engine {
         let (txt, rows) = self.fan_rows(fr, tmax);
         self.thermal_row(now, cpu, gpu, &txt);
         // what the window shows as the reading of now: the log has a line only when something changes
-        // through razer-cli there is no reading of the fan, the speed set is all there is, and "measured" says so. A fan that
-        // gives none has none, as in the log
-        let rpm = if self.reads_fan() { fr.map(f64::from) } else { Some(self.current as f64) };
+        // through razer-cli, and on a laptop that does not tell its real speed, the speed set is all there is, and "measured" says so. A fan that
+        // gives none has none, as in the log. And one that did not take the speed has not got it
+        let has = self.razer_has();
+        let rpm = if self.reads_fan() { fr.map(f64::from) } else { Some(self.current as f64).filter(|_| has.is_empty()) };
         let n = |v: Option<f64>| -> J { v.map(|v| net::rd(v, 1)).into() };
-        let why = if self.razer_rests() { "the laptop takes no speed now, so its own automatic has the fan; it is tried again every 30 s".into() } else if self.why_now.is_empty() { self.tp_why() } else { self.why_now.clone() };
+        let why = if !has.is_empty() { self.razer_has_why().into() } else if self.why_now.is_empty() { self.tp_why() } else { self.why_now.clone() };
         let mut o = obj! { "cpu" => n(cpu), "gpu" => n(gpu), "avg" => n(self.avg_now), "rpm" => n(rpm), "curve" => self.curve_now, "why" => why };
         if self.fan == "razer" || self.razer_reads() {
             o.set("measured", self.razer_reads().into());
+        }
+        if self.fan == "razer" {
+            o.set("has", has.into());
         }
         self.auto_status(now, rows, o);
         if self.learn_dirty && self.let_go().is_empty() && self.steady().since(self.learn_saved) >= 300.0 {
@@ -1908,7 +1915,7 @@ impl Engine {
         let unknown = self.ceil_loss || cpu.is_none() && gpu.is_none() || self.parts.iter().any(|p| p.since.is_some());
         let quiet = cool(cpu, self.cpu_target) && cool(gpu, self.gpu_target) && !hot && self.prev_boost == 0 && !game;
         let n = if self.per_header { self.hdrs.iter().filter(|h| h.ours()).count() as i32 } else { 0 };
-        let me = crate::update::Alive { fan: self.fan.into(), n, ours: self.drove && !self.razer_rests(), hot, unknown, every: self.interval().min(crate::update::SLOWEST), ..Default::default() };
+        let me = crate::update::Alive { fan: self.fan.into(), n, ours: self.drove && self.razer_has().is_empty(), hot, unknown, every: self.interval().min(crate::update::SLOWEST), ..Default::default() };
         if let Some(l) = u.poll(me, quiet, self.cpu_load, self.ctl.auto_update) {
             self.log(&l);
         }
@@ -1935,12 +1942,7 @@ impl Engine {
         } else if target != self.current || re {
             self.set_rpm(target, true)?;
             let tok = tok + &self.tp_word();
-            let again = re && target == self.current;
-            if self.razer_rests() {
-                self.log(&format!("cpu=- gpu=- target={target} not set, the laptop's own automatic has the fan{tok} | {why}"));
-            } else if !(again && self.razer_hush()) {
-                self.log(&format!("cpu=- gpu=- -> {target} rpm{tok}{} | {why}", if again { " (re-assert)" } else { "" }));
-            }
+            self.say_set("cpu=- gpu=-", target, &tok, &why, re && target == self.current, target != self.current || self.opt.once);
         } else if self.opt.once || self.sim || sig != self.last_sig {
             self.log(&format!("cpu=- gpu=- target={target} unchanged{tok} | {why}"));
         }
@@ -2010,13 +2012,14 @@ impl Engine {
                         if self.set_rpm(f, true).is_ok() {
                             self.current = f;
                             self.last_change = self.steady();
-                            // a laptop that took no speed has its own automatic now, and the log says so already
-                            if !self.razer_rests() {
+                            // one that did not take it: the log says who has the fan (razer_tell)
+                            if self.razer_has().is_empty() {
                                 self.log(&format!("fallback {f} rpm"));
                             }
                         }
                     }
                 }
+                self.razer_tell();
             }
             self.loop_n += 1;
             if self.opt.once {

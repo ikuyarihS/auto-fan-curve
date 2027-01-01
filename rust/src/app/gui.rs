@@ -409,6 +409,8 @@ pub struct App {
     /// when Windows was first asked about the fan task; 0: not yet
     asked_at: u64,
     task: Task,
+    /// what the fan task said about a laptop nobody tried yet: it stands on while the task starts again
+    drive: Option<state::Drive>,
     busy: bool,
     jobs: Vec<Receiver<Msg>>,
     pub open: bool,
@@ -802,6 +804,7 @@ impl App {
             tab: Tab::General,
             form: Form::default(),
             was: Form::default(),
+            drive: None,
             load_error: String::new(),
             bad: vec![],
             drawn: vec![],
@@ -1415,7 +1418,7 @@ impl App {
         let rows = self.live.auto.j.get("fans").items();
         let r = rows.get(row)?;
         let drives = match r.get("mode").text().as_str() {
-            "razer" => !self.set_only(),
+            "razer" => !self.set_only() && self.has().is_empty(),
             // step 0: its firmware runs it
             "thinkpad" => r.get("level").num().is_some_and(|l| l > 0.0),
             _ => false,
@@ -1561,6 +1564,10 @@ impl App {
     /// the fan's rpm is only the speed set: nothing reads it back
     fn set_only(&self) -> bool {
         self.glanced().is_none() && state::set_only(&self.live.auto, &self.live.log)
+    }
+    /// who has the fan when it did not take this app's speed ("" = this app, or none is driven)
+    fn has(&self) -> &'static str {
+        if self.glanced().is_some() { "" } else { state::has(&self.live.auto, &self.live.log) }
     }
     fn fan_now(&self) -> (Option<f64>, Option<f64>, Option<f64>) {
         let n = self.now();
@@ -1719,6 +1726,7 @@ impl App {
             };
             let more: Vec<Words> = self.step().map(|l| (if l == 0 { "Set by the firmware".into() } else { format!("Step {l} of 7") }, None)).into_iter().collect();
             let cue = match (rpm, b) {
+                _ if !self.has().is_empty() => match self.has() { "laptop" => "The laptop has it", "other" => "Not the speed set", _ => "Speed not known" }.into(),
                 (Some(_), Tone::Red) => "Stands, it should turn".into(),
                 (Some(r), _) if self.set_only() => format!("Set, not read ({}% of max)", pc(r)),
                 // the scale of the settings is not the fan's own
@@ -1862,7 +1870,7 @@ impl App {
             let a = &this.live.auto;
             let why = if a.fresh { a.j.get("profileWhy").text() } else if pinned.is_some() { "pinned".into() } else if this.live.profiles.auto_on { "auto: no rule matches, the default runs".into() } else { "the default (auto switching is off)".into() };
             ui.add(Label::new(this.tint(&format!("Running: {active}{}", if why.is_empty() { String::new() } else { format!(" ({why})") }), look.text, 14.0)).wrap());
-            let does = if a.j.get("fans").items().first().is_some_and(|f| f.get("mode").text() == "thinkpad") { "The firmware runs the fan" } else { "Every fan runs at full speed" };
+            let does = if a.j.get("fans").items().first().is_some_and(|f| f.get("mode").text() == "thinkpad") { "The firmware runs the fan" } else if !this.has().is_empty() { "Full speed is tried again and again" } else { "Every fan runs at full speed" };
             if let Some(w) = a.ceiling() {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(RichText::new(G_WARN).font(icon(16.0)).color(look.warm));
@@ -2240,6 +2248,9 @@ impl App {
     }
     /// the speed set: the fan's own one can be a little off it, or still on its way
     fn lap_set(&self) -> Option<f64> {
+        if !self.has().is_empty() {
+            return None;
+        }
         let r = self.lap_row();
         r.get("setRpm").num().or(r.get("rpm").num().filter(|_| r.get("mode").text() != "thinkpad"))
     }
@@ -2277,7 +2288,7 @@ impl App {
             return String::new();
         }
         let (row, mut w) = (self.lap_row(), state::why(a, l));
-        let silent = l.state != "exit" && state::no_answer(a, l, win::now());
+        let silent = l.state != "exit" && state::no_answer(a, l, win::now()) && !matches!(self.has(), "laptop" | "other");
         if !silent && !state::reported(a, l) {
             return if l.state == "exit" || l.last.is_empty() { "Fan control is off, so this curve does not run now." } else { "Fan control has said nothing for a while, so this can be old." }.into();
         }
@@ -2358,7 +2369,7 @@ impl App {
                 ui.add(Label::new(self.dim(if edited { "Dashed line: what runs until you save.".to_string() } else { format!("Dashed line: what really runs ({label}).") })).wrap());
             }
             if let (true, Some(t)) = (avg, now) {
-                ui.add(Label::new(self.tint_read("chart average", &["cpu".into(), "gpu".into()], &format!("The fan follows the average of the last {n} readings, {}. The cards show the newest reading.", t1(t)), look.dim, 13.0)).wrap());
+                ui.add(Label::new(self.tint_read("chart average", &["cpu".into(), "gpu".into()], &format!("The {} the average of the last {n} readings, {}. The cards show the newest reading.", if self.has().is_empty() { "fan follows" } else { "curve goes by" }, t1(t)), look.dim, 13.0)).wrap());
             }
             let w = self.lap_line(now);
             if !w.is_empty() {
@@ -2420,6 +2431,41 @@ impl App {
             }
         });
     }
+    /// A Razer laptop nobody tried yet: what the fan task says about it, and the switch that lets this app drive its fans. The same
+    /// place takes that back. Nothing for a laptop on the list
+    pub(super) fn drive_place(&mut self, ui: &mut Ui) {
+        let named = state::named(&self.live.cfg);
+        if !self.live.log.backend.is_empty() {
+            self.drive = state::drive(&self.live.log, named, self.has());
+        }
+        let Some(d) = self.drive.clone() else { return };
+        let l = self.look;
+        let mut on = named;
+        let hit = Frame::NONE.fill(l.card).corner_radius(8).inner_margin(Margin::symmetric(16, 14)).show(ui, |ui| {
+            // the switch stays near its name in a wide window
+            ui.set_width(ui.available_width().min(640.0));
+            ui.add(Label::new(RichText::new(&d.text).color(l.text).size(14.0)).wrap());
+            if !d.switch {
+                return false;
+            }
+            ui.add_space(6.0);
+            let about = self.small(if d.new { "Nobody has tried this model yet, so look at the temperatures now and then at first." } else { "Off leaves the fans to the laptop." });
+            toggle_line(&l, ui, crate::razer::SWITCH, about, &mut on, !self.busy)
+        });
+        ui.add_space(8.0);
+        if hit.inner {
+            self.let_drive(ui.ctx(), on);
+        }
+    }
+    fn let_drive(&mut self, ctx: &Context, on: bool) {
+        match store::save_with(&self.cfg, |_| Ok(vec![edit("backend", if on { "razer" } else { "auto" })])) {
+            Ok(_) => {
+                self.live = Live::read(&self.cfg);
+                self.act(ctx, "Saved, restarting the fan task", sys::apply);
+            }
+            Err(e) => self.status = format!("Not saved: {e}"),
+        }
+    }
     fn dashboard(&mut self, ui: &mut Ui) {
         let l = self.look;
         for t in [self.load_error.clone(), if self.bar_height() > 0.0 { String::new() } else { self.status.clone() }] {
@@ -2430,10 +2476,8 @@ impl App {
         if let Some(r) = self.glanced().filter(|r| !r.note.is_empty()) {
             ui.add(Label::new(self.tint(&r.note, l.dim, 14.0)).wrap());
         }
-        if let Some(t) = state::untried(&self.live.log) {
-            ui.add(Label::new(RichText::new(t).color(l.text).size(14.0)).wrap());
-        }
         ui.add_space(4.0);
+        self.drive_place(ui);
         self.health(ui);
         self.stats(ui);
         // a wide window: the profile beside the fans of a desktop, beside the one curve of a laptop
@@ -2673,8 +2717,9 @@ impl App {
         let n = self.edit_name.clone();
         self.pick_edit(&n);
         self.status = "Saved.".into();
-        if restart && self.live_cfg && self.task.running() {
-            self.act(ctx, "Saved, restarting the fan task", sys::restart_if_running);
+        // also when the fan program runs without its task: it would go on with the old settings
+        if restart && self.live_cfg && (self.task.running() || sys::runs_apart()) {
+            self.act(ctx, "Saved, restarting the fan task", sys::apply);
         }
     }
     fn tab_curve(&mut self, ui: &mut Ui, errs: &[(usize, String)]) {
@@ -3192,7 +3237,7 @@ impl App {
             let d = self.small(format!("{}. Off gives the fans back to the board.", self.task.line()));
             if toggle_line(&l, ui, "Control the fans", d, &mut on, can) {
                 if on {
-                    self.act(ui.ctx(), "Turning on", sys::start);
+                    self.act(ui.ctx(), "Turning on", sys::turn_on);
                 } else {
                     self.act(ui.ctx(), "Turning off, the fans go back to the board", sys::stop);
                 }
@@ -5481,6 +5526,75 @@ mod tests {
         // one nobody tried: its speed, and one plain line about what to do
         let p = page("none (this Razer laptop (USB id 0270) is new to this app: its fan speed is shown, no fan is set. To let it)", "none", r#","measured":true"#);
         assert!(p.has("Fan 2900 rpm, Mid, 58% of max") && p.has("This Razer laptop (USB id 0270) is new") && !p.has("not on the curve"), "{:?}", p.nodes.iter().map(|n| &n.0).collect::<Vec<_>>());
+    }
+    /// whoever has the fan, every place says the same, and a speed that was not taken is called set nowhere
+    #[test]
+    fn a_fan_this_app_has_not_got_is_told_the_same_everywhere() {
+        let log = |id: &str| format!("2026-01-05 08:00:00 fan backend: razer (direct, {id})\n");
+        let auto = |has: &str, why: &str, rpm: &str, real: bool| format!(r#"{{"at":"{}","ceiling":{{"active":true,"why":"CPU 95.0 C at or over 85 C"}},"fans":[{{"name":"fan","mode":"razer","rpm":{rpm}}}],"now":{{"cpu":95,"avg":95,"rpm":{rpm},"curve":5000,"measured":{real},"has":"{has}","why":"{why}"}}}}"#, win::now().iso());
+        let (new, known) = ("USB id 0233, does not tell its real speed", "Razer Blade 17 (2022), USB id 028b");
+        for (k, (id, has, why, rpm, card, over, text)) in [
+            (new, "laptop", "the fan does not keep the speed of this app, so the laptop's own automatic has it", "null", "The laptop has it", "the laptop has it", "the laptop's own automatic has them now"),
+            (new, "other", "the fan does not keep the speed of this app, so another program or the laptop has it", "null", "Not the speed set", "not the speed set", "another program or the laptop has them now"),
+            (new, "open", "the laptop does not say whether the fan took the speed", "null", "Speed not known", "speed not known", "does not say now whether they take a speed"),
+            (known, "laptop", "the fan does not keep the speed of this app, so the laptop's own automatic has it", "3200", "The laptop has it", "3200 rpm, the laptop has it", ""),
+        ].into_iter().enumerate() {
+            let files = [("fan-curve.log", log(id)), ("fan-auto.json", auto(has, why, rpm, rpm != "null"))];
+            let f: Vec<(&str, &str)> = files.iter().map(|f| (f.0, f.1.as_str())).collect();
+            for first in [false, true] {
+                let mut p = Page::new(&format!("has-{k}-{first}"), &CFG.replacen("\"auto\"", "\"razer\"", 1), &f);
+                if first {
+                    p.app.show.main = Main::Overview;
+                    p.frame(vec![]);
+                    p.frame(vec![]);
+                }
+                let t = texts(&p);
+                assert!(!t.iter().any(|t| t.contains("set, not read") || t.contains("Set, not read") || t.contains("set 5000") || t.contains("as the curve asks") || t.contains("because you turned that on") || t.contains("full speed until") || t.contains("runs at full speed") || t.contains("Full speed for safety") || t.contains("Fans are at full")), "{k} {first}: {t:?}");
+                assert!(p.has(if first { over } else { card }), "{k} {first}: {t:?}");
+                assert!(text.is_empty() || p.has(text), "{k} {first}: {t:?}");
+                assert!(first || p.has(&(why[..1].to_uppercase() + &why[1..])), "{k}: {t:?}");
+                assert_eq!(p.has(crate::razer::SWITCH), id == new);
+            }
+        }
+    }
+    #[test]
+    fn a_laptop_nobody_tried_is_let_in_and_out_by_one_switch() {
+        const S: &str = crate::razer::SWITCH;
+        let new = "2026-01-05 08:00:00 fan backend: none (this Razer laptop (USB id 0233) is new to this app: it does not tell its fan speed, no fan is set. To let the fan follow your curve, turn on \"Let this app drive the fans\" in the window)\n";
+        let on = "2026-01-05 08:00:00 fan backend: razer (direct, USB id 0233, does not tell its real speed)\n";
+        let auto = format!(r#"{{"at":"{}","fans":[{{"name":"fan","mode":"razer","rpm":2900}}],"now":{{"cpu":60,"avg":60,"rpm":2900,"curve":2900,"measured":false}}}}"#, win::now().iso());
+        for over in [false, true] {
+            let mut p = Page::new(&format!("let-{over}"), CFG, &[("fan-curve.log", new)]);
+            if over {
+                p.app.show.main = Main::Overview;
+            }
+            let again = |p: &mut Page, log: &str| {
+                std::fs::write(p.dir.join("fan-curve.log"), log).unwrap();
+                p.app.live = Live::read(&p.app.cfg);
+                // the unit test has no fan task: what a restart would report is above
+                p.app.busy = false;
+                p.frame(vec![]);
+                p.frame(vec![]);
+            };
+            again(&mut p, new);
+            assert!(p.has("it does not tell its fan speed, no fan is set") && p.has("turn this on") && p.has("Nobody has tried this model yet") && !p.has("in the window") && !p.has("fan-curve.json"), "{:?}", texts(&p));
+            assert!(!state::named(&p.cfg()), "off until it is asked for");
+            p.click(S);
+            assert!(p.cfg().get("backend").text() == "razer" && p.app.status.starts_with("Saved"), "{}", p.app.status);
+            // while the task starts its log names no way yet: the place stays
+            again(&mut p, "2026-01-05 08:00:00 start pid=1\n");
+            assert!(p.has(S));
+            std::fs::write(p.dir.join("fan-auto.json"), &auto).unwrap();
+            again(&mut p, on);
+            assert!(p.has("This app drives its fans because you turned that on") && !p.has("no fan is set"), "{:?}", texts(&p));
+            assert!(p.has(if over { "rpm set, not read" } else { "Fan 2900 rpm, Set, not read (58% of max)" }), "{:?}", texts(&p));
+            p.click(S);
+            assert_eq!(p.cfg().get("backend").text(), "auto");
+        }
+        // one that cannot be driven is not offered it; a laptop on the list, and another PC, have no such place
+        for log in ["2026-01-05 08:00:00 fan backend: none (this Razer laptop (USB id 0233) is new to this app and does not answer what is needed to set a fan: this app cannot drive its fans)\n", "2026-01-05 08:00:00 fan backend: razer (direct, Razer Blade 17 (2022), USB id 028b)\n", "2026-01-05 08:00:00 fan backend: lhm (x)\n"] {
+            assert!(!Page::new("let-none", CFG, &[("fan-curve.log", log)]).has(S), "{log}");
+        }
     }
     #[test]
     fn a_line_too_long_for_its_card_says_less() {

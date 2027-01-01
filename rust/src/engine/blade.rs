@@ -50,6 +50,10 @@ pub struct RazerFan {
     pub(super) watch: String,
     /// the last write did not stay: somebody else has the fan
     pub(super) lost: bool,
+    /// who has the fan when this app does not (`Engine::razer_has`)
+    has: &'static str,
+    /// the same as the log said it last
+    told: &'static str,
     /// when a line about a fan taken back was written
     takes: Vec<T>,
     hushed: bool,
@@ -68,6 +72,10 @@ pub struct RazerFan {
     said: Vec<String>,
 }
 impl RazerFan {
+    /// the laptop does not tell the speed its fans have
+    fn no_real(&self) -> bool {
+        self.blade.as_ref().is_some_and(|b| b.no_real())
+    }
     /// a call of ours was given up and is still in the driver
     pub(super) fn hangs(&self) -> bool {
         self.blade.as_ref().is_some_and(|b| b.stuck())
@@ -76,6 +84,37 @@ impl RazerFan {
     pub(super) fn rest(&self, ms: u64) -> bool {
         self.blade.as_ref().is_none_or(|b| b.rest(ms))
     }
+}
+
+/// Does it answer what is needed to drive it? A model on the list was measured with its real speed: one that does not tell it is
+/// driven only when the config names the backend (`named`), as a model off the list is
+fn enough(b: &Blade, named: bool) -> Result<(), Fail> {
+    b.answers()?;
+    if b.no_real() && b.known() && !named {
+        return Err(Fail::Refused("it does not tell its real speed".into()));
+    }
+    Ok(())
+}
+/// Who has the fan, in words. `has`: "laptop" = its own automatic, "other" = it is in manual at a speed this app did not set,
+/// "open" = the laptop does not say
+pub fn who_has(has: &str) -> &'static str {
+    match has {
+        "laptop" => "the laptop's own automatic has the fan",
+        "other" => "another program or the laptop has the fan",
+        _ => "it is not known who has the fan",
+    }
+}
+/// what a model off the list said when it was looked at
+#[derive(Clone, Copy, PartialEq)]
+enum Said {
+    /// it answers everything
+    All,
+    /// all but its real speed
+    NoReal,
+    /// no to a question that a driven fan needs
+    No,
+    /// nothing that settles it
+    Open,
 }
 
 impl Engine {
@@ -146,11 +185,12 @@ impl Engine {
     }
     /// does it answer every question? A few tries: right after a start or a sleep it may be busy
     fn look(&mut self, b: &Blade) -> Result<(), Fail> {
-        let mut r = b.answers();
+        let named = self.backend_pref == "razer";
+        let mut r = enough(b, named);
         for _ in 0..2 {
             if matches!(r, Err(Fail::Gone(_) | Fail::Slow(_))) {
                 std::thread::sleep(std::time::Duration::from_millis(150));
-                r = b.answers();
+                r = enough(b, named);
             }
         }
         r
@@ -168,8 +208,15 @@ impl Engine {
     fn cli_only(&self) -> bool {
         self.cfg.get("razerVia").text().trim().eq_ignore_ascii_case("cli")
     }
-    fn untried(pid: u16, read: bool) -> String {
-        format!("this Razer laptop (USB id {pid:04x}) is new to this app: {}no fan is set. To let the fan follow your curve, put \"backend\": \"razer\" into fan-curve.json and turn fan control off and on", if read { "its fan speed is shown, " } else { "" })
+    fn untried(pid: u16, said: Said) -> String {
+        let new = format!("this Razer laptop (USB id {pid:04x}) is new to this app");
+        let how = format!("To let the fan follow your curve, turn on \"{}\" in the window", razer::SWITCH);
+        match said {
+            Said::All => format!("{new}: its fan speed is shown, no fan is set. {how}"),
+            Said::NoReal => format!("{new}: it does not tell its fan speed, no fan is set. {how}"),
+            Said::No => format!("{new} and does not answer what is needed to set a fan: this app cannot drive its fans"),
+            Said::Open => format!("{new}: no fan is set. {how}"),
+        }
     }
     pub(super) fn find_razer(&mut self) -> bool {
         self.razer.watch.clear();
@@ -187,7 +234,7 @@ impl Engine {
             return true;
         }
         let dev = self.blade();
-        if let Some(d) = dev.as_ref().filter(|_| via == "cli" && self.backend_pref != "razer" && self.razer_pid().is_none()) {
+        if let Some(d) = dev.as_ref().filter(|_| via == "cli" && self.razer_pid().is_none()) {
             // which model it is, nothing more, and only where the config does not say it
             let _ = d.find();
         }
@@ -206,7 +253,7 @@ impl Engine {
                 Ok(_) if self.may_drive(b) => {
                     (self.razer.via, self.razer.pause, self.razer.unproven) = (Via::Direct, Pause::default(), false);
                     self.razer.said.clear();
-                    self.set_backend("razer", format!("direct, {}", b.name()));
+                    self.set_backend("razer", Self::direct_why(b));
                     return true;
                 }
                 Ok(_) => {}
@@ -216,12 +263,17 @@ impl Engine {
         // nothing happens to a model off the list, by razer-cli neither; what an earlier run drove is handed back (above, setup)
         if let Some(p) = self.unlisted(dev.as_deref()) {
             if dev.is_some() {
-                self.razer.watch = Self::untried(p, b.is_some() && why.is_empty());
+                let said = match &b {
+                    Some(_) if refused => Said::No,
+                    Some(b) if why.is_empty() => if b.no_real() { Said::NoReal } else { Said::All },
+                    _ => Said::Open,
+                };
+                self.razer.watch = Self::untried(p, said);
                 return false;
             }
             if !self.opt.restore_auto {
                 if self.razer.path.is_some() {
-                    self.razer_say(format!("fan: razer-cli is not used: USB id {p:04x} (pid in the config) is a model nobody tried yet. To drive it put \"backend\": \"razer\" into fan-curve.json"));
+                    self.razer_say(format!("fan: razer-cli is not used: USB id {p:04x} (pid in the config) is a model nobody tried yet. To drive it turn on \"{}\" in the window", razer::SWITCH));
                 }
                 return false;
             }
@@ -251,7 +303,8 @@ impl Engine {
             };
             if let Some(w) = w {
                 (self.razer.via, self.razer.unproven) = (Via::Cli, false);
-                self.set_backend("razer", w);
+                let id = dev.as_ref().and_then(|d| d.pid()).or(self.razer_pid()).filter(|p| razer::model(*p).is_none());
+                self.set_backend("razer", w + &id.map_or(String::new(), |p| format!(", USB id {p:04x}")));
                 return true;
             }
         }
@@ -260,15 +313,27 @@ impl Engine {
         if !refused && (ours || driven) && (self.may_drive(&b) || driven || self.razer_pid().is_some_and(|p| razer::model(p).is_some())) {
             self.razer.unproven = true;
             (self.razer.via, self.razer.pause) = (Via::Direct, Pause::default());
-            self.set_backend("razer", format!("direct, first read failed: {why}"));
+            // named as far as it is known, so the window can offer the way back; the rest comes with its first answer
+            let name = match b.pid() {
+                Some(_) => format!("{}, ", b.name()),
+                None => self.razer_pid().map_or(String::new(), |p| format!("USB id {p:04x}, ")),
+            };
+            self.set_backend("razer", format!("direct, {name}first read failed: {why}"));
             return true;
         }
         self.razer_say(format!("fan: the laptop's fan device does not answer every question: {why}: no fan is set"));
+        if let Some(p) = b.pid().filter(|p| refused && razer::model(*p).is_none()) {
+            self.razer.watch = Self::untried(p, Said::No);
+        }
         false
+    }
+    /// how a laptop that answered is driven: its model, or its id where nobody tried it yet
+    fn direct_why(b: &Blade) -> String {
+        format!("direct, {}{}", b.name(), if b.no_real() { ", does not tell its real speed" } else { "" })
     }
     /// a Razer laptop that is not driven now: asked for soon again
     pub(super) fn razer_near(&self) -> bool {
-        self.razer.hangs() || self.razer.blade.is_some() && !self.cli_only() && self.razer.watch.is_empty()
+        self.razer.hangs() || self.razer.blade.is_some() && !self.cli_only() && (self.razer.watch.is_empty() || self.backend_pref == "razer")
     }
     /// not driven any more: handed back first, when it is on record
     fn razer_leave(&mut self, no: String) -> Result<bool, String> {
@@ -311,35 +376,63 @@ impl Engine {
             return Ok(true);
         }
         if self.razer.unproven {
-            let said = self.direct(call, |b, _, _| match b.answers() {
+            let named = self.backend_pref == "razer";
+            let said = self.direct(call, |b, _, _| match enough(b, named) {
                 Err(Fail::Refused(e)) => Ok(Err(e)),
                 r => r.map(Ok),
             })?;
-            let new = self.blade().and_then(|b| self.unlisted(Some(&b)));
+            let b = self.blade();
+            let new = self.unlisted(b.as_deref());
             let no = match (new, said) {
                 (Some(p), s) => {
-                    self.razer.watch = Self::untried(p, s.is_ok());
+                    let no_real = b.as_ref().is_some_and(|b| b.no_real());
+                    self.razer.watch = Self::untried(p, if s.is_err() { Said::No } else if no_real { Said::NoReal } else { Said::All });
                     self.razer.watch.clone()
                 }
-                (None, Err(e)) => format!("the laptop's fan device does not answer every question: {e}"),
+                (None, Err(e)) => {
+                    self.razer_say(format!("fan: the laptop's fan device does not answer every question: {e}"));
+                    match b.as_ref().and_then(|b| b.pid()).filter(|p| razer::model(*p).is_none()) {
+                        Some(p) => {
+                            self.razer.watch = Self::untried(p, Said::No);
+                            self.razer.watch.clone()
+                        }
+                        None => format!("the laptop's fan device does not answer every question: {e}"),
+                    }
+                }
                 (None, Ok(_)) => String::new(),
             };
             if !no.is_empty() {
                 return self.razer_leave(no);
             }
             (self.razer.unproven, self.razer.open_choice) = (false, false);
+            // the line of the start could not say which laptop it is: the window goes by this one
+            if let Some(w) = b.as_deref().map(Self::direct_why).filter(|w| *w != self.fan_why) {
+                self.log(&format!("fan backend: razer ({w})"));
+                self.set_backend("razer", w);
+            }
         }
         if self.razer_rests() && !self.opt.calibrate {
-            self.razer.lost = true;
+            (self.razer.lost, self.razer.has) = (true, "laptop");
             return Ok(false);
         }
         let tried = call != Call::Normal || !paused(self.razer.pause.next);
         let took = match self.direct(call, |b, d, cli| blade(b, rpm, d, cli)) {
-            Err(e) if tried => return self.razer_no_speed(e),
+            Err(e) if tried => {
+                // nobody reads the speed it has: until a write is read back, nothing is learned from the one that was asked for
+                self.razer.lost |= self.razer.no_real();
+                let r = self.razer_no_speed(e);
+                self.razer.lost |= !self.razer.has.is_empty();
+                return r;
+            }
             r => r?,
         };
         (self.razer.no_speed, self.razer.rests) = (0, None);
         self.razer.lost = !took;
+        self.razer.has = match self.razer.blade.as_ref().and_then(|b| b.last()) {
+            _ if took => "",
+            Some(m) if m.iter().all(|m| m.manual) => "other",
+            _ => "laptop",
+        };
         if took {
             self.drove = true;
         } else if self.opt.calibrate {
@@ -353,10 +446,94 @@ impl Engine {
     pub(super) fn razer_rests(&self) -> bool {
         self.fan == "razer" && self.razer.rests.is_some_and(|t| self.steady().since(t) < 0.0)
     }
+    /// Who has the fan now, when this app does not ("" = this app): see `who_has`. It is what the last write found, so every place
+    /// that tells a speed asks here first: a speed that was asked for and not taken is never called set
+    pub(super) fn razer_has(&self) -> &'static str {
+        if self.fan != "razer" || self.razer.via != Via::Direct || self.dry || self.sim {
+            ""
+        } else if self.razer_rests() {
+            "laptop"
+        } else if self.razer.unproven {
+            // not one answer yet, so nothing was written: a report an earlier run left says nothing about the fan
+            "open"
+        } else {
+            self.razer.has
+        }
+    }
+    /// the same as a sentence for the window; "" = this app has it
+    pub(super) fn razer_has_why(&self) -> &'static str {
+        match self.razer_has() {
+            "" => "",
+            _ if self.razer_rests() => "the laptop takes no speed now, so its own automatic has the fan; it is tried again every 30 s",
+            "laptop" => "the fan does not keep the speed of this app, so the laptop's own automatic has it; it is tried again all the time",
+            "other" => "the fan does not keep the speed of this app, so another program or the laptop has it; it is tried again all the time",
+            _ => "the laptop does not say whether the fan took the speed; it is tried again all the time",
+        }
+    }
+    /// The line of a poll that wrote the fan. "->" stands only for a speed it has now; who has it instead is said when that or
+    /// the speed asked for is another one than before. `new`: another speed than the one of the last poll
+    pub(super) fn say_set(&mut self, head: &str, target: i32, tok: &str, why: &str, again: bool, new: bool) {
+        let has = self.razer_has();
+        let was = std::mem::replace(&mut self.razer.told, has);
+        if !has.is_empty() {
+            if new || was != has {
+                self.log(&format!("{head} target={target} not set, {}{tok} | {why}", who_has(has)));
+            }
+        } else if !was.is_empty() || !(again && self.razer_hush()) {
+            self.log(&format!("{head} -> {target} rpm{tok}{} | {why}", if again { " (re-assert)" } else { "" }));
+        }
+    }
+    /// A poll ended with an error, so it wrote no report: the last one must not go on calling a speed set that the fan has not
+    pub(super) fn razer_tell(&mut self) {
+        let has = self.razer_has();
+        if std::mem::replace(&mut self.razer.told, has) != has && !has.is_empty() {
+            self.log(&format!("fan: the speed is not set, {}", who_has(has)));
+        }
+        let (why, real) = (self.razer_has_why(), self.razer_reads());
+        let Some(mut j) = files::read(&self.auto_path).ok().and_then(|t| J::parse(&t).ok()).filter(|j| j.get("now").is_obj()) else { return };
+        let mut n = j.get("now").clone();
+        if n.get("has").text() == has {
+            return;
+        }
+        let rpm = J::from(if has.is_empty() { Some(self.current as f64).filter(|r| *r > 0.0) } else { None });
+        n.set("has", has.into());
+        n.set("why", why.into());
+        // the real speed is another one too, now that somebody else has the fan
+        let now = if real { J::from(self.razer_rpm().flatten()) } else { rpm.clone() };
+        n.set("rpm", now.clone());
+        let rows = j.get("fans").items().into_iter().cloned().map(|mut r| {
+            if real {
+                r.set("setRpm", rpm.clone());
+            }
+            r.set("rpm", now.clone());
+            r
+        });
+        let rows: Vec<J> = rows.collect();
+        j.set("now", n);
+        j.set("fans", rows.into());
+        let _ = files::write_atomic(&self.auto_path, &j.pretty());
+        // the next poll that ends well writes the whole report, also when it is the same as the one before
+        self.auto_sig.clear();
+    }
     /// A speed was not set. A laptop that answers and still takes none, again and again, gets its fan back: in manual it would
     /// stay at an old speed, however hot it gets. One that gives no answer at all is only asked again
     fn razer_no_speed(&mut self, e: String) -> Result<bool, String> {
-        let Some(b) = self.razer.blade.clone().filter(|b| !b.stuck() && b.modes().is_ok()) else { return Err(e) };
+        let Some(b) = self.razer.blade.clone().filter(|b| !b.stuck() && b.modes().is_ok()) else {
+            // one whose real speed is read goes on showing that; of the other nothing at all is known now
+            if self.razer.no_real() {
+                self.razer.has = "open";
+            }
+            return Err(e);
+        };
+        // it did not take the speed: it still has the one set before, or not even that
+        self.razer.has = match b.last() {
+            Some(m) if m.iter().any(|m| !m.manual) => "laptop",
+            _ => match (b.set_rpm(1), b.set_rpm(2)) {
+                (Ok(x), Ok(y)) if x == self.current && y == self.current => "",
+                (Ok(_), Ok(_)) => "other",
+                _ => "open",
+            },
+        };
         self.razer.no_speed += 1;
         if self.razer.no_speed < NO_SPEED || self.opt.calibrate {
             return Err(e);
@@ -364,7 +541,7 @@ impl Engine {
         match blade_back(&b, win::beat) {
             Ok(_) => {
                 self.razer.rests = Some(self.steady().plus(REST_SEC));
-                self.razer.lost = true;
+                (self.razer.lost, self.razer.has) = (true, "laptop");
                 self.razer_say(format!("fan: WARNING: the laptop takes no speed ({e}): its own automatic has the fan. A speed is tried again every {REST_SEC} s"));
                 Ok(false)
             }
@@ -406,13 +583,17 @@ impl Engine {
     }
 
     // ---- the real speed ----
-    /// this laptop's speed is read here, not only set
-    pub(super) fn razer_reads(&self) -> bool {
+    /// the program asks this laptop's fan device itself
+    pub(super) fn razer_asks(&self) -> bool {
         match self.fan {
             "razer" => self.razer.via == Via::Direct,
             "none" => self.razer.blade.is_some() && !self.cli_only(),
             _ => false,
         }
+    }
+    /// this laptop's speed is read here, not only set
+    pub(super) fn razer_reads(&self) -> bool {
+        self.razer_asks() && !self.razer.no_real()
     }
     /// Some(the faster of the two fans, when it reads) on a Razer laptop. With "backend" none it is shown as well
     pub(super) fn razer_rpm(&mut self) -> Option<Option<i32>> {
@@ -423,6 +604,10 @@ impl Engine {
             return None;
         }
         let r = self.direct(Call::Normal, |b, _, _| b.real());
+        if self.razer.no_real() {
+            self.razer.real = None;
+            return None;
+        }
         if let Err(e) = &r {
             // with what comes next for it; one that comes and goes fills no log
             let now = self.steady();
@@ -435,7 +620,8 @@ impl Engine {
         self.razer.read |= self.razer.real.is_some();
         Some(self.razer.real.map(|r| r[0].max(r[1])))
     }
-    /// for the check of a fan that got slower: the slower of the two, while the speed set is the one they have
+    /// for the check of a fan that got slower: the slower of the two, while the speed set is the one they have. A laptop that does
+    /// not tell its real speed gives none
     pub(super) fn razer_lap(&self) -> Option<health::Lap> {
         if self.fan != "razer" || self.razer.lost || self.razer.read && self.razer.real.is_none() {
             return None;
@@ -492,7 +678,7 @@ impl Engine {
                         // a model off the list gets no last speed (onExit) either
                         let b = self.blade().inspect(|b| drop(b.find()));
                         if let Some(p) = self.unlisted(b.as_deref()) {
-                            self.set_backend("none", Self::untried(p, false));
+                            self.set_backend("none", Self::untried(p, Said::Open));
                         }
                     }
                     return Ok(());

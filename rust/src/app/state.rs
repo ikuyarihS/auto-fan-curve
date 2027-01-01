@@ -109,7 +109,7 @@ fn polled<'a>(a: &'a Auto, l: &Log) -> Option<&'a J> {
 pub fn no_answer(a: &Auto, l: &Log, now: T) -> bool {
     // whoever drives the fan says so at every poll: an old line is from one that has ended
     let new = |t: T| now.since(t) <= 90.0 && T::parse(&a.j.get("at").text()).is_none_or(|at| t.since(at) > 0.0);
-    let fan = ["fan device", "razer-cli", "the laptop refused the command", "the laptop does not know the command"];
+    let fan = ["fan device", "razer-cli", "the laptop has the speed", "the laptop refused the command", "the laptop does not know the command"];
     l.last.contains(" error: ") && fan.iter().any(|t| l.last.contains(t)) && l.last.get(..19).and_then(|t| T::parse(&t.replace(' ', "T"))).is_some_and(new)
 }
 /// The words of a fan task before 2.3.0 ("hysteresis: the curve step ...; 3600 -> 3500 rpm in about 21 s") in those of now
@@ -123,8 +123,32 @@ fn plain(w: String) -> String {
 pub fn curve(a: &Auto, l: &Log) -> Option<f64> {
     polled(a, l)?.get("curve").num()
 }
+/// Who has the fan of a Razer laptop when this app does not: "laptop", "other" or "open" (engine::blade::who_has), as the fan task
+/// says it. "" = this app has it, or none is driven. Every place that tells a speed asks here
+pub fn has(a: &Auto, l: &Log) -> &'static str {
+    let t = match polled(a, l) {
+        Some(n) => n.get("has").text(),
+        None if l.state == "exit" || l.backend != "razer" => String::new(),
+        None => l.has.clone(),
+    };
+    ["laptop", "other", "open"].into_iter().find(|k| *k == t).unwrap_or("")
+}
+/// the same in few words, for a card or the line under a fan
+pub fn has_short(has: &str) -> &'static str {
+    match has {
+        "" => "",
+        "laptop" => "the laptop has it",
+        "other" => "not the speed set",
+        _ => "speed not known",
+    }
+}
 /// why the fan is not on the curve, as the fan task says it; "" = it says nothing
 pub fn why(a: &Auto, l: &Log) -> String {
+    let has = has(a, l);
+    if matches!(has, "laptop" | "other") {
+        let w = polled(a, l).map(|n| n.get("why").text()).unwrap_or_default();
+        return if w.is_empty() { crate::engine::blade::who_has(has).into() } else { w };
+    }
     if l.state != "exit" && no_answer(a, l, win::now()) {
         return "the fan control does not answer now, so the speed stays as it was; it is tried again and again".into();
     }
@@ -139,6 +163,9 @@ pub fn now(a: &Auto, l: &Log) -> [Option<f64>; 4] {
 }
 /// is the fan's rpm only the speed set? A Razer laptop through razer-cli reads none back, and an older fan task says nothing about it
 pub fn set_only(a: &Auto, l: &Log) -> bool {
+    if !has(a, l).is_empty() {
+        return false;
+    }
     match polled(a, l) {
         Some(n) => n.get("measured").bool() != Some(true) && a.j.get("fans").items().first().is_some_and(|f| f.get("mode").text() == "razer"),
         None => l.rpm_set && l.backend == "razer",
@@ -147,6 +174,46 @@ pub fn set_only(a: &Auto, l: &Log) -> bool {
 /// a Razer laptop nobody tried yet: what to do to have its fan driven, as the fan task says it
 pub fn untried(l: &Log) -> Option<String> {
     (l.backend == "none" && l.backend_why.starts_with("this Razer laptop")).then(|| format!("T{}.", &l.backend_why[1..]))
+}
+/// what the window says about a Razer laptop nobody tried yet, and whether the switch that lets this app drive it stands there
+#[derive(Clone, Debug, PartialEq)]
+pub struct Drive {
+    pub text: String,
+    pub switch: bool,
+    /// it is known to be a model nobody tried
+    pub new: bool,
+}
+/// does the config name the backend? Only then a model off the list is driven
+pub fn named(c: &J) -> bool {
+    c.get("backend").text().trim().eq_ignore_ascii_case("razer")
+}
+/// None = a laptop on the list, or another PC. `has`: who has its fan when this app does not
+pub fn drive(l: &Log, named: bool, has: &str) -> Option<Drive> {
+    if let Some(text) = untried(l) {
+        // one that cannot be driven has no switch, unless it is on and can be taken back
+        let switch = named || text.contains(crate::razer::SWITCH);
+        // the log names the window; here the switch is right below
+        return Some(Drive { text: text.replace(&format!("turn on \"{}\" in the window", crate::razer::SWITCH), "turn this on"), switch, new: true });
+    }
+    if !named || l.backend != "razer" {
+        return None;
+    }
+    let waits = l.backend_why.contains("first read failed");
+    let Some(id) = l.backend_why.split("USB id ").nth(1).and_then(|t| t.get(..4)) else {
+        // whatever the laptop says later: what was turned on here can be taken back here
+        return l.backend_why.starts_with("direct, first read failed").then(|| Drive { text: "The fan device of this laptop has not answered yet, so its model is not known. This app drives its fans when it answers, because you turned that on.".into(), switch: true, new: false });
+    };
+    if u16::from_str_radix(id, 16).ok().and_then(crate::razer::model).is_some() {
+        return None;
+    }
+    let does = match has {
+        "" | "open" if waits => "It has not answered yet. This app drives its fans when it answers, because you turned that on.",
+        "" => "This app drives its fans because you turned that on.",
+        "laptop" => "You let this app drive its fans, but the laptop's own automatic has them now.",
+        "other" => "You let this app drive its fans, but another program or the laptop has them now.",
+        _ => "You let this app drive its fans, but the laptop does not say now whether they take a speed.",
+    };
+    Some(Drive { text: format!("This Razer laptop (USB id {id}) is new to this app. {does}"), switch: true, new: true })
 }
 /// does a fan task report the readings now? One that ended leaves its last ones behind
 pub fn reported(a: &Auto, l: &Log) -> bool {
@@ -162,6 +229,8 @@ pub struct Log {
     pub rpm: String,
     /// it is the speed asked for: the line has none that was read
     pub rpm_set: bool,
+    /// who has the fan when the speed asked for was not taken (`has`)
+    pub has: String,
     pub time: String,
     /// monitor, fallback, exit or ""
     pub state: String,
@@ -182,6 +251,11 @@ pub struct Log {
 }
 fn word(s: &str, k: &str) -> String {
     s.split(k).nth(1).map(|r| r.split(' ').next().unwrap_or("").to_string()).unwrap_or_default()
+}
+/// who has the fan, in a line that says that a speed was not set; "" = it does not say so
+fn who(line: &str) -> String {
+    let Some(t) = line.split(" not set, ").nth(1) else { return String::new() };
+    ["laptop", "other", "open"].into_iter().find(|k| t.starts_with(crate::engine::blade::who_has(k))).unwrap_or("").into()
 }
 /// "NaN" and "inf" are what a program writes where it has no number: a dash for people
 fn no_nan(l: &str) -> String {
@@ -247,9 +321,10 @@ impl Log {
                     l.rpm = if m.contains("-> ") && !m.contains(" target=") { word(m, "-> ") } else { word(m, " target=") };
                     let head = m.split(" | ").next().unwrap_or("");
                     l.rpm_set = !head.contains(" fan=");
+                    l.has = who(head);
                     if !l.rpm_set {
                         l.rpm = word(head, " fan=");
-                    } else if l.state == "monitor" {
+                    } else if l.state == "monitor" || !l.has.is_empty() {
                         l.rpm = "-".into();
                     }
                     l.time = ts.into();
@@ -257,6 +332,11 @@ impl Log {
                     if let Some(a) = m.split(" ambient=").nth(1).and_then(|a| a.split(" floor=").next()) {
                         l.ambient = a.into();
                     }
+                }
+            } else if m.starts_with("fan: the speed is not set, ") {
+                l.has = who(m);
+                if l.rpm_set {
+                    l.rpm = "-".into();
                 }
             } else if let Some(r) = m.strip_prefix("cpu source: ") {
                 l.source = r.split(' ').next().unwrap_or("").into();
@@ -272,6 +352,7 @@ impl Log {
                 l.source_was.clear();
                 l.backend.clear();
                 l.backend_why.clear();
+                l.has.clear();
                 l.stopped = false;
             } else if let Some(r) = m.strip_prefix("fan backend: ") {
                 let (n, w) = r.split_once(" (").unwrap_or((r, ""));
@@ -287,6 +368,7 @@ impl Log {
             } else if let Some(r) = m.strip_prefix("fallback ") {
                 l.rpm = r.split(' ').next().unwrap_or("").into();
                 l.rpm_set = true;
+                l.has.clear();
                 l.state = "fallback".into();
             }
         }
@@ -427,6 +509,30 @@ mod tests {
         assert_eq!(why(&auto(20.0), &err(5.0, "nvidia-smi did not answer")), "in about 3 s");
         let l = log("2026-01-05 08:00:00 fan backend: none (this Razer laptop (USB id 0270) is new to this app: its fan speed is shown, no fan is set. To let it)\n");
         assert_eq!(l.backend_line(), "This Razer laptop (USB id 0270) is new to this app: its fan speed is shown, no fan is set. To let it.");
+        // the switch stands where the fans can be driven, and where it is on; a laptop on the list and another PC have none
+        let at = |b: &str, named: bool| drive(&log(&format!("2026-01-05 08:00:00 fan backend: {b}\n")), named, "").map(|d| d.switch);
+        let can = "none (this Razer laptop (USB id 0233) is new to this app: it does not tell its fan speed, no fan is set. To let the fan follow your curve, turn on \"Let this app drive the fans\" in the window)";
+        let not = "none (this Razer laptop (USB id 0233) is new to this app and does not answer what is needed to set a fan: this app cannot drive its fans)";
+        assert_eq!([at(can, false), at(can, true), at(not, false), at(not, true)], [Some(true), Some(true), Some(false), Some(true)]);
+        let on = "razer (direct, USB id 0233, does not tell its real speed)";
+        assert_eq!([at(on, true), at(on, false), at("razer (direct, Razer Blade 17 (2022), USB id 028b)", true), at("lhm (x)", true), at("none (no writable fan found: monitor-only)", true)], [Some(true), None, None, None, None]);
+        // a model off the list keeps its way back, whatever it said at the start and whichever way drives it
+        for b in ["razer (direct, USB id 0233, first read failed: the fan device was busy)", "razer (razer-cli answered (x), USB id 0233)", "razer (direct, first read failed: the laptop's fan device is not there)"] {
+            assert_eq!((at(b, true), at(b, false)), (Some(true), None), "{b}");
+        }
+        assert_eq!(at("razer (direct, USB id 028b, first read failed: the laptop's fan device is not there)", true), None);
+        let _ = std::fs::remove_file(d.join("fan-auto.json"));
+        // the speed was not taken: the line names who has the fan, and no number is called set
+        for (h, who) in [("laptop", "the laptop's own automatic has the fan"), ("other", "another program or the laptop has the fan")] {
+            let on = "2026-01-05 08:00:00 fan backend: razer (direct, USB id 0233, does not tell its real speed)\n";
+            for line in [format!("2026-01-05 08:00:03 cpu=60 gpu=50 avg=60 target=3000 not set, {who} | curve=3000\n"), format!("2026-01-05 08:00:03 cpu=60 gpu=50 avg=60 -> 3000 rpm | curve=3000\n2026-01-05 08:00:06 fan: the speed is not set, {who}\n")] {
+                let l = log(&format!("{on}{line}"));
+                assert_eq!((has(&none, &l), l.rpm.as_str(), set_only(&none, &l), now(&none, &l)[3], why(&none, &l).as_str()), (h, "-", false, None, who), "{line}");
+                assert!(drive(&l, true, h).unwrap().text.contains("You let this app drive its fans, but"));
+                let l = log(&format!("{on}{line}2026-01-05 08:00:09 cpu=60 gpu=50 avg=60 -> 3000 rpm | curve=3000\n"));
+                assert_eq!((has(&none, &l), l.rpm.as_str(), set_only(&none, &l)), ("", "3000", true), "{line}");
+            }
+        }
         assert!(log("2026-01-05 08:00:00 fan backend: none (backend none: monitor-only)\n").backend_line().starts_with("Fan control: none"));
         let _ = std::fs::remove_dir_all(&d);
     }

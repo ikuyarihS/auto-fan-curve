@@ -423,21 +423,47 @@ pub fn pc_name() -> String {
     let ok = unsafe { windows_sys::Win32::System::WindowsProgramming::GetComputerNameW(b.as_mut_ptr(), &mut n) };
     if ok != 0 { from_wide(&b) } else { String::new() }
 }
-/// what Windows knows by this name: its SID, and what it is (SidTypeUser, SidTypeDomain ...)
-pub fn account(name: &str) -> Option<(String, i32)> {
-    use windows_sys::Win32::Security::{Authorization::ConvertSidToStringSidW, LookupAccountNameW};
-    // a SID takes 68 bytes at most
-    let (mut sid, mut dom, mut kind) = ([0u64; 9], [0u16; 1024], 0);
-    let (mut a, mut b) = (std::mem::size_of_val(&sid) as u32, dom.len() as u32);
+fn sid_text(sid: *mut core::ffi::c_void) -> Option<String> {
     unsafe {
         let mut s = std::ptr::null_mut();
-        if LookupAccountNameW(std::ptr::null(), wide(name).as_ptr(), sid.as_mut_ptr() as _, &mut a, dom.as_mut_ptr(), &mut b, &mut kind) == 0 || ConvertSidToStringSidW(sid.as_mut_ptr() as _, &mut s) == 0 {
+        if windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW(sid, &mut s) == 0 {
             return None;
         }
         let n = (0..).take_while(|i| *s.add(*i) != 0).count();
         let t = String::from_utf16_lossy(std::slice::from_raw_parts(s, n));
         LocalFree(s as _);
-        Some((t, kind))
+        Some(t)
+    }
+}
+/// the SID of who runs this program
+pub fn user_sid() -> Option<String> {
+    use windows_sys::Win32::Security::*;
+    unsafe {
+        let mut t = std::ptr::null_mut();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut t) == 0 {
+            return None;
+        }
+        // TOKEN_USER and the SID behind it: 16 + 68 bytes at most
+        let (mut b, mut n) = ([0u64; 16], 0);
+        let ok = GetTokenInformation(t, TokenUser, b.as_mut_ptr() as _, std::mem::size_of_val(&b) as u32, &mut n) != 0;
+        CloseHandle(t);
+        if !ok {
+            return None;
+        }
+        sid_text((*(b.as_ptr() as *const TOKEN_USER)).User.Sid)
+    }
+}
+/// what Windows knows by this name: its SID, and what it is (SidTypeUser, SidTypeDomain ...)
+pub fn account(name: &str) -> Option<(String, i32)> {
+    use windows_sys::Win32::Security::LookupAccountNameW;
+    // a SID takes 68 bytes at most
+    let (mut sid, mut dom, mut kind) = ([0u64; 9], [0u16; 1024], 0);
+    let (mut a, mut b) = (std::mem::size_of_val(&sid) as u32, dom.len() as u32);
+    unsafe {
+        if LookupAccountNameW(std::ptr::null(), wide(name).as_ptr(), sid.as_mut_ptr() as _, &mut a, dom.as_mut_ptr(), &mut b, &mut kind) == 0 {
+            return None;
+        }
+        Some((sid_text(sid.as_mut_ptr() as _)?, kind))
     }
 }
 /// a security descriptor from its text; freed when dropped

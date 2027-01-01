@@ -46,7 +46,7 @@ impl Task {
         self.state == "Running"
     }
     pub fn can_toggle(&self) -> bool {
-        ["Running", "Ready", "Queued"].contains(&self.state.as_str())
+        ["Running", "Ready", "Queued"].contains(&self.state.as_str()) || self.state == "NotFound" && engine().is_some()
     }
     /// the short word (tray tip)
     pub fn word(&self) -> &str {
@@ -66,11 +66,17 @@ impl Task {
             "Ready" => format!("Off: the {n} task is stopped"),
             "Queued" => "Starting: the task is queued".into(),
             "Disabled" => format!("The {n} task is disabled in Task Scheduler"),
-            "NotFound" => format!("Not installed: no scheduled task named {n}; run install-task.ps1 in an admin shell once"),
+            "NotFound" if engine().is_some() => "Not set up on this PC yet: the first time it is turned on, Windows asks for admin rights once".into(),
+            "NotFound" => NO_ENGINE.into(),
             "Error" => format!("Could not read the fan task state: {}", self.detail),
             _ => format!("The fan task state is not known: {}", self.detail),
         }
     }
+}
+const NO_ENGINE: &str = "Not set up: fan-curve.exe is not beside this app. Unzip the whole download into one folder first";
+/// the control program a fan task of this folder runs
+fn engine() -> Option<PathBuf> {
+    Some(crate::update::dir().join("fan-curve.exe")).filter(|p| p.is_file())
 }
 /// COM for every thread of the program, once and until it ends: a server unloaded between two calls would take the
 /// objects (an error's text too) with it
@@ -82,8 +88,9 @@ fn com() {
 }
 /// RazerFanCurve; the tests name another one (FANCURVE_TEST_TASK) so they never reach the real task
 pub fn task_name() -> String {
-    std::env::var("FANCURVE_TEST_TASK").ok().filter(|n| !n.is_empty()).unwrap_or("RazerFanCurve".into())
+    std::env::var("FANCURVE_TEST_TASK").ok().filter(|n| !n.is_empty()).unwrap_or(TASK.into())
 }
+const TASK: &str = "RazerFanCurve";
 fn with_root<R>(f: impl FnOnce(&windows::Win32::System::TaskScheduler::ITaskFolder) -> windows::core::Result<R>) -> windows::core::Result<R> {
     use windows::Win32::System::Com::*;
     use windows::Win32::System::TaskScheduler::*;
@@ -110,6 +117,14 @@ fn stub_row(d: &Path, s: &str) {
 /// tests of the update: the file "real" in the stand-in folder makes it start the engine of this folder (a simulated PC)
 fn stub_runs(d: &Path) -> bool {
     d.join("real").exists() && !win::is_admin()
+}
+/// A program a task of Windows starts has nothing of this one. The stand-in starts it itself, so the pipe somebody reads this one's
+/// answer from must not go along: it would stay open as long as the fans are driven
+fn own_pipes() {
+    use windows_sys::Win32::{Foundation::*, System::Console::*};
+    for h in [STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+        unsafe { SetHandleInformation(GetStdHandle(h), HANDLE_FLAG_INHERIT, 0) };
+    }
 }
 fn stub_engine(d: &Path) -> Option<win::Proc> {
     std::fs::read_to_string(d.join("pid.txt")).ok()?.trim().parse().ok().and_then(win::Proc::open).filter(|p| !p.gone(0))
@@ -145,6 +160,9 @@ fn wait_state(want: &[&str], ms: u64) -> Task {
 }
 fn run_task() -> Result<(), Task> {
     if let Some(d) = stub() {
+        if query().state == "NotFound" {
+            return Err(Task::new("NotFound", ""));
+        }
         let left = std::fs::read_to_string(d.join("startfails")).ok().and_then(|n| n.trim().parse::<u32>().ok()).unwrap_or(0);
         if left > 0 {
             let _ = std::fs::write(d.join("startfails"), (left - 1).to_string());
@@ -153,6 +171,7 @@ fn run_task() -> Result<(), Task> {
         }
         if stub_runs(&d) {
             use std::os::windows::process::CommandExt;
+            own_pipes();
             let mut c = std::process::Command::new(crate::update::dir().join("fan-curve.exe"));
             c.arg("-Config").arg(find_config()).creation_flags(win::NO_WINDOW).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
             let c = c.spawn().map_err(|e| Task::new("Error", e.to_string()))?;
@@ -166,17 +185,230 @@ fn run_task() -> Result<(), Task> {
     }
     with_task(|t| unsafe { t.Run(&windows::Win32::System::Variant::VARIANT::default()).map(|_| ()) })
 }
+// ---- the first time: there is no fan task yet ----
+/// The fan task of install-task.ps1, for the program in this folder: at the sign-in of `sid`, with the highest rights this user
+/// has, on battery too, without an end, tried again 3 times when it fails, never twice at once
+fn fan_task_xml(exe: &str, cfg: &str, sid: &str) -> String {
+    let sid = xml(sid);
+    format!(
+        r#"<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task"><RegistrationInfo><Description>Auto Fan Curve: reads the temperatures and sets the fans.</Description></RegistrationInfo><Triggers><LogonTrigger><Enabled>true</Enabled><UserId>{sid}</UserId></LogonTrigger></Triggers><Principals><Principal id="A"><UserId>{sid}</UserId><LogonType>InteractiveToken</LogonType><RunLevel>HighestAvailable</RunLevel></Principal></Principals><Settings><MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy><DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries><StopIfGoingOnBatteries>false</StopIfGoingOnBatteries><ExecutionTimeLimit>PT0S</ExecutionTimeLimit><RestartOnFailure><Interval>PT1M</Interval><Count>3</Count></RestartOnFailure></Settings><Actions Context="A"><Exec><Command>{}</Command><Arguments>-Config "{}"</Arguments></Exec></Actions></Task>"#,
+        xml(exe),
+        xml(cfg)
+    )
+}
+fn full(p: &Path) -> String {
+    std::path::absolute(p).unwrap_or(p.into()).to_string_lossy().into_owned()
+}
+/// The admin's side of `make_task` (--task create <sid>). 0 = the task is there, else what Windows said
+pub fn create_task(sid: &str) -> i32 {
+    let Some(exe) = engine().filter(|_| is_sid(sid)) else { return 2 };
+    use windows::Win32::System::TaskScheduler::TASK_CREATE;
+    match made(register(&task_name(), &fan_task_xml(&full(&exe), &full(&find_config()), sid), TASK_CREATE.0).map_err(|e| e.code().0)) {
+        Ok(_) => {
+            // for a user without rights of its own on a task that an admin made. Not beside a fan program that runs already: a
+            // second one would end at once, and `turn_on` says what is in the way
+            if take_over().is_ok() {
+                let _ = run_task();
+            }
+            0
+        }
+        Err(c) => c,
+    }
+}
+/// a task that is there already is what was asked for: two "on" at the same moment make one
+fn made(r: Result<(), i32>) -> Result<(), i32> {
+    const EXISTS: i32 = 0x8007_00B7_u32 as i32;
+    r.or_else(|c| if c == EXISTS { Ok(()) } else { Err(c) })
+}
+/// why no admin rights were given, by the error number of Windows: No is said only when it was answered
+fn no_rights(e: u32) -> String {
+    match e {
+        windows_sys::Win32::Foundation::ERROR_CANCELLED => "the question of Windows was answered with No".into(),
+        e => format!("Windows could not ask for admin rights: {}", windows::core::Error::from(windows::core::HRESULT::from_win32(e)).message()),
+    }
+}
+/// Makes the fan task, with one question of Windows when this program has no admin rights. Err = a sentence why not
+fn make_task() -> Result<(), String> {
+    let exe = engine().ok_or(NO_ENGINE)?;
+    let cfg = find_config();
+    first_run(&cfg).map_err(|e| format!("Not turned on: the settings cannot be written: {e}"))?;
+    let sid = win::user_sid().ok_or("Not turned on: Windows does not say who is signed in")?;
+    // a file from a download is marked as such; nobody is there to ask when the task starts it
+    for p in [exe.clone(), exe.with_file_name("FanCurveApp.exe")] {
+        let mut mark = p.into_os_string();
+        mark.push(":Zone.Identifier");
+        let _ = std::fs::remove_file(mark);
+    }
+    if let Some(d) = stub() {
+        // the error number of Windows in it; none = answered with No
+        if let Ok(t) = std::fs::read_to_string(d.join("denied")) {
+            return Err(format!("Not turned on: {}", no_rights(t.trim().parse().unwrap_or(windows_sys::Win32::Foundation::ERROR_CANCELLED))));
+        }
+        let new = std::fs::OpenOptions::new().write(true).create_new(true).open(d.join("task.xml")).and_then(|mut f| std::io::Write::write_all(&mut f, fan_task_xml(&full(&exe), &full(&cfg), &sid).as_bytes()));
+        if new.is_ok() {
+            let _ = std::fs::write(d.join("state.txt"), "Ready");
+            stub_row(&d, "create");
+        }
+        return Ok(());
+    }
+    if task_name() != TASK {
+        return Err("Not turned on: a test makes no task".into());
+    }
+    let code = if win::is_admin() { create_task(&sid) } else { elevated(&["--task", "create", &sid]).map_err(|e| format!("Not turned on: {e}"))? };
+    match code {
+        0 => Ok(()),
+        c => Err(format!("Not turned on: Windows did not make the fan task: {}", windows::core::Error::from(windows::core::HRESULT(c)).message())),
+    }
+}
+/// this program once more, with admin rights and without a window; Err = why it did not get them
+fn elevated(args: &[&str]) -> Result<i32, String> {
+    use windows_sys::Win32::Foundation::{CloseHandle, GetLastError};
+    use windows_sys::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject};
+    use windows_sys::Win32::UI::Shell::*;
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    unsafe {
+        let (v, f, a) = (win::wide("runas"), win::wide(exe), win::wide(args.join(" ")));
+        let mut i = std::mem::zeroed::<SHELLEXECUTEINFOW>();
+        i.cbSize = std::mem::size_of_val(&i) as u32;
+        i.fMask = SEE_MASK_NOCLOSEPROCESS;
+        (i.lpVerb, i.lpFile, i.lpParameters) = (v.as_ptr(), f.as_ptr(), a.as_ptr());
+        if ShellExecuteExW(&mut i) == 0 {
+            return Err(no_rights(GetLastError()));
+        }
+        // one that says nothing in two minutes counts as failed (E_FAIL)
+        let mut c = 0x8000_4005;
+        if !i.hProcess.is_null() {
+            if WaitForSingleObject(i.hProcess, 120_000) == 0 {
+                GetExitCodeProcess(i.hProcess, &mut c);
+            }
+            CloseHandle(i.hProcess);
+        }
+        Ok(c as i32)
+    }
+}
+/// The owner's "on": the fan task is made first where there is none, and it takes over from a fan program that runs without it.
+/// Not running after it: `detail` says why, never nothing
+pub fn turn_on() -> Task {
+    // one at a time; a second "on" finds it running
+    let _one = hold_restart();
+    let q = query();
+    if q.running() {
+        return q;
+    }
+    if q.state == "NotFound" {
+        if let Err(e) = make_task() {
+            return Task::new("NotFound", e);
+        }
+        if query().running() {
+            return wait_up(win::now().plus(-5.0));
+        }
+    }
+    match take_over() {
+        Err(e) => Task { detail: format!("Not turned on: {e}"), ..query() },
+        Ok(other) => {
+            let mut t = start();
+            if other && t.running() {
+                t.detail = "On. A fan program that ran without the fan task was stopped first".into();
+            }
+            t
+        }
+    }
+}
+/// what was saved counts now: a fan task that runs is started again, and a fan program that runs without it makes way for it
+pub fn apply() -> Task {
+    let mut t = if query().running() { restart_if_running() } else if runs_apart() { turn_on() } else { query() };
+    if !t.running() && t.detail.is_empty() {
+        t.detail = "Saved. It counts when fan control is turned on".into();
+    }
+    t
+}
+
+// ---- a fan program that runs without the fan task ----
+/// every fan-curve.exe that runs now, without the ones it started itself: its process number, and its file when Windows tells it
+fn fan_programs() -> Vec<(u32, Option<PathBuf>)> {
+    let all: Vec<_> = win::processes().into_iter().filter(|p| p.2.eq_ignore_ascii_case("fan-curve.exe")).collect();
+    all.iter().filter(|p| !all.iter().any(|q| q.0 == p.1)).map(|p| (p.0, win::Proc::open(p.0).and_then(|q| q.path()).map(PathBuf::from))).collect()
+}
+fn same_file(a: &Path, b: &Path) -> bool {
+    let real = |p: &Path| std::fs::canonicalize(p).unwrap_or(p.into()).to_string_lossy().to_lowercase();
+    real(a) == real(b)
+}
+/// the fan program of this folder runs, and the fan task does not run it
+pub fn runs_apart() -> bool {
+    let Some(e) = engine() else { return false };
+    win::Mutex::exists(&lock_name()) && fan_programs().iter().any(|p| p.1.as_ref().is_some_and(|p| same_file(p, &e))) && !query().running()
+}
+/// Only one fan program sets the fans: it holds a lock, and a second one ends at once. So before the task starts, one of this
+/// folder that runs without it is asked to stop: it hands the fans back first, as in a restart. Nothing is ended by force, and
+/// the copy of another folder is not touched. Ok(true) = one was stopped; Err = what is in the way, and what to do
+fn take_over() -> Result<bool, String> {
+    if wait_lock_free(1500) {
+        return Ok(false);
+    }
+    let e = engine().unwrap_or_default();
+    // one whose file Windows does not tell is asked too: only a program that runs with the settings of this folder hears it
+    let (ours, others): (Vec<_>, Vec<_>) = fan_programs().into_iter().partition(|p| p.1.as_ref().is_none_or(|p| same_file(p, &e)));
+    let mut said = String::new();
+    if !ours.is_empty() {
+        let (cfg, f) = (find_config(), find_config().with_file_name("fan-curve.stop"));
+        match files::write_atomic(&f, "restart") {
+            Ok(_) => {
+                let free = wait_lock_free(20000);
+                let _ = std::fs::remove_file(&f);
+                if free {
+                    // a record that is still there names fans it did not hand back
+                    if unreturned() {
+                        let _ = restore_auto(&cfg);
+                    }
+                    return Ok(true);
+                }
+            }
+            Err(e) => said = format!(" ({e})"),
+        }
+    } else if wait_lock_free(8000) {
+        // one that was on its way out
+        return Ok(false);
+    }
+    let list = |v: Vec<String>| v.join(" or ");
+    let deaf: Vec<String> = ours.iter().filter(|p| win::Proc::open(p.0).is_some_and(|q| !q.gone(0))).map(|p| p.0.to_string()).collect();
+    Err(if !deaf.is_empty() {
+        format!("a fan program that runs without the fan task (process {}) did not stop{said}. End fan-curve.exe in Task Manager or restart the PC, then turn this on again", list(deaf))
+    } else if !others.is_empty() {
+        let who = others.iter().filter_map(|p| Some(format!("{} (process {})", p.1.as_ref()?.display(), p.0))).collect();
+        format!("another copy of this app has the fans: {}. The fan task did not start it, so its own switch cannot stop it. Restart the PC, then turn this on again", list(who))
+    } else {
+        "another program holds the fan control. Close other copies of this app or restart the PC, then turn this on again".into()
+    })
+}
 pub fn start() -> Task {
+    let t0 = win::now();
     if let Err(t) = run_task() {
         return t;
     }
     let t = wait_state(&["Running"], 5000);
     if !t.running() {
-        return Task::new("Error", "the task did not start; see fan-curve.log");
+        // so fast that nobody saw it run, or it never ran
+        return Task::new("Error", ended_at_once(t0));
     }
+    wait_up(t0)
+}
+fn wait_up(t0: crate::net::T) -> Task {
     // a start that ends at once (a bad config, the lock still held) reads Running first
     std::thread::sleep(Duration::from_millis(1500));
-    query()
+    let mut t = query();
+    if !t.running() && t.detail.is_empty() {
+        t.detail = ended_at_once(t0);
+    }
+    t
+}
+/// why a fan program that was started at `t0` does not run any more, in its own last words
+fn ended_at_once(t0: crate::net::T) -> String {
+    let l = state::Log::read(&find_config());
+    let at = l.last.get(..19).and_then(|t| crate::net::T::parse(&t.replace(' ', "T")));
+    match l.last.get(20..).filter(|_| at.is_some_and(|t| t.since(t0) >= -2.0)) {
+        Some(w) => format!("The fan program did not stay on. Its last words: {}", w.trim_end_matches('.')),
+        None => "The fan program did not start, and wrote nothing to fan-curve.log. Start it once more, or restart the PC".into(),
+    }
 }
 fn lock_name() -> String {
     std::env::var("FANCURVE_TEST_MUTEX").ok().filter(|n| !n.is_empty()).map(|n| format!(r"Global\FanCurveTest-{n}")).unwrap_or(r"Global\RazerFanCurve".into())
@@ -367,13 +599,17 @@ pub fn set_recovery(exe: &Path) -> Result<(), String> {
     put_recovery(&recovery_xml(&exe.to_string_lossy(), &recovery_account(&user, &group, &win::pc_name(), &win::account), &win::now().plus(60.0).iso()), TASK_CREATE_OR_UPDATE.0)
 }
 fn put_recovery(xml: &str, how: i32) -> Result<(), String> {
+    register(&recovery_name(), xml, how).map_err(|e| e.message())
+}
+/// `how`: make it, change it, or only look whether Windows would take it (1)
+fn register(name: &str, xml: &str, how: i32) -> windows::core::Result<()> {
     use windows::core::BSTR;
     use windows::Win32::System::TaskScheduler::*;
     use windows::Win32::System::Variant::VARIANT;
     let e = VARIANT::default();
-    with_root(|f| unsafe { f.RegisterTask(&BSTR::from(recovery_name()), &BSTR::from(xml), how, &e, &e, TASK_LOGON_NONE, &e).map(|_| ()) }).or_else(|e| match e.code().is_ok() {
+    with_root(|f| unsafe { f.RegisterTask(&BSTR::from(name), &BSTR::from(xml), how, &e, &e, TASK_LOGON_NONE, &e).map(|_| ()) }).or_else(|e| match e.code().is_ok() {
         true => Ok(()), // only looked at: fine, and there is no task to hand back
-        false => Err(e.message()),
+        false => Err(e),
     })
 }
 pub fn drop_recovery() {
@@ -399,6 +635,9 @@ pub fn restart_if_running() -> Task {
 /// force in the middle never leaves the fans without their task. It ends by itself (finish_restart), within about a minute
 fn restart_apart(always: bool) -> Task {
     use std::os::windows::process::CommandExt;
+    if stub().is_some() {
+        own_pipes();
+    }
     let mk = |flags: u32| {
         let mut c = std::process::Command::new(std::env::current_exe()?);
         c.args(["--task", if always { "finish-restart" } else { "finish-restart-running" }]).creation_flags(win::NO_WINDOW | flags);
@@ -447,8 +686,17 @@ pub fn finish_restart(always: bool) -> Task {
         }
     });
     let q = query();
-    if !q.running() && !always {
-        return q;
+    if !q.running() {
+        if !always {
+            return q;
+        }
+        // the longest way: asked, waited for, its fans handed back
+        ends_in(LIMIT + 60);
+        if q.state != "NotFound" {
+            if let Err(e) = take_over() {
+                return Task { detail: format!("Not turned on: {e}"), ..query() };
+            }
+        }
     }
     // counted from the stop: a slow first answer costs none of it
     ends_in(LIMIT + 15);
@@ -866,7 +1114,7 @@ pub fn install_driver() -> Result<String, String> {
         i.lpFile = f.as_ptr();
         i.nShow = 1;
         if ShellExecuteExW(&mut i) == 0 {
-            return Err("not installed: the Windows prompt was closed".into());
+            return Err(format!("not installed: {}", no_rights(windows_sys::Win32::Foundation::GetLastError())));
         }
         if !i.hProcess.is_null() {
             windows_sys::Win32::System::Threading::WaitForSingleObject(i.hProcess, 600_000);
@@ -874,7 +1122,8 @@ pub fn install_driver() -> Result<String, String> {
         }
     }
     if driver_installed() {
-        Ok("CPU temp driver installed. Turn the fan task off and on once.".into())
+        // the board's fan headers of a desktop are looked for once, when the fan task starts
+        Ok(format!("CPU temp driver installed. The CPU temperature comes by itself within a minute.{}", if crate::razer::this_pc() { "" } else { " To set the fans of a desktop PC, turn fan control off and on once." }))
     } else {
         Err("the installer ended, but the driver is not there".into())
     }
@@ -938,6 +1187,15 @@ pub fn new_toasts(cfg: &Path) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn no_is_said_only_when_it_was_answered_and_a_task_that_exists_is_made() {
+        assert!(no_rights(1223).contains("answered with No"));
+        for e in [5, 1260, 740, 2] {
+            let t = no_rights(e);
+            assert!(!t.contains("answered") && t.starts_with("Windows could not ask for admin rights: ") && t.len() > 45, "{t}");
+        }
+        assert_eq!([made(Ok(())), made(Err(0x8007_00B7_u32 as i32)), made(Err(0x8007_0005_u32 as i32))], [Ok(()), Ok(()), Err(0x8007_0005_u32 as i32)]);
+    }
     /// Windows itself reads the task of an update; nothing is registered
     #[test]
     fn windows_takes_the_task_that_looks_after_an_update() {
@@ -1008,6 +1266,21 @@ mod tests {
         let pc = win::pc_name();
         assert!(win::account(&pc).is_some_and(|a| a.1 != windows_sys::Win32::Security::SidTypeUser));
         assert!(look(&recovery_who(&pc, "")).is_err_and(|e| e.contains("UserId")));
+    }
+    /// the fan task of a first install: Windows itself reads it; nothing is registered
+    #[test]
+    fn windows_takes_the_fan_task() {
+        let sid = win::user_sid().unwrap();
+        assert!(is_sid(&sid) && sid.starts_with("S-1-5-21-") || sid.starts_with("S-1-"), "{sid}");
+        let x = fan_task_xml(r"E:\Down & loads\fan-curve.exe", r"E:\Down & loads\fan-curve.json", &sid);
+        assert_eq!(register("FanCurveUnitTest", &x, 1).map_err(|e| e.message()), Ok(()));
+        for t in ["<LogonTrigger>", "<RunLevel>HighestAvailable<", "<DisallowStartIfOnBatteries>false<", "<StopIfGoingOnBatteries>false<", "<ExecutionTimeLimit>PT0S<", "<Interval>PT1M</Interval><Count>3<", "IgnoreNew", r#"<Arguments>-Config "E:\Down &amp; loads\fan-curve.json"</Arguments>"#] {
+            assert!(x.contains(t), "{t}");
+        }
+        assert!(register("FanCurveUnitTest", &x.replace("PT1M", "1M"), 1).is_err(), "Windows does look at it");
+        // no program beside this test: nothing to switch on, and the text says what to do
+        let t = Task::new("NotFound", "");
+        assert!(!t.can_toggle() && t.line().contains("Unzip the whole download"));
     }
     #[test]
     fn toasts_once_per_raise() {

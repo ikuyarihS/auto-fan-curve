@@ -30,6 +30,8 @@ const KNOWN: [(u16, &str); 6] = [
     (0x02b7, "Razer Blade 16 (2024)"),
     (0x02c6, "Razer Blade 16 (2025)"),
 ];
+/// the switch in the window that lets a model off the list be driven: the texts name it
+pub const SWITCH: &str = "Let this app drive the fans";
 pub const ZONES: [u8; 2] = [1, 2];
 pub const RPM_MIN: i32 = 2000;
 pub const RPM_MAX: i32 = 5000;
@@ -130,6 +132,8 @@ struct Dev {
     /// for who asks, also when the call that found it was given up
     seen: Arc<Mutex<Option<u16>>>,
     id: u8,
+    /// the last question was answered with "I do not know this command"
+    unknown: bool,
 }
 impl Dev {
     fn pipe(&mut self) -> Result<&mut Found, Fail> {
@@ -149,6 +153,7 @@ impl Dev {
         let nap = |ms: u64| std::thread::sleep(Duration::from_millis(ms));
         let (mut others, mut again) = (0, false);
         let mut why = "was busy";
+        self.unknown = false;
         loop {
             self.id = self.id % 254 + 1;
             let q = request(self.id, cmd, args);
@@ -188,7 +193,10 @@ impl Dev {
             }
             match heard {
                 Heard::Yes(a) => return Ok(a),
-                Heard::No(5) => return Err(Fail::Refused(format!("the laptop does not know the command {cmd:#06x} (zone {zone})"))),
+                Heard::No(5) => {
+                    self.unknown = true;
+                    return Err(Fail::Refused(format!("the laptop does not know the command {cmd:#06x} (zone {zone})")));
+                }
                 Heard::No(s) if s != 4 => return Err(Fail::Refused(format!("the laptop refused the command {cmd:#06x} (zone {zone}, status {s})"))),
                 Heard::NotOurs => {
                     others += 1;
@@ -211,12 +219,23 @@ struct Worker {
     /// the call that was given up and has not come back, and when that was
     stuck: Option<(Receiver<()>, Instant)>,
 }
+/// does the laptop tell the speed its fans really have?
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Tells {
+    /// not asked yet, or no clear answer
+    Open,
+    /// it did once: a no after that is a failed reading
+    Yes,
+    /// it said for both zones that it does not know the question
+    No,
+}
 /// the fan device of this laptop
 pub struct Blade {
     w: Mutex<Worker>,
     pid: Arc<Mutex<Option<u16>>>,
     /// both modes as they were last read or set
     last: Mutex<Option<[Mode; 2]>>,
+    tells: Mutex<Tells>,
 }
 impl Blade {
     pub fn new(find: Finder, only: Option<u16>) -> Result<Blade, String> {
@@ -225,13 +244,13 @@ impl Blade {
         let pid = Arc::new(Mutex::new(None));
         let seen = pid.clone();
         let run = move || {
-            let mut d = Dev { find, open: None, only, seen, id };
+            let mut d = Dev { find, open: None, only, seen, id, unknown: false };
             while let Ok(j) = rx.recv() {
                 j(&mut d);
             }
         };
         let thread = std::thread::Builder::new().stack_size(256 << 10).spawn(run).map_err(|e| e.to_string())?;
-        Ok(Blade { w: Mutex::new(Worker { tx, thread, stuck: None }), pid, last: Mutex::new(None) })
+        Ok(Blade { w: Mutex::new(Worker { tx, thread, stuck: None }), pid, last: Mutex::new(None), tells: Mutex::new(Tells::Open) })
     }
     /// one thing for the device's thread, with an end whatever the driver does
     fn call<R: Send + 'static>(&self, f: impl FnOnce(&mut Dev, &AtomicBool) -> Result<R, Fail> + Send + 'static) -> Result<R, Fail> {
@@ -330,28 +349,47 @@ impl Blade {
     pub fn holds(&self, rpm: i32) -> Result<bool, Fail> {
         Ok(self.modes()?.iter().all(|m| m.manual) && self.set_rpm(1)? == rpm && self.set_rpm(2)? == rpm)
     }
-    fn rpm(&self, cmd: u16, zone: u8) -> Result<i32, Fail> {
-        Ok(self.ask(cmd, if zone == 1 { &[0, 1, 0] } else { &[0, 2, 0] })?[2] as i32 * 100)
-    }
     /// the speed a zone was told to have
     pub fn set_rpm(&self, zone: u8) -> Result<i32, Fail> {
-        self.rpm(GET_SET, zone)
+        Ok(self.ask(GET_SET, if zone == 1 { &[0, 1, 0] } else { &[0, 2, 0] })?[2] as i32 * 100)
     }
-    /// the speed the fan of a zone really has
-    pub fn real_rpm(&self, zone: u8) -> Result<i32, Fail> {
-        self.rpm(GET_REAL, zone)
+    /// The speed the fan of a zone really has. Ok(Err) = the laptop does not know the question; a late, lost or broken answer, or
+    /// any other no, is a plain Err
+    fn real_rpm(&self, zone: u8) -> Result<Result<i32, Fail>, Fail> {
+        let r = self.call(move |d, stop| match d.ask(GET_REAL, &[0, zone, 0], stop) {
+            Err(e) if d.unknown => Ok(Err(e)),
+            r => r.map(|a| Ok(a[2] as i32 * 100)),
+        })?;
+        if r.is_ok() {
+            *self.tells.lock().unwrap_or_else(|e| e.into_inner()) = Tells::Yes;
+        }
+        Ok(r)
     }
     pub fn real(&self) -> Result<[i32; 2], Fail> {
-        Ok([self.real_rpm(1)?, self.real_rpm(2)?])
+        match (self.real_rpm(1)?, self.real_rpm(2)?) {
+            (Ok(a), Ok(b)) => Ok([a, b]),
+            (Err(e), Err(_)) => {
+                let mut t = self.tells.lock().unwrap_or_else(|e| e.into_inner());
+                if *t == Tells::Open {
+                    *t = Tells::No;
+                }
+                Err(e)
+            }
+            (Err(e), _) | (_, Err(e)) => Err(e),
+        }
     }
-    /// every question answered for both zones? Only such a device is ever driven
+    /// it said plainly that it cannot tell its real speed: what was set is all there is to read
+    pub fn no_real(&self) -> bool {
+        *self.tells.lock().unwrap_or_else(|e| e.into_inner()) == Tells::No
+    }
+    /// Every question answered for both zones? Only such a device is ever driven. One that does not know the question for the real
+    /// speed counts (see `no_real`): mode and set speed are enough to drive a fan and to read back what was written
     pub fn answers(&self) -> Result<(), Fail> {
         for z in ZONES {
             self.mode(z)?;
             self.set_rpm(z)?;
-            self.real_rpm(z)?;
         }
-        Ok(())
+        self.real().map(|_| ()).or_else(|e| if self.no_real() { Ok(()) } else { Err(e) })
     }
     /// the first of the two writes there are: who runs the fan. `power` is the mode the laptop is in, read just before
     pub fn put_mode(&self, zone: u8, power: u8, manual: bool, _permit: Permit) -> Result<(), Fail> {
@@ -434,14 +472,14 @@ pub fn info() -> i32 {
         Some(Ok(b)) => b,
     };
     match b.find() {
-        Ok(p) => println!("Device: USB id 1532:{p:04x}, {}", model(p).map(|m| format!("{m}: its fans are driven by themselves")).unwrap_or("a model nobody tried yet: driven only with \"backend\": \"razer\" in fan-curve.json".into())),
+        Ok(p) => println!("Device: USB id 1532:{p:04x}, {}", model(p).map(|m| format!("{m}: its fans are driven by themselves")).unwrap_or(format!("a model nobody tried yet: driven only after \"{SWITCH}\" is turned on in the window"))),
         Err(e) => {
             println!("Device: none ({e})");
             return 1;
         }
     }
     let mut ms = vec![];
-    let mut bad = 0;
+    let (mut bad, mut unknown) = (0, 0);
     for z in ZONES {
         let mut t = |r: Result<String, Fail>, t0: Instant| {
             let took = t0.elapsed().as_secs_f64() * 1000.0;
@@ -461,11 +499,22 @@ pub fn info() -> i32 {
         let t0 = Instant::now();
         println!("Zone {z}: speed set: {}", t(b.set_rpm(z).map(|r| format!("{r} rpm")), t0));
         let t0 = Instant::now();
-        println!("Zone {z}: real speed: {}", t(b.real_rpm(z).map(|r| format!("{r} rpm")), t0));
+        match b.real_rpm(z) {
+            Ok(Err(_)) => {
+                unknown += 1;
+                println!("Zone {z}: real speed: not told, the laptop does not know this question ({GET_REAL:#06x})");
+            }
+            r => println!("Zone {z}: real speed: {}", t(r.and_then(|r| r).map(|r| format!("{r} rpm")), t0)),
+        }
     }
     let (lo, hi) = ms.iter().fold((f64::MAX, 0.0f64), |a, m| (a.0.min(*m), a.1.max(*m)));
     println!("Answers: {} of 6{}. Nothing was written.", ms.len(), if ms.is_empty() { String::new() } else { format!(", {lo:.1} to {hi:.1} ms each") });
-    (bad > 0) as i32
+    if bad == 0 && unknown == 2 {
+        let how = if b.known() { "\"backend\": \"razer\" in fan-curve.json".to_string() } else { format!("\"{SWITCH}\" in the window") };
+        println!("The fans can be driven without the real speed, with {how}. The window then shows the speed that was set: \"Set, not read\".");
+        return 0;
+    }
+    (bad + unknown > 0) as i32
 }
 fn power_name(p: u8) -> &'static str {
     match p {
@@ -699,6 +748,68 @@ mod tests {
         assert!(matches!(b.mode(1), Err(Fail::Gone(_))));
         d.set("{}");
         assert_eq!(b.mode(1).map(|m| m.manual), Ok(false));
+    }
+    #[test]
+    fn only_a_plain_no_to_the_real_speed_is_enough() {
+        // the third laptop: mode and set speed answered, the real speed not known to it
+        let d = Dir::new("no-real", r#"{"pid":"0233","status":{"0d88":5}}"#);
+        let b = d.blade();
+        assert!(!b.no_real(), "not asked yet");
+        assert_eq!((b.answers(), b.no_real(), b.known()), (Ok(()), true, false));
+        assert!(matches!(b.real(), Err(Fail::Refused(_))) && d.writes().is_empty());
+        // late, lost, broken, refused in another way, or another question: as ever
+        for (name, spec) in [
+            ("fails", r#"{"status":{"0d88":3}}"#),
+            ("the set speed", r#"{"status":{"0d81":5}}"#),
+            ("the mode", r#"{"status":{"0d82":5}}"#),
+            ("all three", r#"{"status":{"0d82":5,"0d81":5,"0d88":5}}"#),
+            ("busy", r#"{"busy":true,"status":{"0d88":5}}"#),
+            ("for others", r#"{"wrongId":true,"status":{"0d88":5}}"#),
+            ("a bad sum", r#"{"badCrc":true,"status":{"0d88":5}}"#),
+            ("mute", r#"{"slow":5000,"status":{"0d88":5}}"#),
+            ("one zone", r#"{"status":{"0d88 02":5}}"#),
+            ("the other zone", r#"{"status":{"0d88 01":5}}"#),
+        ] {
+            let d = Dir::new(&format!("no-real-{}", name.replace(' ', "-")), spec);
+            let b = d.blade();
+            assert!(b.answers().is_err() && !b.no_real(), "{name}");
+        }
+        // once it told a speed, the same no is a reading that failed
+        let d = Dir::new("told", "{}");
+        let b = d.blade();
+        assert_eq!(b.answers(), Ok(()));
+        d.set(r#"{"status":{"0d88":5}}"#);
+        assert!(matches!(b.answers(), Err(Fail::Refused(_))) && !b.no_real());
+    }
+    #[test]
+    fn without_a_real_speed_the_write_is_read_back() {
+        let d = Dir::new("blind", r#"{"pid":"0233","power":[4,0],"status":{"0d88":5}}"#);
+        let b = d.blade();
+        let mut r = d.record();
+        b.answers().unwrap();
+        assert_eq!(blade(&b, 3000, &mut r, ""), Ok(true));
+        assert!(d.state().contains("4 manual 30 0 manual 30"), "{}", d.state());
+        let asked = d.log();
+        let after = asked.rsplit(" write ").next().unwrap();
+        assert!(after.matches("ask 0d82").count() == 2 && after.matches("ask 0d81").count() == 2, "{asked}");
+        // it says yes and has another speed: a failed write
+        d.set(r#"{"pid":"0233","keeps":2000,"status":{"0d88":5}}"#);
+        let e = blade(&b, 4000, &mut r, "").unwrap_err();
+        assert!(matches!(&e, Fail::Refused(t) if t.contains("2000") && t.contains("4000")), "{e}");
+        assert!(d.state().contains("manual"), "it was ours before: who calls decides");
+        // cannot be read back: not taken for done
+        for s in ["0d81", "0d82"] {
+            d.set(&format!(r#"{{"pid":"0233","status":{{"0d88":5,"{s}":3}}}}"#));
+            assert!(blade(&b, 4000, &mut r, "").is_err(), "{s}");
+        }
+        d.set(r#"{"pid":"0233","status":{"0d88":5}}"#);
+        assert_eq!(back(&b, &mut r), Ok(()));
+        // taken out of automatic by a write that failed: back at once
+        d.set(r#"{"pid":"0233","keeps":2000,"status":{"0d88":5}}"#);
+        assert!(blade(&b, 4000, &mut r, "").is_err() && !d.state().contains("manual"), "{}", d.state());
+        // another program has the mode: said as on every other model
+        d.set(r#"{"pid":"0233","takesBack":true,"status":{"0d88":5}}"#);
+        assert_eq!(blade(&b, 3000, &mut r, ""), Ok(false));
     }
     #[test]
     fn a_driver_that_hangs_holds_nobody_up() {

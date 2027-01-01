@@ -17,7 +17,7 @@ shows the backend the script logged
 |---|---|
 | `Fan control: Razer laptop fans, set by this app itself (...)` | razer backend of the Rust version: 2000..5000 rpm in steps of 100, the real speed is shown |
 | `Fan control: Razer laptop through razer-cli` | razer backend, 2000..5000 rpm in steps of 100 |
-| `This Razer laptop (...) is new to this app: ...` | the Rust version on a Razer laptop nobody tried yet: its speed is shown, no fan is set until the config says `"backend": "razer"` |
+| `This Razer laptop (...) is new to this app: ...` | the Rust version on a Razer laptop nobody tried yet: no fan is set until you turn on "Let this app drive the fans" in the window; the same switch takes it back |
 | `Fan control: board fan headers through LibreHardwareMonitor` | lhm backend: board fan headers, rpm sent as a percent of maxRpm |
 | `Fan control: ThinkPad fan (...)` | thinkpad backend (the Rust version only): a Lenovo ThinkPad's fan, 7 steps from minRpm to maxRpm |
 | `Monitor only: the fan is never changed` | backend none: temps are read, nothing is written |
@@ -37,7 +37,7 @@ If you see Monitor only:
   ThrottleStop or HWiNFO source): without it the fan follows the GPU temp only. With an older CPU source that works
   (ThrottleStop, HWiNFO) the fan already works and the driver is optional.
 - No CPU temp (Settings says "the fan follows the GPU temp only"): in Settings, click Install CPU temp driver under the
-  CPU source line and accept the Windows admin (UAC) prompt, then turn the task off and on. The app downloads the official PawnIO
+  CPU source line and accept the Windows admin (UAC) prompt, then turn the task off and on (the Rust version reads the CPU by itself within a minute). The app downloads the official PawnIO
   installer and runs it only after that click and only when its signature is valid. The line then shows
   `CPU temp driver X (latest)`, or Update CPU temp driver when a newer release is out. The script logs
   `cpu driver: PawnIO installed|missing`.
@@ -548,7 +548,7 @@ maxRpm the ceiling; boost, room floor and ramp-down still apply on top.
 | `calibrateHoldSec` | -Calibrate: seconds each of the 5 levels is held before its steady temp is logged | 60 | script: at least 5 | calibrate temps not steady yet (raise) |
 | `perHeader` | `true`: per-header control runs even with a Razer key (`razerCli`, `pid`) or a battery (section 2a); never on the razer backend | none (off on a laptop or a Razer config) | `true` only | a desktop on a UPS kept on the single curve (set it) |
 | `razerCli` | path of razer-cli.exe for the razer backend; missing or wrong = razer-cli.exe next to the script, in `razer-ctl\`, else on PATH; none found under `backend` auto = the next backend. The Rust version needs none | detected | a real path | razer backend not picked (set it) |
-| `razerVia` | the Rust version only: `auto` = the program drives a Razer laptop's fan itself, razer-cli only when that finds no device or gets no answer at the start; `direct` or `cli` = that way only. A model nobody tried yet is driven by neither until `backend` is `razer` | `auto` | one of the three | one way makes trouble (force the other) |
+| `razerVia` | the Rust version only: `auto` = the program drives a Razer laptop's fan itself, razer-cli only when that finds no device or gets no answer at the start; `direct` or `cli` = that way only. A model nobody tried yet is driven by neither until `backend` is `razer` (the switch "Let this app drive the fans" in the window) | `auto` | one of the three | one way makes trouble (force the other) |
 | `lhmDll` | path of LibreHardwareMonitorLib.dll (board fans and temps); missing or wrong = next to the script or in `lhm\`; none found = no LHM fans and temps | detected | a real path | lhm backend or LHM temps missing (set it) |
 
 ## 4. Tuning procedure

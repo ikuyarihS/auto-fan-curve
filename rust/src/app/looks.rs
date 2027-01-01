@@ -39,7 +39,7 @@ fn fit(c: &Canvas, t: Option<f64>, size: f32, room: f32) -> f32 {
 }
 /// how wide the words of the fans are, at most `most`; as wide for every speed, so nothing shifts when one changes
 fn words_room(c: &Canvas, v: &View, big: f32, most: f32) -> f32 {
-    v.s.fans.iter().map(|f| Fan { name: String::new(), pct: f.pct.map(|_| 100.0), rpm: f.rpm.map(|_| 8888.0), set_only: f.set_only, ..Default::default() }.words()).zip(&v.s.fans).map(|((a, b), f)| c.wide(&a, big, true).max(c.wide(&format!("{}, {b}", f.name), 13.0, false))).fold(60.0, f32::max).min(most)
+    v.s.fans.iter().map(|f| Fan { name: String::new(), pct: f.pct.map(|_| 100.0), rpm: f.rpm.map(|_| 8888.0), set_only: f.set_only, has: f.has, ..Default::default() }.words()).zip(&v.s.fans).map(|((a, b), f)| c.wide(&a, big, true).max(c.wide(&format!("{}, {b}", f.name), 13.0, false))).fold(60.0, f32::max).min(most)
 }
 /// "900 rpm" with room for a fourth digit, so that what stands before or behind the number stays where it is
 fn steady(t: &str) -> String {
@@ -1001,7 +1001,7 @@ fn list_cols(w: f32) -> usize {
 fn orbit_words(f: &Fan) -> (String, Option<String>) {
     let (a, b) = f.words();
     match (f.pct, f.rpm) {
-        (Some(_), r) => (a, (f.set_only || r.is_none()).then_some(b)),
+        (Some(_), r) => (a, (f.set_only || r.is_none() || !f.has.is_empty()).then_some(b)),
         (None, Some(r)) => (steady(&format!("{} rpm", net::rint(r))), None),
         _ => (b, None),
     }

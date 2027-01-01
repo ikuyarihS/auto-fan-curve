@@ -3,6 +3,17 @@
 - Two programs of 2.1 and 7.7 MB; no .NET, no browser engine, no graphics driver. About 10 MB of private memory for all three processes with the window closed.
 - If the control loop crashes or hangs, a watcher hands the fans back to the board and starts it again. Helper programs end with it.
 
+**New in 2.5.5: other Razer laptops, and a first install that works by itself.**
+
+- A Razer laptop nobody tried yet has a switch in the window now: "Let this app drive the fans". It is off until you turn it on, and the same switch takes it back. No file to edit.
+- Some older Razer laptops do not tell the speed their fans really have. They can be driven now too. The app checks after every change that the laptop took the speed, and the window says "Set, not read".
+- When such a laptop does not take a speed, it gets its fans back. When a laptop cannot be driven at all, the window says so and promises nothing.
+- When the laptop or another program has the fan, every place says so: the window, the tray, the log and the report. A speed the fan did not take is never called set. This counts for every Razer laptop.
+- Turning fan control on takes over from a fan program that was started without the fan task: that one gives the fans back and ends, then the task starts. When that is not possible, the app says what is in the way and what to do.
+- CPU temperature: after you install the sensor driver the reading comes by itself within a minute. On a desktop turn fan control off and on once more, so its fan headers are found.
+- First install: unzip, start FanCurveApp.exe, turn fan control on. The app makes the fan task itself; Windows asks for admin rights once. If Windows cannot ask, its own reason is shown. Before, this needed a script that was not in the download.
+- `fan-curve.exe -RazerInfo` says in plain words whether the fans can be driven.
+
 **New in 2.5.4: every reading says how it stands, also when it is fine.** In 2.5.3 what is fine was plain white. Now there are four steps: blue is cool or easy, white is the normal middle, orange is high, red is too much; grey is not known.
 
 - Temperatures: blue from 10 °C under your limit, white to 5 under, orange from there, red from 3 over. "Calm" or "Cooling down" has the colour of the number it speaks of.

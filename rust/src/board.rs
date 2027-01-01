@@ -438,14 +438,19 @@ impl Cpu {
         }
         let name = cpu_name();
         let offset = [("1600X", -20.0), ("1700X", -20.0), ("1800X", -20.0), ("Threadripper 19", -27.0), ("Threadripper 29", -27.0), ("2700X", -10.0)].iter().find(|x| amd && name.contains(x.0)).map(|x| x.1).unwrap_or(0.0);
-        let r = Pawn::load(here, if amd { "AMDFamily17.bin" } else { "IntelMSR.bin" });
-        let (msr, e) = match r {
-            Ok(p) => (Some(p), None),
-            Err(e) => (None, Some(e)),
-        };
-        let mut c = Cpu { msr, amd, model, family, offset, pci: win::Mutex::shared(r"Global\Access_PCI"), energy: None, perf: vec![None; 64], cores: win::cores(), times: win::cpu_times() };
+        let mut c = Cpu { msr: None, amd, model, family, offset, pci: win::Mutex::shared(r"Global\Access_PCI"), energy: None, perf: vec![None; 64], cores: win::cores(), times: win::cpu_times() };
         c.cores.truncate(64);
+        let e = match Pawn::load(here, c.module()) {
+            Ok(p) => {
+                c.msr = Some(p);
+                None
+            }
+            Err(e) => Some(e),
+        };
         (c, name, e)
+    }
+    fn module(&self) -> &'static str {
+        if self.amd { "AMDFamily17.bin" } else { "IntelMSR.bin" }
     }
     fn rd(&self, r: u32) -> Option<u64> {
         self.msr.as_ref()?.one("ioctl_read_msr", r as u64)
@@ -802,6 +807,19 @@ impl Real {
 impl Machine for Real {
     fn nodes(&self) -> &[Node] {
         &self.nodes
+    }
+    fn cpu_shut(&self) -> bool {
+        self.parts.iter().any(|p| matches!(p, Part::Cpu(c) if c.msr.is_none()))
+    }
+    fn open_cpu(&mut self, here: &Path) -> Result<(), String> {
+        for p in &mut self.parts {
+            if let Part::Cpu(c) = p {
+                if c.msr.is_none() {
+                    c.msr = Some(Pawn::load(here, c.module())?);
+                }
+            }
+        }
+        Ok(())
     }
     fn update(&mut self, i: usize) {
         let s = &mut self.nodes[i].sensors;

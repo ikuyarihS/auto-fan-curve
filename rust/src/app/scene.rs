@@ -73,6 +73,8 @@ pub struct Fan {
     pub rpm: Option<f64>,
     /// the rpm is only the speed set, nothing reads it back
     pub set_only: bool,
+    /// who has it when this app drives it and it did not take the speed (state::has); "" = no such thing
+    pub has: &'static str,
     /// the temperature it follows
     pub temp: Option<f64>,
     /// (temperature, percent) of the curve it runs
@@ -144,7 +146,10 @@ impl Fan {
     /// what is written large, and the line under it
     pub fn words(&self) -> (String, String) {
         let n = |v: f64| net::rint(v).to_string();
+        let who = crate::app::state::has_short(self.has);
         match (self.pct, self.rpm) {
+            (Some(p), Some(r)) if !who.is_empty() => (format!("{}%", n(p)), format!("{} rpm, {who}", n(r))),
+            _ if !who.is_empty() => ("-".into(), who.into()),
             (Some(p), Some(r)) if self.set_only => (format!("{}%", n(p)), format!("{} rpm set, not read", n(r))),
             (Some(p), Some(r)) => (format!("{}%", n(p)), format!("{} rpm", n(r))),
             (Some(p), None) => (format!("{}%", n(p)), "no rpm reading".into()),

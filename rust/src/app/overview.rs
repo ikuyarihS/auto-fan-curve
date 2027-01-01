@@ -117,7 +117,7 @@ impl App {
                     continue;
                 }
                 let curve = h.get("curve").items().iter().filter_map(|p| Some((p.arr().first()?.num()?, p.arr().get(1)?.num()?))).collect();
-                fans.push(scene::Fan { name, key, row, pct, rpm, set_only: false, temp: h.get("sourceTemp").num(), curve, learned: h.get("trimPct").num().unwrap_or(0.0), quick: false });
+                fans.push(scene::Fan { name, key, row, pct, rpm, set_only: false, has: "", temp: h.get("sourceTemp").num(), curve, learned: h.get("trimPct").num().unwrap_or(0.0), quick: false });
             }
         } else {
             let max = self.was.num("maxRpm").max(1.0);
@@ -133,7 +133,7 @@ impl App {
                 let learned = pct(row.get("trimRpm").num().unwrap_or(0.0));
                 let name = if name.is_empty() || name == "fan" { "Fan".into() } else { name };
                 let key = scene::fan_key(&name, fans.iter().filter(|f: &&scene::Fan| f.name == name).count());
-                fans.push(scene::Fan { name, key, row: i, pct: rpm.map(pct), rpm, set_only: self.set_only(), temp: self.now()[2].or(cpu), curve: curve.clone(), learned, quick: true });
+                fans.push(scene::Fan { name, key, row: i, pct: rpm.map(pct), rpm, set_only: self.set_only(), has: if i == 0 { self.has() } else { "" }, temp: self.now()[2].or(cpu), curve: curve.clone(), learned, quick: true });
             }
         }
         if fans.is_empty() {
@@ -218,6 +218,10 @@ impl App {
         if let Some(w) = self.live.auto.ceiling() {
             // a lost sensor alone is no heat
             let tone = if self.live.auto.lost().is_empty() { Tone::Red } else { Tone::Orange };
+            // full speed is asked for, and the fan did not take it
+            if let Some(t) = match self.has() { "" => None, "laptop" => Some("The laptop has the fan"), _ => Some("The fan is not as set") } {
+                return (t.into(), format!("{w}."), tone);
+            }
             return ("Full speed for safety".into(), format!("{w}."), tone);
         }
         if !s.live {
@@ -364,7 +368,7 @@ impl App {
             if on {
                 self.act(ui.ctx(), "Turning off, the fans go back to the board", sys::stop);
             } else {
-                self.act(ui.ctx(), "Turning on", sys::start);
+                self.act(ui.ctx(), "Turning on", sys::turn_on);
             }
         }
     }
@@ -716,11 +720,12 @@ impl App {
                     let note = self.glanced().map(|r| r.note).unwrap_or_default();
                     let lost = self.live.auto.lost().join(" ");
                     let unsaved = Some(self.target_note.clone()).filter(|t| t.starts_with("Not saved")).unwrap_or_default();
-                    for t in [self.load_error.clone(), unsaved, if bar > 0.0 { String::new() } else { self.status.clone() }, note, lost, state::untried(&self.live.log).unwrap_or_default()] {
+                    for t in [self.load_error.clone(), unsaved, if bar > 0.0 { String::new() } else { self.status.clone() }, note, lost] {
                         if !t.is_empty() {
                             ui.add(Label::new(self.tint(&t, l.dim, 14.0)).wrap());
                         }
                     }
+                    self.drive_place(ui);
                     self.health(ui);
                 });
                 let top = ui.next_widget_position().y;

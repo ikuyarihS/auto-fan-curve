@@ -44,7 +44,8 @@ Test:
                                    --frames says what one picture of the live part costs
   --smoke [--config <json>]        build the window without showing it
 Run:
-  --task state|start|stop|restart  the fan-curve scheduled task (stop puts the fan back in auto)
+  --task state|start|stop|restart  the fan-curve scheduled task (stop puts the fan back in auto; the first start makes it,
+                                   Windows asks once)
   --task restore-auto [--config <json>]   only the fan back to auto
   --startup state|on|off [--exe <path>]   the Start with Windows entry
   --update check                   is a newer version out?
@@ -198,6 +199,8 @@ fn tail(p: &Path) -> i32 {
     } else {
         // a Razer laptop through razer-cli: the speed set, nobody read it
         let set = if l.rpm_set && l.backend == "razer" { " rpm-is=set" } else { "" };
+        // the fan did not take the speed: who has it
+        let set = if l.has.is_empty() { set.to_string() } else { format!(" has={}", l.has) };
         println!("reading cpu={} gpu={} avg={} rpm={} time={}{}{set}", l.cpu, l.gpu, l.avg, l.rpm, l.time, if l.state.is_empty() { String::new() } else { format!(" state={}", l.state) });
     }
     println!("source now={} at={} was={} pref={} hwinfo={} stopped={}", l.source, l.source_at, l.source_was, l.pref, l.hwinfo, l.stopped);
@@ -631,7 +634,9 @@ fn task(a: &[String], cfg: &Path) -> i32 {
             }
         }
         "state" => sys::query(),
-        "start" => sys::start(),
+        // the admin's side of a first "on" (sys::turn_on)
+        "create" => return sys::create_task(pos(a, 2).unwrap_or("")),
+        "start" => sys::turn_on(),
         "stop" => sys::stop(),
         "restart" => sys::restart(),
         _ => fail!(2, "usage: --task state|start|stop|restart|restore-auto"),
@@ -640,6 +645,8 @@ fn task(a: &[String], cfg: &Path) -> i32 {
     match t.state.as_str() {
         "NotFound" => 5,
         "Error" | "Unknown" => 4,
+        // asked to run, and it does not: the reason stands in the line
+        "Ready" | "Disabled" if ["start", "restart"].contains(&pos(a, 1).unwrap_or("")) => 4,
         _ => 0,
     }
 }

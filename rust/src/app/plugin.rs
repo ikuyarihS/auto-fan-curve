@@ -43,6 +43,8 @@ pub fn signals(cfg: &Path) -> J {
     let warnings: Vec<J> = health.items().iter().filter(|h| h.is_obj() && (st.is_some() || auto.fresh)).map(|h| obj! { "level" => "warn", "message" => h.get("message").text() }).chain(auto.lost().into_iter().map(|t| obj! { "level" => "warn", "message" => t })).collect();
     let control = match (Control::read(cfg).pin_rpm, now[3]) {
         _ if !log_file.exists() && st.is_none() => J::Null,
+        // driven, but the fan did not take the speed: who has it is not this app
+        _ if st.is_none() && log_fresh && !crate::app::state::has(&auto, &log).is_empty() => obj! { "by" => "firmware" },
         (Some(r), _) if log_fresh || st.is_some() => obj! { "by" => "app", "rpm" => r, "pinned" => true },
         (_, Some(r)) if log_fresh && log.state.is_empty() => obj! { "by" => "app", "rpm" => net::rint(r) },
         _ if st.as_ref().is_some_and(|s| s.j.get("headers").items().iter().any(|h| h.get("mode").text() == "software")) => obj! { "by" => "app" },
@@ -153,6 +155,9 @@ mod tests {
         // not read: nothing is made up, and the app still has the fan
         assert_eq!(say(r#""rpm":null,"measured":true"#), ("{}".into(), r#"{"by":"app"}"#.into()));
         assert_eq!(say(r#""rpm":3500,"measured":false"#), ("{}".into(), r#"{"by":"app","rpm":3500}"#.into()));
+        // the fan did not take the speed: its real one where it is read, and not by this app
+        assert_eq!(say(r#""rpm":3200,"measured":true,"has":"laptop""#), (r#"{"Laptop fan":3200}"#.into(), r#"{"by":"firmware"}"#.into()));
+        assert_eq!(say(r#""rpm":null,"measured":false,"has":"laptop""#), ("{}".into(), r#"{"by":"firmware"}"#.into()));
         let _ = std::fs::remove_dir_all(&d);
     }
 }

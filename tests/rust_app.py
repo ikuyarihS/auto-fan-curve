@@ -404,6 +404,190 @@ foreach ($n in $names.Split('|')) {
 
 
 @test
+def first_install(mk):
+    """unzipped and started on a PC without a fan task and without a config: turning fan control on makes both"""
+    def new(**files):
+        t = mk.task(state='NotFound', **files)
+        os.remove(os.path.join(t.dir, 'fan-curve.json'))
+        return t
+    say = lambda t, *a: t.cli(*a).communicate(timeout=60)[0].strip()
+    cfg = lambda t: os.path.join(t.dir, 'fan-curve.json')
+    here = {'fan-curve.exe': 'not started by this test'}
+    t = new(**here)
+    with open(os.path.join(t.dir, 'fan-curve.exe') + ':Zone.Identifier', 'w') as f:
+        f.write('[ZoneTransfer]\nZoneId=3\n')
+    s = say(t, 'state')
+    ok(s == 'NotFound' and not t.acts() and not os.path.exists(cfg(t)), 'first install: looking at the state makes nothing (%s)' % s)
+    s = say(t, 'start')
+    ok(s.startswith('Running') and t.acts() == ['create', 'start'] and t.state() == 'Running', 'first install: one "on" makes the task and starts it (%s, %s)' % (s, t.acts()))
+    c = json.load(open(cfg(t), encoding='utf-8-sig'))
+    ok(len(c) > 3 and c.get('backend', 'auto') == 'auto', 'first install: a config is there, and it names no backend')
+    x = open(os.path.join(t.dir, 'task.xml'), encoding='utf-8').read()
+    exe = re.search('<Command>(.*?)</Command><Arguments>-Config "(.*?)"</Arguments>', x)
+    ok(exe and os.path.samefile(exe.group(1), os.path.join(t.dir, 'fan-curve.exe')) and os.path.samefile(exe.group(2), cfg(t)), 'first install: the task runs the program in this folder with the config in this folder')
+    ok(not os.path.exists(os.path.join(t.dir, 'fan-curve.exe') + ':Zone.Identifier'), 'first install: the mark of a download is gone from the program, no question at the sign-in')
+    s = say(t, 'stop')
+    ok(t.state() == 'Ready' and say(t, 'start').startswith('Running') and t.acts().count('create') == 1, 'first install: off and on again makes no second task (%s)' % t.acts())
+    # the question of Windows answered with No, then with Yes
+    t = new(denied='', **here)
+    s = say(t, 'start')
+    ok('answered with No' in s and t.state() == 'NotFound' and t.acts() == [], 'first install, the question of Windows is answered with No: it says so, nothing is made (%s)' % s)
+    os.remove(os.path.join(t.dir, 'denied'))
+    ok(say(t, 'start').startswith('Running'), 'first install: and the next try works')
+    # the app alone, without the control program; a config that exists; a restart never makes a task
+    t = new()
+    s = say(t, 'start')
+    ok('Unzip the whole download' in s and t.state() == 'NotFound' and not t.acts() and not os.path.exists(cfg(t)), 'first install, fan-curve.exe is not there: it says what to do (%s)' % s)
+    t = mk.task(state='NotFound', **here)
+    was = open(cfg(t), 'rb').read()
+    say(t, 'restart')
+    ok('create' not in t.acts() and t.state() == 'NotFound', 'a restart makes no task (%s)' % t.acts())
+    ok(say(t, 'start').startswith('Running') and open(cfg(t), 'rb').read() == was, 'first install with a config already there: it stays as it is')
+
+
+@test
+def on_takes_over(mk):
+    """fan-curve.exe was started without the fan task and holds the lock: "on", a restart and the switch that lets this app drive
+    the fans stop it cleanly and start the task. What cannot be taken over is left alone, and the reason is said"""
+    engine = os.path.join(os.path.dirname(mk.exe), 'fan-curve.exe')
+    say = lambda t, *a: t.cli(*a).communicate(timeout=120)[0].strip()
+
+    def pc(state='Ready', lock=None, **files):
+        t = mk.task(state=state, real='', **files)
+        shutil.copy(engine, os.path.join(t.dir, 'fan-curve.exe'))
+        hw = os.path.join(t.dir, 'hw')
+        os.mkdir(hw)
+        json.dump({'cpu': {'name': 'Fake CPU', 'temps': {'Core (Tctl/Tdie)': 60.5}}, 'maker': 'Razer', 'sku': 'RZ09-0423NEG3', 'headers': [], 'razer': {'pid': '0233', 'status': {'0d88': 5}}}, open(os.path.join(hw, 'pc.json'), 'w'))
+        json.dump({'backend': 'razer', 'intervalSec': 1, 'ambientEnabled': False, 'perHeader': False, 'autoProfile': {'enabled': False}}, open(os.path.join(t.dir, 'fan-curve.json'), 'w'))
+        root = os.environ['SystemRoot'] + '\\System32'
+        t.env.update(FANCURVE_FAKE_HW=hw, FANCURVE_TEST_BATTERY='1', PATH=root)
+        if lock:
+            t.env['FANCURVE_TEST_MUTEX'] = lock.env['FANCURVE_TEST_MUTEX']
+        pcs.append(t)
+        return t
+
+    def read(t, n):
+        for _ in range(50):
+            try:
+                return open(os.path.join(t.dir, n), encoding='utf-8').read()
+            except FileNotFoundError:
+                return ''
+            except OSError:
+                time.sleep(0.02)
+        return ''
+
+    def by_hand(t):
+        e = os.path.join(t.dir, 'fan-curve.exe')
+        p = subprocess.Popen([e, '-Config', os.path.join(t.dir, 'fan-curve.json')], env=t.env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=0x08000000)
+        own(p.pid)
+        mine.append((p, e))
+        ok(t.until(lambda: 'manual' in read(t, 'hw/razer.state'), 20), 'take over: a fan program started by hand drives the fan')
+        return p
+    mine, pcs = [], []
+    # the process of the fan task, which writes its number there
+    task = lambda t: int(read(t, 'pid.txt') or 0)
+    runs = lambda t: task(t) and own(task(t), exe=os.path.join(t.dir, 'fan-curve.exe')) and running(task(t))
+    writes = lambda t: [l.split(' ', 3) for l in read(t, 'hw/razer.log').splitlines() if ' write ' in l]
+
+    def end_all(t):
+        """every fan program of this folder stops by itself"""
+        if not [p for p, _ in mine if p.poll() is None and p.args[0].startswith(t.dir)] and not runs(t):
+            return
+        open(os.path.join(t.dir, 'fan-curve.stop'), 'w').close()
+        t.until(lambda: not [p for p, _ in mine if p.poll() is None and p.args[0].startswith(t.dir)] and not runs(t), 20)
+
+    def taken_over(t, p, what, s):
+        ok(p.poll() is not None and t.until(lambda: runs(t), 5) and s.startswith('Running'), '%s: the one without the task has ended, the task runs (%s)' % (what, s))
+        log = read(t, 'fan-curve.log')
+        ok('another instance runs' not in log and 'stop: ' in log and t.until(lambda: 'manual' in read(t, 'hw/razer.state'), 20), '%s: it stopped by itself, and the task drives the fan' % what)
+        w = [x[3][:14] for x in writes(t)]
+        back = [i for i, x in enumerate(writes(t)) if x[2] == '0d02' and x[3].split()[3] == '00']
+        ok(back and any(i > back[-1] for i in range(len(w))), '%s: the fan was handed back before the task took it' % what)
+        ok(not os.path.exists(os.path.join(t.dir, 'fan-curve.stop')), '%s: no stop request is left' % what)
+
+    try:
+        t = pc()
+        p = by_hand(t)
+        taken_over(t, p, 'take over by "on"', say(t, 'start'))
+        s = say(t, 'start')
+        ok(s.startswith('Running') and len([a for a in t.acts() if a.startswith('start')]) == 1, 'take over: a second "on" changes nothing (%s)' % t.acts())
+        end_all(t)
+        # no fan task yet, as on a laptop where the program was tried by hand first
+        t = pc()
+        p = by_hand(t)
+        taken_over(t, p, 'take over by a restart', say(t, 'restart'))
+        end_all(t)
+        # the copy of another folder has the lock
+        other = pc()
+        p = by_hand(other)
+        t = pc(lock=other)
+        c = t.cli('start')
+        s = c.communicate(timeout=120)[0].strip()
+        ok(c.returncode == 4 and 'another copy of this app has the fans: ' in s and os.path.join(other.dir, 'fan-curve.exe').lower()[-30:] in s.lower() and str(p.pid) in s and 'Restart the PC' in s and 'Turn it off there' not in s, 'not taken over: the reason names the copy and what to do (%d, %s)' % (c.returncode, s))
+        ok(p.poll() is None and not t.acts() and 'manual' in read(other, 'hw/razer.state'), 'not taken over: the other copy is left alone')
+        s = say(t, 'restart')
+        ok(p.poll() is None and 'another copy of this app has the fans: ' in s, 'not taken over by a restart either, with the reason (%s)' % s)
+        end_all(other)
+        # one that does not hear the request: not ended by force
+        t = pc()
+        p = by_hand(t)
+        ctypes.windll.ntdll.NtSuspendProcess(W.HANDLE(int(p._handle)))
+        s = say(t, 'start')
+        ok(p.poll() is None and not s.startswith('Running') and 'process %d) did not stop' % p.pid in s and 'Task Manager' in s and not t.acts(), 'one that does not hear: it is not ended by force, and the reason is there (%s)' % s)
+        ctypes.windll.ntdll.NtResumeProcess(W.HANDLE(int(p._handle)))
+        end_all(t)
+        # somebody else holds the lock
+        t = pc()
+        t.hold(True)
+        s = say(t, 'start')
+        # the PC the tests run on may have fans driven by a copy of its own: that one is named then
+        ok(('another program holds the fan control' in s and 'restart the PC' in s or 'another copy of this app has the fans: ' in s and t.dir not in s) and not t.acts(), 'the lock is held by nobody known: said, with what to do (%s)' % s)
+        t.hold(False)
+        # a fan program that ends at once
+        shutil.copy(os.path.join(os.environ['SystemRoot'], 'System32', 'where.exe'), os.path.join(t.dir, 'fan-curve.exe'))
+        s = say(t, 'start')
+        ok(not s.startswith('Running') and len(s) > 40, 'a fan program that ends at once: the reason is there (%s)' % s)
+        # the switch in the window
+        t = pc()
+        p = by_hand(t)
+        a = mk.at(t)
+        a.until(a.tray)
+        a.open()
+        ps = os.path.join(t.dir, 'click.ps1')
+        open(ps, 'w').write(CLICK)
+        a.env['PATH'] = os.environ['PATH']
+        c = a.launch([os.path.join(os.environ['SystemRoot'], 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe'), '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', ps, str(a.win()), 'Let this app drive the fans'])
+        ok(a.until(lambda: a.config().get('backend') == 'auto', 60), 'the switch in the window is pressed')
+        ok(a.until(lambda: p.poll() is not None and runs(t), 60), 'take over by the switch in the window: the one without the task has ended, the task runs')
+        ok(t.until(lambda: 'is new to this app' in read(t, 'fan-curve.log').split('stop: ')[-1], 20) and 'manual' not in read(t, 'hw/razer.state'), 'take over by the switch in the window: and it runs with what was saved')
+        a.until(lambda: not running(c), 10)
+        end_all(t)
+    finally:
+        for t in pcs:
+            end_all(t)
+            kill(task(t))
+        for p, e in mine:
+            for c in children(p.pid, e) if p.poll() is None else []:
+                own(c, exe=e)
+                kill(c)
+            if p.poll() is None:
+                p.kill()
+
+
+@test
+def two_ons_make_one_task(mk):
+    """two "on" at the same moment on a PC without a fan task: one task, no error"""
+    for i in range(4):
+        t = mk.task(state='NotFound', **{'fan-curve.exe': 'not started by this test'})
+        ps = [t.cli('start') for _ in range(3)]
+        s = [p.communicate(timeout=90)[0].strip() for p in ps]
+        ok(t.acts().count('create') == 1 and all(x.startswith('Running') for x in s), 'two "on" at once, round %d: one task (%s, %s)' % (i + 1, t.acts(), s))
+    t = mk.task(state='NotFound', denied='740', **{'fan-curve.exe': 'not started by this test'})
+    s = t.cli('start').communicate(timeout=60)[0]
+    ok('answered with No' not in s and 'Windows could not ask for admin rights: ' in s and t.state() == 'NotFound', 'admin rights that could not be asked for: the reason of Windows, not "No" (%s)' % s.strip())
+
+
+@test
 def save_then_window_killed(mk):
     """the same from the real window: a changed setting, Save, the window (then the tray) ended by force in the middle"""
     for who in ('window', 'tray'):

@@ -75,6 +75,14 @@ pub trait Machine {
     fn read_default(&mut self, at: At) -> Result<Vec<u8>, String>;
     /// carries out a write; the text is a line for the log (simulated boards)
     fn write(&mut self, at: At, what: &Do, permit: Permit) -> Result<Option<String>, String>;
+    /// the CPU's own sensor did not open: its driver is not there, or does not answer
+    fn cpu_shut(&self) -> bool {
+        false
+    }
+    /// opens that sensor now; the other ones stay open
+    fn open_cpu(&mut self, _here: &std::path::Path) -> Result<(), String> {
+        Ok(())
+    }
     fn set_poll(&mut self, _i: usize) {}
     fn close(&mut self) {}
 }
@@ -146,15 +154,23 @@ impl Machine for SimMachine {
 /// and is read again on each update; every control is a file `<n>.ctl` ("auto <registers>" or "soft <percent>") that
 /// outlives the program, as a chip's registers do. Never opened unless the variable is set, and never beside the real
 /// hardware. pc.json: { "cpu": {"name","temps":{..},"power":{..},"load":n}, "gpu": {..}, "headers": [{"name","rpm",
-/// "control"}], "board": {"temps"}, "failSet": [names], "failDefault": [names], "hang": true, "crash": true }
+/// "control"}], "board": {"temps"}, "failSet": [names], "failDefault": [names], "hang": true, "crash": true, "cpuDriver": false
+/// (the CPU temp driver is not installed; true later = it was installed meanwhile, "broken" = there, and does not open) }
 pub struct FakeMachine {
     dir: PathBuf,
     nodes: Vec<Node>,
     spec: J,
+    shut: bool,
 }
 impl FakeMachine {
     pub fn open(dir: &str) -> Result<FakeMachine, String> {
-        let mut m = FakeMachine { dir: dir.into(), nodes: vec![], spec: J::Null };
+        let mut m = FakeMachine { dir: dir.into(), nodes: vec![], spec: J::Null, shut: false };
+        m.read()?;
+        let d = m.spec.get("cpuDriver");
+        m.shut = !d.is_null() && d.bool() != Some(true);
+        if m.shut && m.nodes.iter().all(|n| n.ty == Ty::Cpu || n.sensors.is_empty()) {
+            return Err("PawnIO did not open (Windows error 2)".into());
+        }
         m.read()?;
         for (i, _) in m.spec.get("headers").items().iter().enumerate() {
             let f = m.dir.join(format!("{i}.ctl"));
@@ -163,6 +179,12 @@ impl FakeMachine {
             }
         }
         Ok(m)
+    }
+    /// is the driver of the CPU sensor installed there? None = pc.json does not say
+    pub fn driver(dir: &str) -> Option<bool> {
+        let j = J::parse(&std::fs::read_to_string(PathBuf::from(dir).join("pc.json")).ok()?).ok()?;
+        let d = j.get("cpuDriver");
+        (!d.is_null()).then(|| d.bool() != Some(false))
     }
     fn read(&mut self) -> Result<(), String> {
         let t = std::fs::read_to_string(self.dir.join("pc.json")).map_err(|e| e.to_string())?;
@@ -178,8 +200,10 @@ impl FakeMachine {
             let c = s.get(key);
             if c.is_obj() {
                 let mut v = vec![];
-                vals(c, "temps", Kind::Temperature, &mut v);
-                vals(c, "power", Kind::Power, &mut v);
+                if !(self.shut && key == "cpu") {
+                    vals(c, "temps", Kind::Temperature, &mut v);
+                    vals(c, "power", Kind::Power, &mut v);
+                }
                 vals(c, "load", Kind::Load, &mut v);
                 vals(c, "clock", Kind::Clock, &mut v);
                 nodes.push(Node { ty, name: c.get("name").text(), sensors: v });
@@ -208,6 +232,17 @@ impl FakeMachine {
 impl Machine for FakeMachine {
     fn nodes(&self) -> &[Node] {
         &self.nodes
+    }
+    fn cpu_shut(&self) -> bool {
+        self.shut
+    }
+    fn open_cpu(&mut self, _here: &std::path::Path) -> Result<(), String> {
+        let t = std::fs::read_to_string(self.dir.join("pc.json")).map_err(|e| e.to_string())?;
+        if J::parse(&t)?.get("cpuDriver").bool() != Some(true) {
+            return Err("PawnIO did not open (Windows error 2)".into());
+        }
+        self.shut = false;
+        Ok(())
     }
     fn update(&mut self, node: usize) {
         let n = self.nodes.len();
@@ -453,7 +488,8 @@ impl ec::Ports for FakeEc {
 /// "power": [0, 0] at first, "auto": the real speed in auto mode (3200), "real": [the real speeds, whatever is set],
 /// "busy": true or for how many looks at each answer, "wrongId" / "wrongCmd" / "badCrc": true or every so many answers (another
 /// program asked at the same time), "slow": ms per call, "hang": true (until it is false; then the call fails), "absent": true,
-/// "status": {"0d82": 5} answered to that command, "refuseAuto": true (status 3) or "quietly" (done, it says, and is not),
+/// "status": {"0d82": 5} answered to that command ("0d88 02": for that zone only), "keeps": 2000 (says yes to every speed and
+/// has this one), "refuseAuto": true (status 3) or "quietly" (done, it says, and is not),
 /// "takesBack": true (another program puts auto back right after every speed) }
 pub struct FakeRazer {
     dir: PathBuf,
@@ -551,7 +587,8 @@ impl Pipe for FakeRazer {
         let mut s = self.state();
         let i = (r[10] as usize).clamp(1, 2) - 1;
         let refuse = cmd == razer::PUT_MODE && r[12] == 0 && !self.spec.get("refuseAuto").is_null() && self.spec.get("refuseAuto").bool() != Some(false);
-        let bad = self.spec.get("status").get(&format!("{cmd:04x}")).num().map(|n| n as u8).or((refuse && self.on("refuseAuto")).then_some(3));
+        let st = self.spec.get("status");
+        let bad = st.get(&format!("{cmd:04x}")).num().or(st.get(&format!("{cmd:04x} {:02x}", r[10])).num()).map(|n| n as u8).or((refuse && self.on("refuseAuto")).then_some(3));
         let mut a = *r;
         a[1] = bad.unwrap_or(2);
         if bad.is_none() {
@@ -563,7 +600,7 @@ impl Pipe for FakeRazer {
                     a[11] = (own.unwrap_or(if s[i].1 { s[i].2 as f64 * 100.0 } else { self.spec.get("auto").num().unwrap_or(3200.0) }) / 100.0) as u8;
                 }
                 razer::PUT_MODE if !refuse => (s[i].0, s[i].1) = (r[11], r[12] == 1),
-                razer::PUT_SPEED => s[i].2 = r[11],
+                razer::PUT_SPEED => s[i].2 = self.spec.get("keeps").num().map(|k| (k / 100.0) as u8).unwrap_or(r[11]),
                 razer::PUT_MODE => {}
                 _ => a[1] = 5,
             }

@@ -2151,7 +2151,7 @@ def razer_which_laptops(mk):
         if how in ('off', 'none'):
             ok(t.file('razer.log') == '' and not t.now().get('rpm'), 'razer, %s: not even asked' % n)
         if how == 'watch':
-            ok(pc.log().count('put "backend": "razer" into fan-curve.json') == 1, 'razer, %s: one line says what to do' % n)
+            ok(pc.log().count('turn on "Let this app drive the fans" in the window') == 1 and 'fan-curve.json and' not in pc.log(), 'razer, %s: one line says what to do' % n)
         if n.startswith('a word'):
             ok("razerVia 'usb' unknown (auto, direct or cli), using auto" in pc.log(), 'razer, %s: the log says so' % n)
         ok(t.stop() and (how == 'drive' or not t.writes()) and not t.record(), 'razer, %s: stopped' % n)
@@ -2173,21 +2173,164 @@ def razer_only_the_list(mk):
         ok(' fan ' not in t.calls() and not t.writes() and not t.record() and 'fan backend: none (this Razer laptop (USB id 0270) is new' in t.pc.log(), 'razer off the list, razer-cli there, %s: not driven, the log says why' % n)
         ok('razerVia' not in n or t.file('razer.log') == '', 'razer off the list, %s: not asked either' % n)
         ok(t.stop() and t.pc.run('-RestoreAuto').returncode == 0 and ' fan ' not in t.calls() and not t.writes(), 'razer off the list, %s: turned off, nothing written' % n)
-    # on the list, but it says no to the real speed: with a pid, by name, left on record by an earlier run, or only later in the run
+    # on the list, but it says no to the real speed: with a pid, left on record by an earlier run, or only later in the run.
+    # Only the backend by name drives such a laptop (razer_set_not_read)
     no = {'status': {'0d88': 5}}
-    ts = [(n, Blade(mk, c, razer=r)) for n, c, r in [('its pid in the config', {'pid': '0x028b'}, no), ('backend razer', {'backend': 'razer'}, no), ('on record', {'pid': '0x028b'}, no), ('away at the start', {'pid': '0x028b'}, {'absent': True})]]
+    ts = [(n, Blade(mk, c, razer=r)) for n, c, r in [('its pid in the config', {'pid': '0x028b'}, no), ('on record', {'pid': '0x028b'}, no), ('away at the start', {'pid': '0x028b'}, {'absent': True})]]
     for n, t in ts:
         if n == 'on record':
             t.put('razer.state', '4 manual 26 4 manual 26')
             json.dump({'razer': None, 'razerDirect': True, 'headers': {}}, open(os.path.join(t.pc.dir, 'fan-defaults.json'), 'w'))
         t.pc.start()
     time.sleep(3)
-    ts[3][1].pc.set(razer=no)
+    ts[2][1].pc.set(razer=no)
     time.sleep(12)
     for n, t in ts:
         ok(not [w for w in t.writes() if w.startswith('0d01')] and not t.manual() and not t.record() and 'does not answer every question' in t.pc.log(), 'razer, one read is refused, %s: not driven, with the laptop (%s)' % (n, t.writes()))
         t.pc.set(razer={})
         ok(t.driven(20) is not None and t.stop() and not t.manual(), 'razer, %s: it answers them all now: driven' % n)
+
+
+NO_REAL = {'pid': '0233', 'status': {'0d88': 5}}
+
+
+@test
+def razer_set_not_read(mk):
+    """a laptop nobody tried that does not know the question for its real speed: driven when the config names the backend, and the
+    speed is never called a reading"""
+    by = {'backend': 'razer'}
+    t = Blade(mk, by, razer=dict(NO_REAL, power=[4, 4]))
+    pc = t.pc
+    pc.start()
+    ok(t.driven() is not None and 'fan backend: razer (direct, USB id 0233, does not tell its real speed)' in pc.log(), 'razer set, not read: driven, the log says how')
+    ok(pc.until(lambda: t.now().get('measured') is False and t.now().get('rpm') == 3000, 8) is not None, 'razer set, not read: the speed set, and that nobody read it (%s)' % t.now())
+    t.hot(74)
+    ok(pc.until(lambda: t.rpm() == 4000, 12) is not None and pc.until(lambda: t.now().get('rpm') == 4000, 5) is not None, 'razer set, not read: follows the curve')
+    ok(' fan=' not in pc.log(), 'razer set, not read: no speed is called real in the log')
+    t.hot(95)
+    ok(pc.until(lambda: t.rpm() == 5000, 10) is not None, 'razer set, not read: full speed at the hard ceiling')
+    kill(pc.loop())
+    ok(pc.until(lambda: any(w.startswith('0d02 01 02 04 00') for w in t.writes()), 8) is not None and pc.until(lambda: t.rpm() == 5000, 15) is not None, 'razer set, not read, loop ended: handed back by the watcher, then driven on')
+    pc.set(cpu={'name': 'Fake CPU', 'temps': {'Core (Tctl/Tdie)': None}}, gpu={'name': 'Fake GPU', 'temps': {}})
+    time.sleep(3)
+    ok(t.rpm() == 5000, 'razer set, not read, no temperature: full speed')
+    ok(t.stop() and t.state()[:2] == ['4', 'auto'] and t.state()[4] == 'auto' and not t.record(), 'razer set, not read: stopped, the fan with the laptop, no record')
+    ok(set(w[:4] for w in t.writes()) == {'0d01', '0d02'}, 'razer set, not read: no other command is written')
+    # every program ended at once: the next hand-back finds it on record
+    t = Blade(mk, by, razer=NO_REAL)
+    t.pc.start()
+    t.driven()
+    w = t.pc.loop()
+    kill(t.pc.p.pid)
+    kill(w)
+    ok(t.pc.until(lambda: not t.pc.left(), 10) is not None and t.record() and t.pc.run('-RestoreAuto').returncode == 0 and not t.manual() and not t.record(), 'razer set, not read, all ended by force: -RestoreAuto hands it back')
+    # it says yes to every speed and keeps its own: a failed write, not a driven fan
+    t = Blade(mk, by, razer=dict(NO_REAL, keeps=2000))
+    t.pc.start()
+    ok(t.pc.until(lambda: 'its own automatic has the fan' in t.pc.log(), 40) is not None and not t.manual() and 'the laptop has the speed 2000 / 2000 rpm after' in t.pc.log(), 'razer set, not read, it keeps its speed: counted as failed, the laptop has its fan (%s)' % t.pc.log()[-300:])
+    ok(t.auto().get('learning', {}).get('on') is not True or not t.now().get('measured'), 'razer set, not read, it keeps its speed: never called read')
+    t.pc.set(razer=NO_REAL)
+    ok(t.pc.until(lambda: t.rpm() > 0, 45) is not None and t.stop() and not t.manual(), 'razer set, not read: it takes speeds now: driven')
+    # without the word in the config nothing is set; the text names the switch. No answer, a late one and a broken one are no "I do not know"
+    todo = [('not asked for', {}, NO_REAL, False), ('the mode not known', by, {'pid': '0233', 'status': {'0d82': 5, '0d88': 5}}, False), ('the set speed not known', by, {'pid': '0233', 'status': {'0d81': 5, '0d88': 5}}, False),
+            ('no to one fan only', by, {'pid': '0233', 'status': {'0d88 02': 5}}, False), ('refused, not unknown', by, {'pid': '0233', 'status': {'0d88': 3}}, False)]
+    ts = [(n, Blade(mk, c, razer=r)) for n, c, r, _ in todo]
+    for _, t in ts:
+        t.pc.start()
+    time.sleep(8)
+    for n, t in ts:
+        ok(not t.writes() and not t.record() and t.now().get('cpu') == 60.5, 'razer, %s: nothing is written, the loop runs (%s)' % (n, t.writes()[:2]))
+        ok(t.pc.log().count('turn on "Let this app drive the fans"') == (1 if n == 'not asked for' else 0), 'razer, %s: the switch is offered only where it can help' % n)
+        ok(('this app cannot drive its fans' in t.pc.log()) == (n != 'not asked for'), 'razer, %s: the log says that it cannot, and only then' % n)
+        ok(t.stop() and not t.writes(), 'razer, %s: stopped' % n)
+
+
+@test
+def razer_who_has_the_fan(mk):
+    """the fan does not take the speed of this app, in every way there is: its report and its log name who has the fan, and no speed
+    is called set. Then it takes speeds again, and that is said too"""
+    by = {'backend': 'razer', 'verifyEveryLoops': 1}
+    real = {'pid': '028b'}
+    todo = [('taken back', NO_REAL, dict(NO_REAL, takesBack=True), False), ('it keeps its own speed', NO_REAL, dict(NO_REAL, keeps=2000), False),
+            ('the write refused while it runs', NO_REAL, dict(NO_REAL, status={'0d88': 5, '0d01': 3}), True), ('the read-back refused while it runs', NO_REAL, dict(NO_REAL, status={'0d88': 5, '0d81': 3}), True),
+            ('a known model, taken back', real, dict(real, takesBack=True), False), ('a known model, the write refused', real, dict(real, status={'0d01': 3}), True)]
+    ts = []
+    for name, good, bad_, late in todo:
+        t = Blade(mk, by, razer=good if late else bad_)
+        t.name, t.good, t.bad, t.late, t.read = name, good, bad_, late, good is real
+        t.pc.start()
+        ts.append(t)
+    for t in ts:
+        if t.late:
+            ok(t.driven() is not None and t.pc.until(lambda: t.now().get('rpm') == 3000, 8) is not None, 'who has the fan, %s: driven at first' % t.name)
+            t.pc.set(razer=t.bad)
+            t.hot(95)
+    row = lambda t: (t.auto().get('fans') or [{}])[0]
+    for t in ts:
+        ok(t.pc.until(lambda: t.now().get('has') == 'laptop', 30) is not None, 'who has the fan, %s: the report names the laptop (%s, %s)' % (t.name, t.now(), t.state()))
+    # for some seconds: the speed asked for is nowhere the one it has
+    bad_rows = {t.name: [] for t in ts}
+    end = time.time() + 5
+    while time.time() < end:
+        for t in ts:
+            a = t.auto()
+            n, r = a.get('now') or {}, (a.get('fans') or [{}])[0]
+            if a and (n.get('has') != 'laptop' or n.get('rpm') != (3200 if t.read else None) or r.get('rpm') != n.get('rpm') or r.get('setRpm') is not None or 'its own automatic has' not in (n.get('why') or '').replace("the laptop's own", 'its own')):
+                bad_rows[t.name].append((n, r))
+        time.sleep(0.1)
+    for t in ts:
+        ok(not bad_rows[t.name], 'who has the fan, %s: no speed is called set, and the reason is the true one (%s)' % (t.name, bad_rows[t.name][:1]))
+        ok(t.state()[1::3] == ['auto', 'auto'], 'who has the fan, %s: and it is so (%s)' % (t.name, t.state()))
+        polls = [l for l in t.pc.log().splitlines() if ' cpu=' in l or ' fan: the speed is not set' in l]
+        ok(" not set, the laptop's own automatic has the fan" in polls[-1], 'who has the fan, %s: the log says it too (%s)' % (t.name, polls[-1][:160]))
+        ok(len(polls) < 12, 'who has the fan, %s: once, not at every poll (%d)' % (t.name, len(polls)))
+        if not t.late:
+            ok(' -> ' not in '\n'.join(polls), 'who has the fan, %s: no line says that a speed was set' % t.name)
+        t.pc.set(razer=t.good)
+    for t in ts:
+        ok(t.pc.until(lambda: t.rpm() > 0 and t.now().get('has') == '' and t.now().get('rpm') == t.rpm(), 45) is not None, 'who has the fan, %s: it takes speeds again, and the report says so (%s, %s)' % (t.name, t.now(), t.state()))
+        ok(' -> ' in [l for l in t.pc.log().splitlines() if ' cpu=' in l][-1], 'who has the fan, %s: the log as well' % t.name)
+        ok(t.stop() and not t.manual() and not t.record(), 'who has the fan, %s: stopped' % t.name)
+
+
+@test
+def razer_late_device(mk):
+    """the fan device is not there when the fan task starts: once it answers, the log names the laptop, so the window has its switch"""
+    a = Blade(mk, {'backend': 'razer'}, razer=dict(NO_REAL, absent=True))
+    b = Blade(mk, {'backend': 'razer'}, razer=dict(NO_REAL, busy=True))
+    lines = lambda t: re.findall(r'fan backend: (.*)', t.pc.log())
+    for t in (a, b):
+        t.pc.start()
+        ok(t.pc.until(lambda: lines(t), 20) is not None and 'first read failed' in lines(t)[0], 'late fan device: the first line cannot say more (%s)' % lines(t))
+    time.sleep(3)
+    for t in (a, b):
+        t.pc.set(razer=NO_REAL)
+    for t in (a, b):
+        ok(t.driven(40) is not None and t.pc.until(lambda: lines(t)[-1] == 'razer (direct, USB id 0233, does not tell its real speed)', 5) is not None and len(lines(t)) == 2, 'late fan device: driven, and named once it has answered (%s)' % lines(t))
+        ok(t.stop() and not t.manual() and not t.record(), 'late fan device: stopped')
+
+
+@test
+def late_cpu_driver(mk):
+    """the CPU temp driver is installed while the fan task runs: the reading comes by itself"""
+    a, b = mk({}), mk({})
+    for pc in (a, b):
+        pc.set(cpuDriver=False)
+        pc.start()
+    cpu = lambda pc: (rd(os.path.join(pc.dir, 'fan-auto.json')).get('now') or {}).get('cpu')
+    for pc in (a, b):
+        ok(pc.until(lambda: 'PawnIO missing' in pc.log() and rd(os.path.join(pc.dir, 'fan-auto.json')).get('now'), 15) is not None and cpu(pc) is None, 'late cpu driver: no CPU temp without it')
+    was = a.loop()
+    time.sleep(2)
+    a.set(cpuDriver=True)
+    b.set(cpuDriver='broken')
+    t = a.until(lambda: cpu(a) == 60.5, 60)
+    ok(t is not None and a.loop() == was and a.log().count('watcher: started again') == 0, 'late cpu driver: read %.0f s after it was installed, by the same run' % (t or 99))
+    ok(a.log().count('PawnIO is there now') == 1 and 'then restart the task' not in a.log(), 'late cpu driver: the log says so once')
+    ok(b.until(lambda: 'the CPU temp is not read yet' in b.log(), 35) is not None and cpu(b) is None, 'a cpu driver that does not open: the log says why')
+    b.set(cpuDriver=True)
+    t = b.until(lambda: cpu(b) == 60.5, 60)
+    ok(t is not None and b.log().count('not read yet') == 1, 'and it is read when it opens (%.0f s)' % (t or 99))
 
 
 @test
@@ -2460,10 +2603,11 @@ def razer_info(mk):
     r = t.pc.run('-RazerInfo')
     ok(r.returncode == 0 and all(x in r.stdout for x in ('RZ09-0423NEG3', '1532:028b, Razer Blade 17 (2022)', 'power mode and fan: 4 (custom), auto', 'Zone 1: real speed: 2700 rpm', 'Zone 2: real speed: 2900 rpm', 'Answers: 6 of 6', ' ms')), 'razer info: device, modes, speeds, times (%s)' % r.stdout)
     ok(not t.writes() and files() == was, 'razer info: nothing written (%s)' % files())
-    for n, hw, says in [('another PC', dict(maker='Dell Inc.'), 'no Razer laptop'), ('no device', dict(razer={'absent': True}), 'Device: none'), ('another laptop', dict(razer={'pid': '0270'}), 'a model nobody tried yet')]:
+    for n, hw, says in [('another PC', dict(maker='Dell Inc.'), 'no Razer laptop'), ('no device', dict(razer={'absent': True}), 'Device: none'), ('another laptop', dict(razer={'pid': '0270'}), 'a model nobody tried yet'),
+                        ('another laptop that does not tell its speed', dict(razer=NO_REAL), 'The fans can be driven without the real speed, with "Let this app drive the fans"')]:
         t = Blade(mk, **hw)
         r = t.pc.run('-RazerInfo')
-        ok(r.returncode == (0 if n == 'another laptop' else 1) and says in r.stdout and not t.writes(), 'razer info, %s: says so (%d)' % (n, r.returncode))
+        ok(r.returncode == (0 if n.startswith('another laptop') else 1) and says in r.stdout and not t.writes(), 'razer info, %s: says so (%d)' % (n, r.returncode))
 
 
 def main():

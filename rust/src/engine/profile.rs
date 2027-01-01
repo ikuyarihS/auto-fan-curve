@@ -651,7 +651,7 @@ impl Engine {
         self.ceil_loss = loss;
         if !why.is_empty() && !self.ceil {
             self.tp_emergency();
-            let does = if self.fan == "thinkpad" { "the ThinkPad's firmware runs the fan" } else { "every driven fan at full speed" };
+            let does = if self.fan == "thinkpad" { "the ThinkPad's firmware runs the fan" } else if !self.razer_has().is_empty() { "full speed is tried, the fan did not take a speed before" } else { "every driven fan at full speed" };
             self.log(&format!("ceiling: {why}: {does} (profile, pins and learning set aside)"));
         } else if why.is_empty() && self.ceil {
             self.log(&format!("ceiling: released (temps {} C under the limits); back to profile {}, the fans straight back to their curve", net::h1(self.pc.release_c), self.prof_name));

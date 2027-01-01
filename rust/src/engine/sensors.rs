@@ -4,6 +4,18 @@
 use super::*;
 use crate::fanwrite;
 
+/// how often a CPU temp driver that was not there is asked for, and the longest wait when it is there and does not open
+const DRIVER_SEC: f64 = 30.0;
+const DRIVER_MAX_SEC: f64 = 600.0;
+/// is the CPU temp driver installed? One look into the registry
+fn driver_there() -> bool {
+    match std::env::var("FANCURVE_PAWNIO_STUB") {
+        Ok(s) if !s.is_empty() => return s == "installed",
+        _ => {}
+    }
+    let fake = std::env::var("FANCURVE_FAKE_HW").ok().filter(|d| !d.is_empty());
+    fake.and_then(|d| hw::FakeMachine::driver(&d)).unwrap_or_else(|| win::reg_key_exists(r"SYSTEM\CurrentControlSet\Services\PawnIO"))
+}
 /// inside a pause?
 pub(super) fn paused(next: Option<net::T>) -> bool {
     next.is_some_and(|n| win::steady() < n)
@@ -400,26 +412,67 @@ impl Engine {
             _ => crate::board::open(!razer && !think && self.razer.watch.is_empty(), &self.here),
         };
         match r {
-            Ok(m) => {
-                self.cpu_node = m.nodes().iter().position(|n| n.ty == hw::Ty::Cpu);
-                let gpu = |t: hw::Ty| matches!(t, hw::Ty::GpuNvidia | hw::Ty::GpuAmd | hw::Ty::GpuIntel);
-                self.gpu_nodes = (0..m.nodes().len()).filter(|i| gpu(m.nodes()[*i].ty)).collect();
-                self.gpu_nodes.sort_by_key(|i| m.nodes()[*i].ty == hw::Ty::GpuIntel);
-                self.machine = Some(m);
-            }
+            Ok(m) => self.take_machine(m),
             Err(e) => self.log(&format!("hardware access unavailable: {e}")),
         }
-        self.pawnio = match std::env::var("FANCURVE_PAWNIO_STUB") {
-            Ok(s) if !s.is_empty() => s == "installed",
-            _ => win::reg_key_exists(r"SYSTEM\CurrentControlSet\Services\PawnIO"),
-        };
+        self.pawnio = driver_there();
         self.log(if self.pawnio {
             "cpu driver: PawnIO installed"
         } else {
-            "cpu driver: PawnIO missing: the CPU temp cannot be read without it; click Install CPU temp driver in the app (official installer from https://pawnio.eu), then restart the task"
+            "cpu driver: PawnIO missing: the CPU temp cannot be read without it; click Install CPU temp driver in the app (official installer from https://pawnio.eu), then the reading comes by itself"
         });
+        if !self.opt.restore_auto && std::env::var_os("FANCURVE_NO_HW").is_none() && self.machine.as_ref().is_none_or(|m| m.cpu_shut()) {
+            self.cpu_shut = Some((win::steady().plus(DRIVER_SEC), DRIVER_SEC));
+        }
         if !razer && !think {
             self.select_backend(true);
+        }
+    }
+    fn take_machine(&mut self, m: Box<dyn Machine>) {
+        self.cpu_node = m.nodes().iter().position(|n| n.ty == hw::Ty::Cpu);
+        let gpu = |t: hw::Ty| matches!(t, hw::Ty::GpuNvidia | hw::Ty::GpuAmd | hw::Ty::GpuIntel);
+        self.gpu_nodes = (0..m.nodes().len()).filter(|i| gpu(m.nodes()[*i].ty)).collect();
+        self.gpu_nodes.sort_by_key(|i| m.nodes()[*i].ty == hw::Ty::GpuIntel);
+        self.machine = Some(m);
+    }
+    /// The CPU sensor did not open at the start, most often as its driver was not installed yet: looked for again, without a
+    /// restart. While there is no driver that is one look into the registry every 30 s; a driver that is there and does not open
+    /// is tried ever more seldom. The fans and every other sensor stay as they are
+    pub(super) fn look_for_driver(&mut self) {
+        let Some((at, wait)) = self.cpu_shut else { return };
+        let now = win::steady();
+        if now.since(at) < 0.0 {
+            return;
+        }
+        if !driver_there() {
+            self.pawnio = false;
+            self.cpu_shut = Some((now.plus(DRIVER_SEC), DRIVER_SEC));
+            return;
+        }
+        let r = match self.machine.as_deref_mut() {
+            Some(m) => m.open_cpu(&self.here),
+            // nothing at all was there to read at the start
+            None => match std::env::var("FANCURVE_FAKE_HW") {
+                Ok(d) if !d.is_empty() => hw::FakeMachine::open(&d).map(|m| Box::new(m) as Box<dyn Machine>),
+                _ => crate::board::open(false, &self.here),
+            }
+            .map(|m| self.take_machine(m)),
+        };
+        win::beat();
+        self.pawnio = true;
+        match r {
+            Ok(_) => {
+                self.cpu_shut = None;
+                self.cpu_at = None;
+                self.log("cpu driver: PawnIO is there now: the CPU temp is read from here on");
+            }
+            Err(e) => {
+                self.cpu_shut = Some((now.plus(wait), (wait * 2.0).min(DRIVER_MAX_SEC)));
+                if self.shut_why != e {
+                    self.log(&format!("cpu driver: PawnIO is there, the CPU temp is not read yet: {e}"));
+                    self.shut_why = e;
+                }
+            }
         }
     }
     /// the CPU sensors read at most once per 2 s

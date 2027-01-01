@@ -6,10 +6,11 @@ They read and write the same files as 1.x (`fan-curve.json`, `fan-control.json`,
 can go back at any time. Since 2.0.6 `fan-auto.json` has one key more, `now`: `cpu`, `gpu`, `avg` (what the curve goes
 by), `rpm` and `why` (what the fan does and why while it is not on the curve, or "") of the last poll, and since 2.3.0 `curve`
 (the speed the curve asks for, with the profile's and the learned part). The window of a laptop shows it. On a
-Razer laptop `measured` stands beside it: false = through `razer-cli`, where `rpm` is the speed set and nobody read it.
+Razer laptop `measured` stands beside it: false = through `razer-cli`, or on a laptop that
+does not tell its real speed: `rpm` is the speed set there and nobody read it.
 
 **A preview.** The normal releases still hold `fan-curve.ps1` and the WPF app; this one is a pre-release of its own
-(tag `rust-v2.5.4`), and 1.x does not offer it as an update; 2.x looks for the newest of all releases, pre-releases too. The part that talks to real hardware (`src/board.rs`) has
+(tag `rust-v2.5.5`), and 1.x does not offer it as an update; 2.x looks for the newest of all releases, pre-releases too. The part that talks to real hardware (`src/board.rs`) has
 driven the fans of one real PC only (Gigabyte, ITE IT8689E, Ryzen 7 7800X3D, RTX 5070): start with the shadow mode below.
 
 | Program | Replaces | What runs |
@@ -23,7 +24,7 @@ driven the fans of one real PC only (Gigabyte, ITE IT8689E, Ryzen 7 7800X3D, RTX
 |---|---|---|
 | Boards with an ITE Super I/O chip (most Gigabyte boards, some ASRock, MSI and Biostar) | every fan header by its own curve | the PawnIO driver |
 | Razer laptops: Blade 14 (2023), Blade 15 (2022), Blade 16 (2023, 2024, 2025), Blade 17 (2022) | both fans by one curve ([below](#razer-laptops)) | nothing |
-| Other Razer laptops | the speed is shown; driven only when the config says so | nothing |
+| Other Razer laptops | the speed is shown; driven only after you turn on "Let this app drive the fans" ([below](#other-razer-laptops)) | nothing |
 | Lenovo ThinkPads | the first fan, in 7 steps ([below](#thinkpads)) | the PawnIO driver |
 | Boards with a Nuvoton, Fintek or another embedded controller chip | not supported yet: stay on 1.x there | |
 | Laptops of other makers (Asus, Dell, HP, MSI, Acer, other Lenovos) | not supported: temperatures are shown, nothing is written | |
@@ -51,8 +52,8 @@ and the log show the speed the fans really have.
 
 - It drives the fans by itself when Windows says that the PC is a Razer laptop (maker Razer, SKU RZ09...), the model is one of
   those in the table, and the device answers every question for both fans.
-- Another Razer laptop that answers shows its fan speed and is left alone; the app says so in one line. Put
-  `"backend": "razer"` into `fan-curve.json` to have it driven too. A Razer mouse or keyboard is never asked or written.
+- Another Razer laptop is left alone until you say otherwise ([below](#other-razer-laptops)). A Razer mouse or keyboard is never
+  asked or written.
 - The speed is 2000 to 5000 rpm, the same for both fans. The window, the log (`fan=`), `fan-auto.json` and Paceline have the
   speed the fan really has (the faster of the two), and the warning about a fan that gets slower works on it.
 - The power mode of the laptop (balanced, performance, silent ...) stays as it is: it is read and written back unchanged, as
@@ -61,11 +62,28 @@ and the log show the speed the fans really have.
   three times in 10 minutes at most.
 - `fan-curve.exe -RazerInfo` shows the device, its modes, the speeds set and real and how long each answer takes. It writes
   nothing and may run beside the fan task.
-- One that says no to a question (its real speed, for example) is not driven either; it is asked again now and then.
+- A model in the table that says no to a question (its real speed, for example) is not driven by itself; it is asked again now
+  and then.
 - On the models in the table, and with `"backend": "razer"` on the others, `razer-cli` is still used where the own way finds no device or gets no answer at the start, when there is a `razer-cli.exe`
   (`razerCli` in the config, beside the program, on PATH). A run keeps the way it began with. `"razerVia"` in the config forces
   one: `"direct"`, `"cli"`, or `"auto"` (the default). An old config with `razerCli` and `pid` needs no change. Through
   `razer-cli` no real speed is read; the window then says "Set, not read".
+
+#### Other Razer laptops
+
+The window says that the model is new to this app, and has the switch "Let this app drive the fans" beside that. It is off until
+you turn it on, and the same switch takes it back. It writes `"backend": "razer"` (or `"auto"`) into `fan-curve.json` and starts
+fan control again. Nobody has tried these models, so look at the temperatures now and then at first.
+
+- The laptop must answer two questions for both fans: who runs the fan, and which speed is set. When it does not know one of
+  them the fans cannot be driven, and the window says so without the switch.
+- Some older models do not know the question for the real speed (`fan-curve.exe -RazerInfo` says "not told"). They can be driven all
+  the same. After every write the program reads back who runs the fan and the speed that is set; when they differ from what it
+  wrote, the write has failed, and after a few of them the laptop gets its fans back.
+- On such a laptop the window says "Set, not read", and no speed is called real anywhere. The warning about a fan that gets
+  slower needs a real speed, so there is none. The learned curve goes by the temperatures.
+- An answer that is late, lost or broken is not a "does not know": the program asks again.
+- The fans go back to the laptop in the same cases as on the models in the table.
 
 ### ThinkPads
 
@@ -107,6 +125,14 @@ cargo build --release
 
 The first step makes a small stand-in for `dlltool.exe`: the one in the Rust toolchain needs an assembler it does not
 bring. With MinGW on PATH, skip it. The programs are in `rust\target\release`.
+
+## First install, without 1.x
+
+Unzip the whole release into a folder of its own that stays where it is, start `FanCurveApp.exe` and turn fan control on. The
+first time Windows asks for admin rights once: the app makes the fan task `RazerFanCurve` for the programs in this folder, with the
+settings of `install-task.ps1` (it starts when you sign in, with admin rights, on battery too). A `fan-curve.json` is made when
+there is none. For the CPU temperature install the sensor driver in the app; the reading comes by itself within a minute, also
+while fan control runs. On a desktop turn fan control off and on once after that, so the board's fan headers are found.
 
 ## Try it beside 1.x: shadow mode
 
@@ -163,6 +189,8 @@ to 5000 rpm.
 | it is busy, or its answer is for another program that asked at the same time | asked again at once, a few times within 0.25 s |
 | a Razer laptop does not take its fan back | 5000 rpm, as a board header gets 100%; it stays on record and is tried again |
 | a Razer laptop answers but takes no speed | after 3 tries its own automatic gets the fan back; a speed is tried again every 30 s |
+| the laptop or another program has the fan of a Razer laptop | the window, the tray, the log and `fan-auto.json` (`now.has`: `laptop`, `other`, `open` = not known) say so; no speed is called set, a real speed that is read stays shown |
+| `fan-curve.exe` runs without the fan task when fan control is turned on | it is asked to stop, hands the fans back and ends, then the task starts. Nothing is ended by force; a copy in another folder is left alone, and the app says which one it is |
 | the state of the fan cannot be read, or another tool has taken the fan | the write goes out all the same, again at every poll until one gets through |
 | three failed writes in a row to one header | that header back to the board, tried again at every poll; the others go on (per header and on the single curve) |
 | the board does not take a header back | that header at 100% |
