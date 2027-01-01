@@ -22,6 +22,7 @@ use std::sync::mpsc::{channel, Receiver};
 
 #[path = "overview.rs"]
 mod overview;
+use crate::app::tone::{self, Tone, Tones};
 use overview::{Main, Show};
 
 // ---- tokens (app/DESIGN.md) ----
@@ -39,7 +40,6 @@ pub struct Look {
     error: Color32,
     accent: Color32,
     on_accent: Color32,
-    cool: Color32,
     warm: Color32,
     hot: Color32,
     ring: Color32,
@@ -51,9 +51,9 @@ impl Look {
     fn new(dark: bool) -> Look {
         let a = accent(dark);
         if dark {
-            Look { dark, page: hex(0x030508), panel: hex(0x0D1217), card: hex(0x0D1217), control: hex(0x1A222D), edge: hex(0x5F6B75), text: hex(0xEEF0F2), dim: hex(0xC3CCD4), faint: hex(0xA7B0B9), error: hex(0xFF99A4), accent: a, on_accent: Color32::BLACK, cool: hex(0x60CDFF), warm: hex(0xFFA44F), hot: hex(0xFF7B72), ring: hex(0xFFE000) }
+            Look { dark, page: hex(0x030508), panel: hex(0x0D1217), card: hex(0x0D1217), control: hex(0x1A222D), edge: hex(0x5F6B75), text: hex(0xEEF0F2), dim: hex(0xC3CCD4), faint: hex(0xA7B0B9), error: hex(0xFF99A4), accent: a, on_accent: Color32::BLACK, warm: hex(0xFFA44F), hot: hex(0xFF7B72), ring: hex(0xFFE000) }
         } else {
-            Look { dark, page: hex(0xF3F3F3), panel: hex(0xFBFBFB), card: hex(0xFFFFFF), control: hex(0xF3F3F3), edge: hex(0xC8C8C8), text: hex(0x1A1A1A), dim: hex(0x5C5C5C), faint: hex(0x5C5C5C), error: hex(0xC42B1C), accent: a, on_accent: Color32::WHITE, cool: hex(0x005A9E), warm: hex(0xA04000), hot: hex(0xA82317), ring: hex(0x8A6D00) }
+            Look { dark, page: hex(0xF3F3F3), panel: hex(0xFBFBFB), card: hex(0xFFFFFF), control: hex(0xF3F3F3), edge: hex(0xC8C8C8), text: hex(0x1A1A1A), dim: hex(0x5C5C5C), faint: hex(0x5C5C5C), error: hex(0xC42B1C), accent: a, on_accent: Color32::WHITE, warm: hex(0xA04000), hot: hex(0xA82317), ring: hex(0x8A6D00) }
         }
     }
     /// the Overview is dark in every Windows theme, with a blue of its own
@@ -62,11 +62,14 @@ impl Look {
     }
     fn band(&self, b: Band) -> Color32 {
         match b {
-            Band::Cool => self.cool,
             Band::Warm => self.warm,
             Band::Hot => self.hot,
-            Band::None => self.text,
+            Band::Cool | Band::None => self.text,
         }
+    }
+    /// [not known, normal, high, too much]
+    fn inks(&self) -> [Color32; 4] {
+        [self.faint, self.text, self.warm, self.hot]
     }
 }
 /// the Windows accent: its light tone on dark, its dark tone on light
@@ -94,6 +97,8 @@ enum Band {
     Warm,
     Hot,
 }
+/// (key, warm, hot) of the parts made to run hotter
+const HOT_PARTS: [(&str, f64, f64); 4] = [("board.vrm", 70.0, 90.0), ("board.vsocmos", 70.0, 90.0), ("gpu.gpumemory", 80.0, 95.0), ("gpu.gpuhotspot", 80.0, 95.0)];
 /// the lowest temperature at which a curve asks for this speed; one under its first point is asked for at 30, the
 /// left end of the chart
 fn reached(pts: &[(f64, f64)], v: f64) -> Option<f64> {
@@ -479,6 +484,7 @@ pub struct App {
     glance: Glance,
     /// the Overview and its live pictures
     show: Show,
+    tones: Tones,
 }
 
 fn t1(v: f64) -> String {
@@ -594,6 +600,43 @@ fn job(parts: &[(&str, FontId, Color32)]) -> LayoutJob {
         j.append(t, 0.0, TextFormat { font_id: f.clone(), color: *c, valign: Align::BOTTOM, ..Default::default() });
     }
     j
+}
+/// the values of a line in their colours, names, labels and commas keep theirs; a value that says nothing is as they are.
+/// Only the colours change: the line is laid out, cut and read aloud as before
+fn light(l: &Look, mut j: LayoutJob, values: &[(&str, Color32)]) -> LayoutJob {
+    let lit: Vec<(&str, Color32)> = values.iter().filter(|v| v.1 != l.text && v.1 != l.faint).copied().collect();
+    let parts = tone::parts(&j.text, Color32::PLACEHOLDER, &lit);
+    let mut v = vec![];
+    for s in &j.sections {
+        for (r, c) in &parts {
+            let (a, b) = (r.start.max(s.byte_range.start.0), r.end.min(s.byte_range.end.0));
+            if a < b {
+                let mut x = s.clone();
+                (x.byte_range.start.0, x.byte_range.end.0) = (a, b);
+                if a > s.byte_range.start.0 {
+                    x.leading_space = 0.0;
+                }
+                if *c != Color32::PLACEHOLDER {
+                    x.format.color = *c;
+                }
+                v.push(x);
+            }
+        }
+    }
+    j.sections = v;
+    j
+}
+/// what of the line under a card's name is the value itself: its first word, and a percent. A limit named there stays plain
+fn cue_values(cue: &str) -> Vec<&str> {
+    if cue == "Over the set max" {
+        return vec![cue];
+    }
+    let first = cue.split([',', ' ']).next().unwrap_or("");
+    let mut v = if ["Warm", "Hot", "High", "Stands", "Max"].contains(&first) { vec![first] } else { vec![] };
+    if first == "High" || first == "Set" {
+        v.extend(tone::numbers(cue).first());
+    }
+    v
 }
 /// a text box for a screen reader: its name and what it holds
 fn box_info(on: bool, text: &str, name: &str) -> WidgetInfo {
@@ -711,10 +754,12 @@ struct Plot<'a> {
     now: Option<f64>,
     /// `now` is an average, not the reading the cards show
     avg: bool,
-    /// the value set, with its label
-    set: Option<(f64, String)>,
+    /// which chart it is, for the colour memory
+    place: String,
+    /// the value set, with its label and colour
+    set: Option<(f64, String, Color32)>,
     /// the curve's own value now, when it is not the one set
-    curve_now: Option<(f64, String)>,
+    curve_now: Option<(f64, String, Color32)>,
     /// what really runs, with its label, when that is not the curve drawn
     run: Option<(Curve, String)>,
     edit: bool,
@@ -798,6 +843,7 @@ impl App {
             drag: None, drag_of: String::new(), points_of: String::new(), curve_pick: None, pair: Default::default(), pair_h: Default::default(), point_w: std::cell::Cell::new(116.0),
             glance: Glance::default(),
             show: Show::new(&cfg),
+            tones: Default::default(),
             cfg,
         };
         a.load();
@@ -1061,8 +1107,32 @@ impl App {
         for (r, of, v) in temps_in(s) {
             add(&s[at..r.start], c);
             let b = if keys.is_empty() { self.hottest(&of.split('+').map(String::from).collect::<Vec<_>>(), v) } else { self.hottest(keys, v) };
-            add(&s[r.clone()], if b == Band::None { c } else { self.look.band(b) });
+            add(&s[r.clone()], if matches!(b, Band::None | Band::Cool) { c } else { self.look.band(b) });
             at = r.end;
+        }
+        add(&s[at..], c);
+        j
+    }
+    /// a sentence about what is read now: its temperatures have the colour of the reading, not that of a temperature alone
+    fn tint_read(&self, place: &str, keys: &[String], s: &str, c: Color32, size: f32) -> LayoutJob {
+        let (mut j, mut at) = (LayoutJob::default(), 0);
+        let mut add = |t: &str, c: Color32| {
+            if !t.is_empty() {
+                j.append(t, 0.0, TextFormat { font_id: FontId::proportional(size), color: c, ..Default::default() });
+            }
+        };
+        for (i, (r, _, v)) in temps_in(s).into_iter().enumerate() {
+            add(&s[at..r.start], c);
+            let (tone, ink) = self.temp_ink(&format!("{place} {i}"), &self.hot_key(keys), Some(v), 1, self.look.inks());
+            add(&s[r.clone()], if tone >= Tone::Orange { ink } else { c });
+            at = r.end;
+            // the word that says the same takes its colour too
+            let word = s[at..].strip_prefix(", ").map(|w| w.split(|c: char| !c.is_alphabetic()).next().unwrap_or(""));
+            if let Some(w) = word.filter(|w| tone >= Tone::Orange && *w == tone.word()) {
+                add(", ", c);
+                add(w, ink);
+                at += 2 + w.len();
+            }
         }
         add(&s[at..], c);
         j
@@ -1122,8 +1192,8 @@ impl App {
             ui.data_mut(|d| d.remove_temp::<String>(id));
             text = net::g(*v);
         }
-        // on the Overview a colour means over the limit, and a limit is not
-        let plain = key == "target" && !self.open && self.show.main == Main::Overview;
+        // a colour beside a reading speaks of the reading, and a limit is not one
+        let plain = key == "target";
         let ink = self.look.band(self.box_of(key).filter(|_| !plain).map(|k| self.hottest(&k, *v)).unwrap_or(Band::None));
         // the one box of the dashboard has its buttons on both sides
         let big_box = key == "target";
@@ -1262,9 +1332,7 @@ impl App {
         if k == "room" {
             return if v > 30.0 { Band::Warm } else { Band::Cool };
         }
-        // parts made to run hotter have limits of their own
-        const T: [(&str, f64, f64); 4] = [("board.vrm", 70.0, 90.0), ("board.vsocmos", 70.0, 90.0), ("gpu.gpumemory", 80.0, 95.0), ("gpu.gpuhotspot", 80.0, 95.0)];
-        let (w, h) = T.iter().find(|t| k.starts_with(t.0)).map(|t| (t.1, t.2)).unwrap_or(self.form.limits());
+        let (w, h) = HOT_PARTS.iter().find(|t| k.starts_with(t.0)).map(|t| (t.1, t.2)).unwrap_or(self.form.limits());
         // far out = no real reading
         if (1.0..=115.0).contains(&v) { band(v, w, h) } else { Band::None }
     }
@@ -1279,8 +1347,141 @@ impl App {
         }
         keys.iter().map(|k| self.reading_band(k, v)).max_by_key(|b| *b as u8).unwrap_or(Band::None)
     }
-    /// the band of a speed: that of the lowest temperature at which the curve asks for it, so the numbers of the speed
-    /// axis, the line and the gauge agree; a speed over the whole curve is hot
+
+    // ---- the colour of a reading (tone.rs): every number of every page and picture asks here ----
+    /// are the readings of now? Old ones are grey
+    fn reading_now(&self) -> bool {
+        let read = self.glanced().is_some_and(|r| r.rpm.is_some() || r.cpu.is_some());
+        self.live.status.as_ref().map_or(state::reported(&self.live.auto, &self.live.log) || read, |s| s.fresh())
+    }
+    /// where this sensor turns orange and red: by the owner's limit where there is one
+    fn temp_rule(&self, key: &str) -> tone::Rule {
+        let k = key.to_lowercase();
+        let p = &self.live.profiles;
+        let own = |f: &str, lo: f64, hi: f64| p.find(&self.live.active()).and_then(|e| e.body.get(f).num()).filter(|t| (lo..=hi).contains(t));
+        let (warm, hot) = self.form.limits();
+        match k.as_str() {
+            "room" => tone::ROOM,
+            "cpu" => tone::limit(self.target.as_ref().map_or_else(|| p.prof(&self.live.active()).cpu, |t| t.1), p.ceil_c),
+            "gpu" => own("gpuTargetC", 40.0, 95.0).map_or_else(|| tone::bands(warm, hot.min(p.gpu_ceil_c)), |l| tone::limit(l, p.gpu_ceil_c)),
+            "board" => own("boardTargetC", 30.0, 90.0).map_or_else(|| tone::bands(warm, hot), |l| tone::limit(l, f64::INFINITY)),
+            k => {
+                // parts made to run hotter have limits of their own
+                let (w, h) = HOT_PARTS.iter().find(|t| k.starts_with(t.0)).map(|t| (t.1, t.2)).unwrap_or((warm, hot));
+                tone::bands(w, h)
+            }
+        }
+    }
+    /// The tone and colour of a temperature shown with `dp` (0 or 1) decimals. `place`: where it is drawn and which value it
+    /// is there (the reading, a smoothed one, an average); no two values have one place
+    fn temp_ink(&self, place: &str, key: &str, v: Option<f64>, dp: usize, colours: [Color32; 4]) -> (Tone, Color32) {
+        // far out = no real reading; the room is estimated here and needs no fan task
+        let v = v.filter(|v| (1.0..=115.0).contains(v) && (key == "room" || self.reading_now()));
+        let round = |v: f64| if dp == 0 { net::rint(v) } else { (v * 10.0).round() / 10.0 };
+        let shown = v.map(round);
+        // the sensor's own reading is one value wherever it is drawn
+        let own = shown.is_some() && self.sensor(key).map(round) == shown;
+        let tone = self.tones.tone(&if own { format!("{}:{dp}", key.to_lowercase()) } else { format!("{place}:{dp}") }, shown, self.temp_rule(key));
+        (tone, self.tones.set(place, tone, colours))
+    }
+    /// what this sensor reads now
+    fn sensor(&self, key: &str) -> Option<f64> {
+        match key {
+            "room" => self.live.room.as_ref().map(|r| r.0),
+            "cpu" => self.temps_now().0,
+            "gpu" => self.temps_now().1,
+            k => self.live.status.as_ref()?.j.get("temps").items().iter().find(|t| t.get("key").text() == k)?.get("value").num(),
+        }
+    }
+    /// of several sources, the one whose temperature is shown: the hotter one now
+    fn hot_key(&self, keys: &[String]) -> String {
+        let of = |k: &String| self.live.status.as_ref().and_then(|s| s.j.get("temps").items().iter().find(|t| t.get("key").text() == *k).and_then(|t| t.get("value").num()));
+        keys.iter().filter_map(|k| Some((k, of(k)?))).max_by(|a, b| a.1.total_cmp(&b.1)).map(|x| x.0).or(keys.first()).cloned().unwrap_or_else(|| "cpu".into())
+    }
+    /// Should this fan turn now? So many seconds it may take to start; None = no, or not by this app. `row`: its place in what
+    /// the fan task reports. Only what this app drives now counts: in a dry run, where it only watches, and with fan control
+    /// off, the board or the firmware may well let a fan stand. A pump has to turn whoever drives it
+    fn should_turn(&self, row: usize) -> Option<f64> {
+        if !self.reading_now() || self.glanced().is_some() {
+            return None;
+        }
+        if let Some(s) = &self.live.status {
+            let hs = s.j.get("headers").items();
+            let h = hs.get(row)?;
+            let (mode, asked) = (h.get("mode").text(), h.get("pct").num().is_some_and(|p| p > 0.0));
+            if h.get("role").text() == "pump" {
+                return ["fixed", "read-only", "readonly"].contains(&mode.as_str()).then_some(0.0);
+            }
+            return (mode == "software" && asked).then_some(tone::START);
+        }
+        let rows = self.live.auto.j.get("fans").items();
+        let r = rows.get(row)?;
+        let drives = match r.get("mode").text().as_str() {
+            "razer" => !self.set_only(),
+            // step 0: its firmware runs it
+            "thinkpad" => r.get("level").num().is_some_and(|l| l > 0.0),
+            _ => false,
+        };
+        let asked = r.get("setRpm").num().or(state::curve(&self.live.auto, &self.live.log)).is_some_and(|r| r > 0.0);
+        (drives && asked).then_some(tone::LAP_START)
+    }
+    /// it should turn, and stands for longer than its start takes
+    fn stands(&self, row: usize, rpm: Option<f64>) -> bool {
+        let start = self.should_turn(row).filter(|_| rpm.is_some_and(|r| net::rint(r) == 0.0));
+        self.tones.stands(&row.to_string(), start.is_some(), start.unwrap_or(0.0))
+    }
+    /// [the large number, the rpm] of the fan in this row: orange from 90% of full, red when it should turn and stands
+    fn fan_inks(&self, place: &str, row: usize, pct: Option<f64>, rpm: Option<f64>, set_only: bool, colours: [Color32; 4]) -> (Tone, [Color32; 2]) {
+        let place = format!("{place} fan {row}");
+        let now = self.reading_now() && (pct.is_some() || rpm.is_some());
+        let full = self.tones.tone(&format!("fan {row}"), pct.map(net::rint).filter(|_| now), tone::FAN);
+        let tone = match full {
+            _ if !now => Tone::Grey,
+            _ if self.stands(row, rpm) => Tone::Red,
+            // no percent: nothing says that it is much
+            Tone::Grey => Tone::White,
+            t => t,
+        };
+        let c = self.tones.set(&place, tone, colours);
+        (tone, [c, if rpm.is_none() || set_only { colours[0] } else { c }])
+    }
+    /// what the curve of the fan in this row asks for, in percent of full
+    fn ask_ink(&self, place: &str, row: usize, pct: Option<f64>) -> Color32 {
+        let tone = self.tones.tone(&format!("curve {row}"), pct.map(net::rint).filter(|_| self.reading_now()), tone::FAN);
+        self.tones.set(&format!("{place} curve {row}"), tone, self.look.inks())
+    }
+    /// red when the pump stands, or when the cooling check finds it clearly slower than it was
+    fn pump_ink(&self, place: &str, row: usize, h: &J, colours: [Color32; 4]) -> Color32 {
+        let name = h.get("name").text();
+        let health = self.live.status.as_ref().map_or(&self.live.auto.j, |s| &s.j).get("health");
+        let slow = health.arr().iter().any(|i| i.get("kind").text() == "pump" && i.get("target").text() == name);
+        let rpm = h.get("rpm").num().filter(|_| self.reading_now());
+        let tone = match rpm {
+            None => Tone::Grey,
+            Some(_) if self.stands(row, rpm) || slow => Tone::Red,
+            Some(_) => Tone::White,
+        };
+        self.tones.set(&format!("{place} pump {row}"), tone, colours)
+    }
+    /// the first pump and its row
+    fn pump(&self) -> Option<(usize, J)> {
+        self.live.status.as_ref()?.j.get("headers").items().into_iter().cloned().enumerate().find(|h| h.1.get("role").text() == "pump")
+    }
+    /// the highest CPU temperature of the last minutes: it has the colour of a CPU reading
+    fn peak_ink(&self, place: &str, dp: usize, colours: [Color32; 4]) -> Color32 {
+        let round = |v: f64| if dp == 0 { net::rint(v) } else { (v * 10.0).round() / 10.0 };
+        let tone = self.temp_rule("cpu").of(self.show.hist.peak().map(|p| round(p.0)), Tone::Grey);
+        self.tones.set(place, tone, colours)
+    }
+    /// the colours of the pictures for these readings
+    fn inks(&self, s: &crate::app::scene::Shot) -> crate::app::scene::Inks {
+        let c = crate::app::scene::INKS;
+        let (cpu, gpu) = (self.temp_ink("picture cpu", "cpu", s.cpu, 0, c), self.temp_ink("picture gpu", "gpu", s.gpu, 0, c));
+        let rule = self.temp_rule("cpu");
+        let fans = s.fans.iter().map(|f| self.fan_inks("picture", f.row, f.pct, f.rpm, f.set_only, c).1).collect();
+        crate::app::scene::Inks { cpu: cpu.1, gpu: gpu.1, watt: c[if s.watt.is_some() { 1 } else { 0 }], peak: self.peak_ink("picture peak", 0, c), cpu_word: cpu.0.word(), gpu_word: gpu.0.word(), cpu_at: (rule.orange, rule.red), fans }
+    }
+    /// the band of a speed: that of the lowest temperature at which the curve asks for it; a speed over the whole curve is hot
     fn speed_band(&self, keys: &[String], pts: &[(f64, f64)], v: f64) -> Band {
         reached(pts, v).map(|t| self.hottest(keys, t)).unwrap_or(if pts.is_empty() { Band::None } else { Band::Hot })
     }
@@ -1360,13 +1561,13 @@ impl App {
         }
         ui.add_space(h[0].max(h[1]) - own);
     }
-    fn stat(&self, ui: &mut Ui, w: f32, h: f32, g: &str, name: &str, value: &str, unit: &str, frac: f64, b: Band, cue: &str, more: &[String], tip: &str) {
+    fn stat(&self, ui: &mut Ui, w: f32, h: f32, g: &str, name: &str, value: &str, unit: &str, frac: f64, (tone, c): (Tone, Color32), cue: &str, more: &[String], tip: &str) {
         let l = &self.look;
         let (r, resp) = ui.allocate_exact_size(vec2(w, h), Sense::hover());
         let p = ui.painter().with_clip_rect(r.intersect(ui.clip_rect()));
-        let c = l.band(b);
+        let lit = tone >= Tone::Orange;
         p.rect_filled(r, 4.0, l.card);
-        if b != Band::None {
+        if lit {
             p.rect(r, 4.0, c.gamma_multiply(if l.dark { 0.12 } else { 0.08 }), Stroke::new(1.0, c), StrokeKind::Inside);
         }
         let wide = w >= WIDE;
@@ -1375,7 +1576,7 @@ impl App {
         // as large as fits inside the ring
         let mut sz = 18.0;
         let ga = loop {
-            let ga = p.layout_job(job(&[(value, semi(sz), c), (&format!(" {unit}"), FontId::proportional((sz * 0.6).min(10.0)), if b == Band::None { l.dim } else { c })]));
+            let ga = p.layout_job(job(&[(value, semi(sz), c), (&format!(" {unit}"), FontId::proportional((sz * 0.6).min(10.0)), if lit { c } else { l.dim })]));
             if ga.size().x <= 52.0 || sz < 10.0 {
                 break ga;
             }
@@ -1389,9 +1590,12 @@ impl App {
         p.galley(pos2(if wide { x } else { x - ga.size().x / 2.0 }, y), ga, l.text);
         y += 20.0;
         for (i, t) in std::iter::once(cue.to_string()).chain(more.iter().cloned()).enumerate() {
-            let col = if i == 0 && b != Band::None { c } else { l.dim };
-            // the line of the band is one colour, its limits included
-            let line = |t: &str| if col == c { job(&[(t, FontId::proportional(12.0), col)]) } else { self.tint(t, col, 12.0) };
+            let col = if i == 0 && lit { c } else { l.dim };
+            // a limit named under a reading is no reading: only the reading's own colour is on the line
+            let line = |t: &str| {
+                let mine = if i == 0 && lit { cue_values(t) } else { vec![] };
+                light(l, job(&[(t, FontId::proportional(12.0), l.dim)]), &mine.iter().map(|v| (*v, col)).collect::<Vec<_>>())
+            };
             let room = if wide { r.right() - x - 8.0 } else { r.width() - 12.0 };
             let mut j = line(&t);
             if p.layout_job(j.clone()).size().x > room {
@@ -1407,7 +1611,15 @@ impl App {
         let words = format!("{name} {value} {unit}, {cue}");
         resp.widget_info(|| WidgetInfo::labeled(Role::Label, true, &words));
         let tip = if tip.is_empty() { words } else { format!("{words}\n{tip}") };
-        resp.on_hover_text(self.tint(&tip, l.text, 13.0));
+        let mut j = self.tint(&tip, l.text, 13.0);
+        if lit {
+            // the reading has its colour, the limits named beside it keep their own
+            j = job(&[(&format!("{name} "), FontId::proportional(13.0), l.text), (&format!("{value} {unit}"), FontId::proportional(13.0), c), (&tip[name.len() + value.len() + unit.len() + 2..], FontId::proportional(13.0), l.text)]);
+            let value = format!("{value} {unit}");
+            let mine: Vec<(&str, Color32)> = std::iter::once(value.as_str()).chain(cue_values(cue)).map(|v| (v, c)).collect();
+            j = light(l, j, &mine);
+        }
+        resp.on_hover_text(j);
     }
     fn stats(&mut self, ui: &mut Ui) {
         let (cpu, gpu) = self.temps_now();
@@ -1427,16 +1639,16 @@ impl App {
             _ => String::new(),
         };
         let target = self.target.as_ref().map(|t| t.1).unwrap_or_else(|| self.live.profiles.prof(&self.live.active()).cpu);
-        type Card = (&'static str, &'static str, String, &'static str, f64, Band, String, Vec<String>, String);
+        type Card = (&'static str, &'static str, String, &'static str, f64, (Tone, Color32), String, Vec<String>, String);
         let mut v: Vec<Card> = vec![];
         for (g, n, t, is_gpu) in [(G_CPU, "CPU", cpu, false), (G_GPU, "GPU", gpu, true)] {
-            let (w, h) = self.form.limits();
-            let b = t.map(|t| self.reading_band(if is_gpu { "gpu" } else { "cpu" }, t)).unwrap_or(Band::None);
-            let cue = match b {
-                Band::Cool => format!("Cool, under {} °C", net::g(w)),
-                Band::Warm => format!("Warm, {} to {} °C", net::g(w), net::g(h)),
-                Band::Hot => format!("Hot, {} °C or more", net::g(h)),
-                Band::None => "No reading".into(),
+            let key = if is_gpu { "gpu" } else { "cpu" };
+            let (ink, rule) = (self.temp_ink(&format!("card {key}"), key, t, 1, self.look.inks()), self.temp_rule(key));
+            let cue = match ink.0 {
+                Tone::White => format!("Cool, under {} °C", net::g(rule.orange)),
+                Tone::Orange => format!("Warm, {} to {} °C", net::g(rule.orange), net::g(rule.red)),
+                Tone::Red => format!("Hot, {} °C or more", net::g(rule.red)),
+                Tone::Grey => "No reading".into(),
             };
             let mut more = vec![];
             if !is_gpu {
@@ -1445,37 +1657,51 @@ impl App {
                     more.push(clock.clone());
                 }
             }
-            v.push((g, n, t.map(net::f1).unwrap_or("-".into()), if t.is_some() { "°C" } else { "" }, (t.unwrap_or(30.0) - 30.0) / 70.0, b, cue, more, if is_gpu { String::new() } else { clock_tip.clone() }));
+            v.push((g, n, t.map(net::f1).unwrap_or("-".into()), if t.is_some() { "°C" } else { "" }, (t.unwrap_or(30.0) - 30.0) / 70.0, ink, cue, more, if is_gpu { String::new() } else { clock_tip.clone() }));
         }
         if let Some(w) = src.get("cpuPowerW").num() {
-            let b = band(w, 45.0, 100.0);
-            let cue = match b {
+            // more power is not worse: no limit of it is read, so only the words say how much it is
+            let cue = match band(w, 45.0, 100.0) {
                 Band::Cool => "Light, under 45 W",
                 Band::Warm => "Busy, 45 to 100 W",
                 _ => "Heavy, 100 W or more",
             };
-            v.push((G_WATT, "CPU power", net::rint(w).to_string(), "W", w / 150.0, b, cue.into(), vec![], clock.clone()));
+            let tone = if fresh { Tone::White } else { Tone::Grey };
+            v.push((G_WATT, "CPU power", net::rint(w).to_string(), "W", w / 150.0, (tone, self.tones.set("card watt", tone, self.look.inks())), cue.into(), vec![], clock.clone()));
         }
         if !self.per_header() {
             let (_, _, rpm) = self.fan_now();
             let curve = self.was.curve_of(&self.live.active());
             let (max, p1) = (self.was.num("maxRpm"), curve.first().map(|p| p.1).unwrap_or(0.0));
-            let b = rpm.map(|r| self.speed_band(&["cpu".to_string()], curve, r)).unwrap_or(Band::None);
             let pc = |r: f64| net::rint(r * 100.0 / max.max(1.0));
+            let (b, [ink, _]) = self.fan_inks("card", 0, rpm.map(pc), rpm, self.set_only(), self.look.inks());
+            // how much that is on its curve
+            let much = match rpm.map(|r| self.speed_band(&["cpu".to_string()], curve, r)) {
+                _ if b == Tone::Orange => "High, ",
+                Some(Band::Cool) => "Low, ",
+                Some(Band::Warm | Band::Hot) => "Mid, ",
+                _ => "",
+            };
             let more: Vec<String> = self.step().map(|l| if l == 0 { "Set by the firmware".into() } else { format!("Step {l} of 7") }).into_iter().collect();
             let cue = match (rpm, b) {
+                (Some(_), Tone::Red) => "Stands, it should turn".into(),
                 (Some(r), _) if self.set_only() => format!("Set, not read ({}% of max)", pc(r)),
                 // the scale of the settings is not the fan's own
                 (Some(r), _) if r > max * 1.05 => "Over the set max".into(),
                 (Some(r), _) if r >= max => "Max fan".into(),
-                (Some(r), b) => format!("{}{}% of max (idle {}%)", match b { Band::Cool => "Low, ", Band::Warm => "Mid, ", Band::Hot => "High, ", Band::None => "" }, pc(r), pc(p1)),
+                (Some(r), _) => format!("{much}{}% of max (idle {}%)", pc(r), pc(p1)),
                 _ => "No reading".to_string(),
             };
-            v.push((G_FANS, "Fan", rpm.map(|r| net::rint(r).to_string()).unwrap_or("-".into()), if rpm.is_some() { "rpm" } else { "" }, rpm.unwrap_or(0.0) / max.max(1.0), b, cue, more, String::new()));
+            v.push((G_FANS, "Fan", rpm.map(|r| net::rint(r).to_string()).unwrap_or("-".into()), if rpm.is_some() { "rpm" } else { "" }, rpm.unwrap_or(0.0) / max.max(1.0), (b, ink), cue, more, String::new()));
         }
         if let Some((r, cap)) = self.live.room.clone() {
-            let b = self.reading_band("room", r);
-            v.push((G_HOME, "Room (est.)", net::f1(r), "°C", (r - 10.0) / 30.0, b, if r > 30.0 { "Warm, over 30 °C" } else { "Normal, 30 °C or less" }.into(), vec![], cap));
+            let ink = self.temp_ink("card room", "room", Some(r), 1, self.look.inks());
+            let cue = match ink.0 {
+                Tone::Red => "Hot, 35 °C or more",
+                Tone::Orange => "Warm, 30 °C or more",
+                _ => "Normal, under 30 °C",
+            };
+            v.push((G_HOME, "Room (est.)", net::f1(r), "°C", (r - 10.0) / 30.0, ink, cue.into(), vec![], cap));
         }
         let full = ui.available_width();
         let gap = 8.0;
@@ -1701,8 +1927,8 @@ impl App {
             let l = &self.look;
             let hs = st.j.get("headers").items();
             let empty: Vec<String> = hs.iter().filter(|h| h.get("role").text() == "empty").map(|h| h.get("name").text()).collect();
-            let order = |h: &&&J| h.get("role").text() == "pump";
-            for h in hs.iter().filter(|h| !order(h)).chain(hs.iter().filter(order)).filter(|h| h.get("role").text() != "empty") {
+            let order = |h: &(usize, &&J)| h.1.get("role").text() == "pump";
+            for (row, h) in hs.iter().enumerate().filter(|h| !order(h)).chain(hs.iter().enumerate().filter(order)).filter(|h| h.1.get("role").text() != "empty") {
                 let (role, mode, name) = (h.get("role").text(), h.get("mode").text(), h.get("name").text());
                 let src: Vec<String> = h.get("source").items().iter().map(|s| s.text()).collect();
                 let w = ui.available_width();
@@ -1722,8 +1948,6 @@ impl App {
                 };
                 let f = FontId::proportional(13.0);
                 let words;
-                // hot, warm or cool: the temperature this fan follows; none for a pump
-                let mut b = Band::None;
                 if role == "pump" {
                     let t = match mode.as_str() {
                         "fixed" => "Pump, held at a fixed speed (pumpFixedPct)",
@@ -1735,21 +1959,26 @@ impl App {
                 } else {
                     let s = format!("{}{}, {}", role_word(&role), if mode == "dry-run" { ", dry run" } else { "" }, self.source_word(&src));
                     let t = h.get("sourceTemp").num();
-                    b = t.map(|t| self.hottest(&Self::follows(h), t)).unwrap_or(Band::None);
-                    let tt = t.map(|t| format!(" {}{}", t1(t), if b == Band::None { String::new() } else { format!(", {b:?}").to_lowercase() })).unwrap_or_default();
+                    let (tone, c) = self.temp_ink(&format!("fans {row} follows"), &self.hot_key(&Self::follows(h)), t, 1, l.inks());
+                    let tt = t.map(|t| format!(" {}{}", t1(t), if tone == Tone::Grey { String::new() } else { format!(", {}", tone.word()) })).unwrap_or_default();
                     words = format!("{s}{tt}");
                     // a number and its unit stay in one row
-                    lines(job(&[(&s, f.clone(), l.dim), (&tt.replace(" °", "\u{a0}°"), f, if b == Band::None { l.dim } else { l.band(b) })]));
+                    let j = job(&[(&s, f.clone(), l.dim), (&tt.replace(" °", "\u{a0}°"), f, l.dim)]);
+                    let value = t.map_or(String::new(), |t| t1(t).replace(" °", "\u{a0}°"));
+                    let c = if tone >= Tone::Orange { c } else { l.text };
+                    lines(light(l, j, &[(&value, c), (tone::high_word(tone.word()), c)]));
                 }
                 let rpm = h.get("rpm").num().map(|r| net::rint(r).to_string());
                 let pct = h.get("pct").num().filter(|_| role != "pump" || mode == "fixed" || mode == "dry-run");
+                let [big, turns] = if role == "pump" { [self.pump_ink("fans", row, h, l.inks()); 2] } else { self.fan_inks("fans", row, pct, h.get("rpm").num(), false, l.inks()).1 };
                 // the arc = the percent set (of full speed), the rpm inside it, the percent in the gap under it
                 let ctr = pos2(r.right() - 38.0, r.center().y);
-                dial(p, ctr, pct.unwrap_or(0.0) / 100.0, l.text.gamma_multiply(0.12), if b == Band::None { l.dim } else { l.band(b) });
-                p.text(ctr - vec2(0.0, 5.0), Align2::CENTER_CENTER, rpm.as_deref().unwrap_or("-"), semi(17.0), l.band(b));
-                p.text(ctr + vec2(0.0, 10.0), Align2::CENTER_CENTER, "rpm", FontId::proportional(10.0), l.dim);
+                dial(p, ctr, pct.unwrap_or(0.0) / 100.0, l.text.gamma_multiply(0.12), big);
+                p.text(ctr - vec2(0.0, 5.0), Align2::CENTER_CENTER, rpm.as_deref().unwrap_or("-"), semi(17.0), turns);
+                // the unit belongs to its number
+                p.text(ctr + vec2(0.0, 10.0), Align2::CENTER_CENTER, "rpm", FontId::proportional(10.0), if turns == l.text || turns == l.faint { l.dim } else { turns });
                 let under = pct.map(|v| format!("{}%", net::rint(v))).unwrap_or("Board".into());
-                p.text(ctr + vec2(0.0, 29.0), Align2::CENTER_CENTER, &under, FontId::proportional(12.0), if pct.is_some() { l.band(b) } else { l.dim });
+                p.text(ctr + vec2(0.0, 29.0), Align2::CENTER_CENTER, &under, FontId::proportional(12.0), if pct.is_some() { big } else { l.dim });
                 let set = match pct {
                     Some(v) => format!(", {}% set{}", net::rint(v), if mode == "dry-run" { " (dry run)" } else { "" }),
                     None => ", speed set by the board".into(),
@@ -1757,7 +1986,7 @@ impl App {
                 let note = h.get("note").text();
                 let t = format!("{name}: {words}{}{set}{}. Role from {}.", rpm.map(|r| format!(", {r} rpm")).unwrap_or_default(), if note.is_empty() { String::new() } else { format!(". {note}") }, h.get("roleWhy").text());
                 resp.widget_info(|| WidgetInfo::labeled(Role::Label, true, &t));
-                resp.on_hover_text(self.tint_of(&Self::follows(h), &t, l.text, 13.0));
+                resp.on_hover_text(self.tint_read(&format!("fans {row} tip"), &Self::follows(h), &t, l.text, 13.0));
             }
             if !empty.is_empty() {
                 ui.add(Label::new(self.dim(format!("Empty headers (never written): {}", empty.join(", ")))).wrap());
@@ -1779,13 +2008,11 @@ impl App {
         let px = |t: f64| a.left() + ((t.clamp(x0, x1) - x0) / (x1 - x0)) as f32 * a.width();
         let py = |v: f64| a.bottom() - ((v.clamp(s.lo, s.hi) - s.lo) / (s.hi - s.lo).max(1.0)) as f32 * a.height();
         let heat = |t: f64| l.band(self.hottest(&s.of, t));
-        // a speed in rpm has the colour of its gauge; a percent keeps the colour of the temperature, as its gauge does
-        let speed = |v: f64, t: f64| if s.unit == "rpm" { l.band(self.speed_band(&s.of, s.pts, v)) } else { heat(t) };
         let f = FontId::proportional(12.0);
         p.text(pos2(a.left() - 6.0, r.top() + 20.0), Align2::RIGHT_BOTTOM, s.unit, f.clone(), l.dim);
         for t in &s.ticks {
             p.line_segment([pos2(a.left(), py(*t)), pos2(a.right(), py(*t))], Stroke::new(1.0, l.text.gamma_multiply(0.10)));
-            p.text(pos2(a.left() - 8.0, py(*t)), Align2::RIGHT_CENTER, net::g(*t), f.clone(), if s.pts.is_empty() { l.dim } else { l.band(self.speed_band(&s.of, s.pts, *t)) });
+            p.text(pos2(a.left() - 8.0, py(*t)), Align2::RIGHT_CENTER, net::g(*t), f.clone(), l.dim);
         }
         let step = if a.width() < 260.0 { 20 } else { 10 };
         for t in (30..=100).step_by(step) {
@@ -1825,7 +2052,10 @@ impl App {
             p.extend(Shape::dashed_line(&v, Stroke::new(1.5, l.text), 6.0, 4.0));
         }
         let place = |used: &mut Vec<Rect>, t: String, c: Color32, spots: &[(Pos2, Align2)]| {
-            let g = p.layout_no_wrap(t, FontId::proportional(12.0), c);
+            let plain = if c == l.faint { c } else { l.text };
+            let values: Vec<(&str, Color32)> = tone::numbers(&t).into_iter().map(|v| (v, c)).collect();
+            let j = light(&l, LayoutJob::simple_singleline(t.clone(), FontId::proportional(12.0), plain), &values);
+            let g = p.layout_job(j);
             for (q, al) in spots {
                 let b = al.anchor_size(*q, g.size());
                 if r.contains_rect(b) && !used.iter().any(|u| u.intersects(b)) {
@@ -1842,29 +2072,30 @@ impl App {
             place(&mut used, (i + 1).to_string(), l.dim, &[(c - vec2(0.0, 8.0), Align2::CENTER_BOTTOM), (c + vec2(8.0, 4.0), Align2::LEFT_TOP)]);
         }
         if let Some(t) = s.now {
-            let (x, x_now) = (px(t), t);
+            let x = px(t);
+            let read = self.temp_ink(&format!("{} now", s.place), &self.hot_key(&s.of), Some(t), 1, l.inks()).1;
             for k in 0..((a.height() / 7.0) as i32) {
                 let y = a.top() + k as f32 * 7.0;
                 p.line_segment([pos2(x, y), pos2(x, (y + 4.0).min(a.bottom()))], Stroke::new(1.0, l.dim));
             }
-            place(&mut used, format!("{} {}", if s.avg { "average" } else { "now" }, t1(t)), heat(t), &[(pos2(x + 4.0, a.top() - 4.0), Align2::LEFT_BOTTOM), (pos2(x - 4.0, a.top() - 4.0), Align2::RIGHT_BOTTOM)]);
+            place(&mut used, format!("{} {}", if s.avg { "average" } else { "now" }, t1(t)), read, &[(pos2(x + 4.0, a.top() - 4.0), Align2::LEFT_BOTTOM), (pos2(x - 4.0, a.top() - 4.0), Align2::RIGHT_BOTTOM)]);
             // the line of the speed set lies under every label
-            if let Some((v, _)) = &s.set {
+            if let Some((v, ..)) = &s.set {
                 let y = py(*v);
                 for k in 0..((a.width() / 7.0) as i32) {
                     let q = a.left() + k as f32 * 7.0;
                     p.line_segment([pos2(q, y), pos2((q + 4.0).min(a.right()), y)], Stroke::new(1.0, l.ring));
                 }
             }
-            if let Some((v, t)) = &s.curve_now {
+            if let Some((v, t, ink)) = &s.curve_now {
                 let c = pos2(x, py(*v));
-                p.circle(c, 5.0, heat(x_now), Stroke::new(1.5, l.card));
-                place(&mut used, t.clone(), speed(*v, x_now), &[(c + vec2(9.0, 0.0), Align2::LEFT_CENTER), (c - vec2(9.0, 0.0), Align2::RIGHT_CENTER), (c + vec2(9.0, 14.0), Align2::LEFT_CENTER)]);
+                p.circle(c, 5.0, read, Stroke::new(1.5, l.card));
+                place(&mut used, t.clone(), *ink, &[(c + vec2(9.0, 0.0), Align2::LEFT_CENTER), (c - vec2(9.0, 0.0), Align2::RIGHT_CENTER), (c + vec2(9.0, 14.0), Align2::LEFT_CENTER)]);
             }
-            if let Some((v, t)) = &s.set {
+            if let Some((v, t, ink)) = &s.set {
                 let c = pos2(x, py(*v));
-                p.circle(c, 6.0, heat(x_now), Stroke::new(3.0, l.ring));
-                place(&mut used, t.clone(), speed(*v, x_now), &[(c + vec2(11.0, 5.0), Align2::LEFT_TOP), (c + vec2(-11.0, -5.0), Align2::RIGHT_BOTTOM), (c + vec2(-11.0, 5.0), Align2::RIGHT_TOP), (c + vec2(11.0, -5.0), Align2::LEFT_BOTTOM)]);
+                p.circle(c, 6.0, read, Stroke::new(3.0, l.ring));
+                place(&mut used, t.clone(), *ink, &[(c + vec2(11.0, 5.0), Align2::LEFT_TOP), (c + vec2(-11.0, -5.0), Align2::RIGHT_BOTTOM), (c + vec2(-11.0, 5.0), Align2::RIGHT_TOP), (c + vec2(11.0, -5.0), Align2::LEFT_BOTTOM)]);
             }
         }
         if let Some((v, t)) = &s.run {
@@ -1900,7 +2131,7 @@ impl App {
     }
     fn curves_card(&mut self, ui: &mut Ui) {
         let Some(st) = self.live.status.clone() else { return self.curve_card(ui) };
-        let hs: Vec<J> = st.j.get("headers").items().into_iter().filter(|h| ["software", "dry-run", "monitor", "default"].contains(&h.get("mode").text().as_str())).cloned().collect();
+        let hs: Vec<(usize, J)> = st.j.get("headers").items().into_iter().cloned().enumerate().filter(|(_, h)| ["software", "dry-run", "monitor", "default"].contains(&h.get("mode").text().as_str())).collect();
         if hs.is_empty() {
             return;
         }
@@ -1918,10 +2149,10 @@ impl App {
             for r in hs.chunks(cols) {
                 ui.horizontal_top(|ui| {
                     ui.spacing_mut().item_spacing.x = 24.0;
-                    for h in r {
+                    for (row, h) in r {
                         ui.allocate_ui_with_layout(vec2(w, 0.0), Layout::top_down(Align::LEFT), |ui| {
                             ui.set_width(w);
-                            this.borrow_mut().header_plot(ui, h, None, None, true);
+                            this.borrow_mut().header_plot(ui, *row, h, None, None, true);
                         });
                     }
                 });
@@ -1930,7 +2161,7 @@ impl App {
         });
         ui.add_space(12.0);
     }
-    fn header_plot(&mut self, ui: &mut Ui, h: &J, edited: Option<&Curve>, limits: Option<(f64, f64)>, title: bool) {
+    fn header_plot(&mut self, ui: &mut Ui, row: usize, h: &J, edited: Option<&Curve>, limits: Option<(f64, f64)>, title: bool) {
         let src: Vec<String> = h.get("source").items().iter().map(|s| s.text()).collect();
         let sw = self.source_word(&src);
         let own: Curve = h.get("curve").items().iter().filter_map(|p| Some((p.arr().first()?.num()?, p.arr().get(1)?.num()?))).collect();
@@ -1940,16 +2171,22 @@ impl App {
         let pts = &shown;
         let same = edited.is_none_or(|e| *e == own) && limits.is_none_or(|l| Some(l.0) == h.get("minPct").num() && Some(l.1) == h.get("maxPct").num());
         let (t, pct, rpm) = (h.get("sourceTemp").num(), h.get("pct").num(), h.get("rpm").num());
+        let place = format!("chart {row}");
+        let ink = self.fan_inks(&place, row, pct, rpm, false, self.look.inks()).1[0];
         if title {
             ui.label(RichText::new(h.get("name").text()).font(semi(14.0)).color(self.look.text));
             let sm = h.get("smoothTemp").num().map(|s| format!(" (smoothed {})", t1(s))).unwrap_or_default();
-            ui.add(Label::new(self.tint_of(&Self::follows(h), &format!("{}, follows {sw}{}{}", role_word(&h.get("role").text()), t.map(|t| format!(", now {}{sm}", t1(t))).unwrap_or_default(), pct.map(|p| format!(", set {}%", net::rint(p))).unwrap_or(", board control".into())), self.look.dim, 13.0)).wrap());
+            let mut j = self.tint_read(&format!("{place} title"), &Self::follows(h), &format!("{}, follows {sw}{}", role_word(&h.get("role").text()), t.map(|t| format!(", now {}{sm}", t1(t))).unwrap_or_default()), self.look.dim, 13.0);
+            let c = if ink == self.look.text || ink == self.look.faint { self.look.dim } else { ink };
+            j.append(&pct.map(|p| format!(", set {}%", net::rint(p))).unwrap_or(", board control".into()), 0.0, TextFormat { font_id: FontId::proportional(13.0), color: self.look.dim, ..Default::default() });
+            let j = light(&self.look, j, &[(&pct.map_or(String::new(), |p| format!("{}%", net::rint(p))), c)]);
+            ui.add(Label::new(j).wrap());
         }
         let cap = |s: &str| s.chars().next().map(|c| c.to_uppercase().collect::<String>() + &s[c.len_utf8()..]).unwrap_or_default();
-        let set = pct.map(|p| (p, format!("{}% set{}", net::rint(p), rpm.map(|r| format!(" ({} rpm actual)", net::rint(r))).unwrap_or_default())));
-        let cn = h.get("curvePct").num().filter(|c| same && Some(*c) != pct).map(|c| (c, format!("curve {}%", net::rint(c))));
+        let set = pct.map(|p| (p, format!("{}% set{}", net::rint(p), rpm.map(|r| format!(" ({} rpm actual)", net::rint(r))).unwrap_or_default()), ink));
+        let cn = h.get("curvePct").num().filter(|c| same && Some(*c) != pct).map(|c| (c, format!("curve {}%", net::rint(c)), self.ask_ink(&place, row, Some(c))));
         let of = Self::follows(h);
-        self.plot(ui, Plot { pts, of, lo: 0.0, hi: 100.0, ticks: vec![0.0, 25.0, 50.0, 75.0, 100.0], unit: "%", x_title: format!("{} (°C)", cap(&sw)), now: t, avg: false, set, curve_now: cn, run: None, edit: false, height: if title { 220.0 } else { 210.0 } });
+        self.plot(ui, Plot { pts, of, lo: 0.0, hi: 100.0, ticks: vec![0.0, 25.0, 50.0, 75.0, 100.0], unit: "%", x_title: format!("{} (°C)", cap(&sw)), now: t, avg: false, place, set, curve_now: cn, run: None, edit: false, height: if title { 220.0 } else { 210.0 } });
         let why = h.get("heldWhy").text();
         if same && !why.is_empty() {
             ui.add(Label::new(self.tint_of(&Self::follows(h), &format!("{}.", cap(&why)), self.look.dim, 13.0)).wrap());
@@ -2075,15 +2312,18 @@ impl App {
             ui.add(Label::new(self.dim(format!("{whose}Drag a point to move it, double-click to add one, right-click to remove one. Settings, Fan curve has the numbers."))).wrap());
             let (a, b, st) = rpm_axis(lo, hi, rpm);
             let cn = self.lap_curve(now);
+            let pc = |r: f64| r * 100.0 / self.was.num("maxRpm").max(1.0);
+            let ink = self.fan_inks("chart", 0, rpm.map(pc), rpm, self.set_only(), look.inks()).1[0];
+            let ask = self.ask_ink("chart", 0, cn.map(pc));
             hit = self.plot(ui, Plot {
-                pts: &curve, of: vec!["cpu".into()], lo: a, hi: b, ticks: (0..=((b - a) / st) as usize).map(|i| a + st * i as f64).collect(), unit: "rpm", x_title: "Hotter of CPU and GPU, averaged (°C)".into(), now, avg,
-                set: rpm.map(|r| (r, format!("{} {} rpm", if self.set_only() { "set" } else { "fan" }, net::rint(r)))), curve_now: cn.filter(|c| rpm.is_none_or(|r| (r - c).abs() >= 50.0)).map(|c| (c, format!("curve {} rpm", net::g(c)))), run: differs.then(|| (runs.clone(), label.clone())), edit: true, height: 300.0,
+                pts: &curve, of: vec!["cpu".into()], lo: a, hi: b, ticks: (0..=((b - a) / st) as usize).map(|i| a + st * i as f64).collect(), unit: "rpm", x_title: "Hotter of CPU and GPU, averaged (°C)".into(), now, avg, place: "chart".into(),
+                set: rpm.map(|r| (r, format!("{} {} rpm", if self.set_only() { "set" } else { "fan" }, net::rint(r)), ink)), curve_now: cn.filter(|c| rpm.is_none_or(|r| (r - c).abs() >= 50.0)).map(|c| (c, format!("curve {} rpm", net::g(c)), ask)), run: differs.then(|| (runs.clone(), label.clone())), edit: true, height: 300.0,
             });
             if differs {
                 ui.add(Label::new(self.dim(if edited { "Dashed line: what runs until you save.".to_string() } else { format!("Dashed line: what really runs ({label}).") })).wrap());
             }
             if let (true, Some(t)) = (avg, now) {
-                ui.add(Label::new(self.dim(format!("The fan follows the average of the last {n} readings, {}. The cards show the newest reading.", t1(t)))).wrap());
+                ui.add(Label::new(self.tint_read("chart average", &["cpu".into(), "gpu".into()], &format!("The fan follows the average of the last {n} readings, {}. The cards show the newest reading.", t1(t)), look.dim, 13.0)).wrap());
             }
             let w = self.lap_line(now);
             if !w.is_empty() {
@@ -2123,20 +2363,22 @@ impl App {
             for r in ts.chunks(cols) {
                 ui.horizontal(|ui| {
                     for t in r {
-                        let (k, v) = (t.get("key").text(), t.get("value").num().unwrap_or(0.0));
-                        let b = self.reading_band(&k, v);
-                        let n = temp_name(&k, &t.get("name").text());
+                        // two parts can have one key
+                        let n = ts.iter().position(|x| std::ptr::eq(*x, *t)).unwrap_or(0);
+                        let (k, v) = (t.get("key").text(), t.get("value").num());
+                        let (tone, c) = self.temp_ink(&format!("temps {n}"), &k, v, 1, l.inks());
+                        let word = match tone { Tone::Grey => "No reading", Tone::White => "Cool", Tone::Orange => "Warm", Tone::Red => "Hot" };
+                        let value = v.map_or("-".into(), t1);
+                        let (place, n) = (format!("temps {n} tip"), temp_name(&k, &t.get("name").text()));
                         let (q, resp) = ui.allocate_exact_size(vec2(w, 60.0), Sense::hover());
                         let p = ui.painter();
-                        p.text(q.min, Align2::LEFT_TOP, t1(v), semi(18.0), if b == Band::None { l.text } else { l.band(b) });
+                        p.text(q.min, Align2::LEFT_TOP, &value, semi(18.0), c);
                         let g = p.layout_job(LayoutJob { wrap: egui::text::TextWrapping { max_width: w, max_rows: 1, ..Default::default() }, ..LayoutJob::simple_singleline(n.clone(), FontId::proportional(13.0), l.dim) });
                         p.galley(q.min + vec2(0.0, 25.0), g, l.dim);
-                        if b != Band::None {
-                            p.text(q.min + vec2(0.0, 41.0), Align2::LEFT_TOP, format!("{b:?}"), FontId::proportional(12.0), l.band(b));
-                        }
-                        let s = format!("{n} {}{}. Source key: {k}", t1(v), if b == Band::None { String::new() } else { format!(", {b:?}") });
+                        p.text(q.min + vec2(0.0, 41.0), Align2::LEFT_TOP, word, FontId::proportional(12.0), if tone >= Tone::Orange { c } else { l.dim });
+                        let s = format!("{n} {value}, {word}. Source key: {k}");
                         resp.widget_info(|| WidgetInfo::labeled(Role::Label, true, &s));
-                        resp.on_hover_text(self.tint_of(&[k.to_string()], &s, l.text, 13.0));
+                        resp.on_hover_text(self.tint_read(&place, &[k.to_string()], &s, l.text, 13.0));
                     }
                 });
             }
@@ -2558,7 +2800,9 @@ impl App {
         let i = self.header;
         let mut h = self.form.headers[i].clone();
         let name = if h.get("match").truthy() { h.get("match").text() } else { h.get("name").text() };
-        let st = self.live.status.as_ref().and_then(|s| s.j.get("headers").items().into_iter().find(|x| x.get("name").text().eq_ignore_ascii_case(&name) || x.get("id").text().eq_ignore_ascii_case(&name)).cloned());
+        let st = self.live.status.as_ref().and_then(|s| s.j.get("headers").items().into_iter().cloned().enumerate().find(|(_, x)| x.get("name").text().eq_ignore_ascii_case(&name) || x.get("id").text().eq_ignore_ascii_case(&name)));
+        let row = st.as_ref().map_or(0, |s| s.0);
+        let st = st.map(|s| s.1);
         let is_pump = fanwrite::pump_name(&name) || st.as_ref().is_some_and(|s| s.get("role").text() == "pump") || h.get("role").text() == "pump";
         let curve: Curve = h.get("curve").items().iter().filter_map(|p| Some((p.arr().first()?.num()?, p.arr().get(1)?.num()?))).collect();
         match &st {
@@ -2566,9 +2810,17 @@ impl App {
                 let src: Vec<String> = s.get("source").items().iter().map(|s| s.text()).collect();
                 let pct = s.get("pct").num().map(|p| format!(" at {}%", net::rint(p))).unwrap_or(", board control".into());
                 let temp = s.get("sourceTemp").num().filter(|_| !is_pump).map(|t| format!(", {} {}", self.source_word(&src), t1(t))).unwrap_or_default();
-                ui.add(Label::new(self.tint_of(&Self::follows(s), &format!("Now: {}{pct}{temp}.", s.get("rpm").num().map(|r| format!("{} rpm", net::rint(r))).unwrap_or("no rpm".into())), self.look.dim, 13.0)).wrap());
+                let speed = format!("{}{pct}", s.get("rpm").num().map(|r| format!("{} rpm", net::rint(r))).unwrap_or("no rpm".into()));
+                let c = if is_pump { self.pump_ink("settings", row, s, self.look.inks()) } else { self.fan_inks("settings", row, s.get("pct").num(), s.get("rpm").num(), false, self.look.inks()).1[0] };
+                let mine: Vec<(&str, Color32)> = tone::numbers(&speed).into_iter().map(|v| (v, c)).collect();
+                let mut j = light(&self.look, job(&[("Now: ", FontId::proportional(13.0), self.look.dim), (&speed, FontId::proportional(13.0), self.look.dim)]), &mine);
+                for x in self.tint_read("settings follows", &Self::follows(s), &format!("{temp}."), self.look.dim, 13.0).sections {
+                    let t = format!("{temp}.");
+                    j.append(&t[x.byte_range.start.0..x.byte_range.end.0], 0.0, x.format);
+                }
+                ui.add(Label::new(j).wrap());
                 if !is_pump && !curve.is_empty() {
-                    self.header_plot(ui, s, Some(&curve), Some((h.get("minPct").num().unwrap_or(0.0), h.get("maxPct").num().unwrap_or(100.0))), false);
+                    self.header_plot(ui, row, s, Some(&curve), Some((h.get("minPct").num().unwrap_or(0.0), h.get("maxPct").num().unwrap_or(100.0))), false);
                 }
             }
             None => {
@@ -2918,9 +3170,9 @@ impl App {
                 }
             }
         });
-        let d = self.dim("Every temperature in this window is blue, orange or red. Pick where it changes; only the colours change, not the fans.");
+        let d = self.dim("Readings are white, orange or red, grey when not read. The CPU, and a graphics card with a limit of its own, go by their limit: orange from 5 under it, red from 5 over it. Pick where the others change; only the colours change, not the fans.");
         group(&l, ui, "Temperature colours", d, |ui| {
-            for (k, d) in [("tempWarmC", "Orange from here up. Blue is everything under it."), ("tempHotC", "Red from here up.")] {
+            for (k, d) in [("tempWarmC", "Orange from here up. White is everything under it."), ("tempHotC", "Red from here up.")] {
                 let f = FIELDS.iter().find(|f| f.key == k).unwrap();
                 let i = self.form.nums.iter().position(|x| x.0 == k).unwrap();
                 let mut v = self.form.nums[i].1;
@@ -3193,7 +3445,7 @@ impl App {
             }
             let l = &self.live.log;
             if !l.time.is_empty() {
-                ui.add(Label::new(self.dim(format!("Curve input {} °C (the hotter of CPU and GPU, smoothed), logged {}", l.avg, l.time))).wrap());
+                ui.add(Label::new(self.tint_read("settings input", &["cpu".into(), "gpu".into()], &format!("Curve input {} °C (the hotter of CPU and GPU, smoothed), logged {}", l.avg, l.time), self.look.dim, 13.0)).wrap());
             }
             ui.add(Label::new(self.dim(format!("Last log line: {}", if l.last.is_empty() { "none yet".into() } else { state::clean_line(&l.last) }))).wrap());
             CollapsingHeader::new("Busiest programs when the CPU was hot").default_open(self.headless).show(ui, |ui| {
@@ -3213,6 +3465,7 @@ impl App {
     /// one frame
     pub fn ui(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
+        self.tones.at(self.show.clock.unwrap_or_else(crate::app::scene::clock), self.show.still);
         self.messages();
         if !self.headless {
             self.refresh(&ctx);
@@ -3249,6 +3502,9 @@ impl App {
             ctx.request_repaint();
         }
         self.held = ctx.memory(|m| m.focused().is_some()) || Popup::is_any_open(&ctx);
+        if self.tones.fading() {
+            ctx.request_repaint();
+        }
     }
 }
 fn is_bad(bad: &[(Id, Option<Tab>)], id: Id) -> bool {
@@ -4110,16 +4366,320 @@ mod tests {
         }
     }
     #[test]
-    fn a_speed_has_the_colour_of_the_curve_where_it_reaches_it() {
-        let c = [(50.0, 2200.0), (60.0, 3000.0), (68.0, 3500.0), (74.0, 4000.0), (80.0, 4600.0), (86.0, 5000.0)];
-        let at = |v| reached(&c, v);
-        assert_eq!((at(2000.0), at(2200.0), at(2600.0), at(3000.0), at(5000.0), at(5100.0)), (Some(30.0), Some(30.0), Some(55.0), Some(60.0), Some(86.0), None));
-        // a flat part is reached at its start; a point dragged below its neighbour breaks nothing
-        assert_eq!(reached(&[(40.0, 2000.0), (50.0, 3000.0), (70.0, 3000.0), (80.0, 4000.0)], 3000.0), Some(50.0));
-        assert_eq!(reached(&[(40.0, 3000.0), (50.0, 2500.0), (60.0, 4000.0)], 3250.0), Some(55.0));
-        assert_eq!((reached(&[], 3000.0), reached(&[(50.0, 2500.0)], 2600.0)), (None, None));
-        let b: Vec<Band> = [2500.0, 3000.0, 4000.0, 4500.0].iter().map(|v| band(at(*v).unwrap(), 60.0, 75.0)).collect();
-        assert_eq!(b, [Band::Cool, Band::Warm, Band::Warm, Band::Hot]);
+    fn a_fan_is_orange_near_full_and_grey_where_nothing_is_read() {
+        let p = Page::new("fanink", CFG, &[("fan-status.json", THREE)]);
+        // colours are there at once, without the fade
+        let (a, c) = (&p.app, p.app.look.inks());
+        let n = std::cell::Cell::new(0.0);
+        let f = |pct, rpm, set_only| {
+            // long enough apart that nothing holds
+            n.set(n.get() + 100.0);
+            a.tones.at(n.get(), true);
+            a.fan_inks("x", 0, pct, rpm, set_only, c).1
+        };
+        assert_eq!(f(Some(40.0), Some(900.0), false), [c[1]; 2]);
+        assert_eq!(f(Some(89.6), Some(2000.0), false), [c[2]; 2]);
+        assert_eq!(f(Some(40.0), Some(900.0), true), [c[1], c[0]]);
+        assert_eq!(f(None, Some(900.0), false), [c[1]; 2]);
+        assert_eq!(f(None, None, false), [c[0]; 2]);
+    }
+    /// every piece of text of one frame, of the page and of the big picture, with its colour
+    fn written(p: &mut Page) -> Vec<(String, Color32)> {
+        fn walk(s: &Shape, v: &mut Vec<(String, Color32)>) {
+            match s {
+                Shape::Vec(a) => a.iter().for_each(|s| walk(s, v)),
+                Shape::Text(t) => {
+                    for x in &t.galley.job.sections {
+                        let c = t.override_text_color.unwrap_or(if x.format.color == Color32::PLACEHOLDER { t.fallback_color } else { x.format.color });
+                        v.push((t.galley.job.text[x.byte_range.start.0..x.byte_range.end.0].into(), c));
+                    }
+                }
+                _ => {}
+            }
+        }
+        scene::SAID.with(|s| s.borrow_mut().clear());
+        let mut v = vec![];
+        for _ in 0..2 {
+            let i = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(p.w, p.h))), focused: true, ..Default::default() };
+            let app = &mut p.app;
+            app.read_at = win::awake_ms();
+            v.clear();
+            p.ctx.run_ui(i, |ui| app.ui(ui)).shapes.iter().for_each(|s| walk(&s.shape, &mut v));
+        }
+        v.extend(scene::SAID.with(|s| s.take()));
+        v
+    }
+    /// hot, cool and unread readings on every page and in every theme: no reading is written without its colour
+    #[test]
+    fn no_reading_is_drawn_without_the_colour_of_the_rule() {
+        // a header of the config, so that Settings, Fans has its line about it
+        let names = ["System Fan #1".to_string(), "Front".to_string()];
+        let l = Look::new(true);
+        let toned = [l.warm, l.hot];
+        for (case, cpu, gpu, pct) in [("hot", Some(97.0), Some(91.0), 93.0), ("cool", Some(52.0), Some(47.0), 41.0), ("none", None, None, 41.0)] {
+            let mut p = Page::new(&format!("tone-{case}"), HDR, &[]);
+            readings(&mut p, cpu, gpu, pct, &names);
+            p.app.show.main = Main::Overview;
+            (p.w, p.h) = (1180.0, 820.0);
+            let mut pages: Vec<(String, Vec<(String, Color32)>)> = vec![];
+            for i in 0..scene::THEMES.len() {
+                p.app.show.theme = i;
+                for d in [None, Some(scene::Hit::Temps), Some(scene::Hit::Fan(0))] {
+                    p.app.show.drawer = d;
+                    pages.push((format!("{} {d:?}", scene::THEMES[i].id), written(&mut p)));
+                }
+            }
+            p.app.show.drawer = None;
+            (p.app.show.main, p.h) = (Main::Details, 4000.0);
+            pages.push(("details".into(), written(&mut p)));
+            (p.app.open, p.app.tab) = (true, Tab::Fans);
+            pages.push(("settings, fans".into(), written(&mut p)));
+            for (page, t) in &pages {
+                // a limit and the temperature scale of a chart are no readings: only what was read is looked at
+                let lit = |n: &&(String, Color32)| toned.contains(&n.1);
+                if case != "hot" {
+                    let off: Vec<_> = t.iter().filter(|t| ["52", "47", "41%", "820"].iter().any(|n| t.0.contains(n)) || t.0 == "-" || t.0.contains("no reading")).filter(lit).collect();
+                    assert!(off.is_empty(), "{case}, {page}: {off:?}");
+                    continue;
+                }
+                let plain: Vec<_> = t.iter().filter(|t| ["97", "91", "93%", "1860"].iter().any(|n| t.0.contains(n)) && !toned.contains(&t.1)).collect();
+                assert!(plain.is_empty(), "{page}: {plain:?}");
+                assert!(t.iter().any(|t| lit(&t)), "{page}: nothing is coloured");
+            }
+        }
+    }
+    /// too hot, every theme, page and drawer, wide and narrow: what has a colour of the rule is a number with its unit, or
+    /// a word that is itself the value. No name and no label ever is
+    #[test]
+    fn no_name_or_label_is_drawn_in_a_tone_colour() {
+        let names = ["System Fan #1".to_string(), "Front".to_string()];
+        let l = Look::new(true);
+        let toned = [l.warm, l.hot, scene::INKS[2], scene::INKS[3]];
+        let words = ["Too hot", "Holding steady", "Calm", "Getting warmer", "Cooling down", "Full speed for safety", "hot", "warm", "Hot", "Warm", "High", "Stands", "Max", "Over the set max", "°C", "%", "rpm"];
+        let value = |t: &str| {
+            let t = t.trim_matches([' ', '\u{2007}', '\u{a0}']);
+            let n = t.trim_start_matches(|c: char| c.is_ascii_digit() || c == '.');
+            words.contains(&t) || n.len() < t.len() && ["", "%", "°", "°C", "rpm", "W", "MHz"].contains(&n.trim_start_matches([' ', '\u{a0}']))
+                // a warning sign is a picture, not a word
+                || t.chars().all(|c| ('\u{e000}'..='\u{f8ff}').contains(&c))
+        };
+        let mut p = Page::new("tone-names", HDR, &[]);
+        readings(&mut p, Some(97.0), Some(91.0), 93.0, &names);
+        for size in [(1180.0, 820.0), (520.0, 900.0)] {
+            let mut pages: Vec<(String, Vec<(String, Color32)>)> = vec![];
+            (p.app.open, p.app.show.main) = (false, Main::Overview);
+            (p.w, p.h) = size;
+            for i in 0..scene::THEMES.len() {
+                p.app.show.theme = i;
+                for d in [None, Some(scene::Hit::Temps), Some(scene::Hit::Fan(0))] {
+                    p.app.show.drawer = d;
+                    pages.push((format!("{} {d:?}", scene::THEMES[i].id), written(&mut p)));
+                }
+            }
+            p.app.show.drawer = None;
+            p.app.show.picker = true;
+            pages.push(("theme picker".into(), written(&mut p)));
+            p.app.show.picker = false;
+            (p.app.show.main, p.h) = (Main::Details, 4000.0);
+            pages.push(("details".into(), written(&mut p)));
+            p.app.open = true;
+            for tab in [Tab::General, Tab::Fans] {
+                p.app.tab = tab;
+                pages.push((format!("settings {}", tab as u8), written(&mut p)));
+            }
+            for (page, t) in &pages {
+                let off: Vec<_> = t.iter().filter(|t| toned.contains(&t.1) && !t.0.trim().is_empty() && !value(&t.0)).collect();
+                assert!(off.is_empty(), "{size:?}, {page}: {off:?}");
+            }
+        }
+    }
+    /// the page after `n` frames that are a second apart; no colour may be on its way in two of them
+    fn later(p: &mut Page, n: usize) -> Vec<(String, Color32)> {
+        let (mut t, mut was) = (vec![], false);
+        for _ in 0..n {
+            let at = p.app.show.clock.unwrap_or(1000.0) + 1.0;
+            p.app.show.clock = Some(at);
+            t = written(p);
+            let fades = p.app.tones.fading();
+            assert!(!fades || !was, "a fade runs on");
+            was = fades;
+        }
+        t
+    }
+    /// every piece that holds this text has one of these colours; None = no colour of the rule
+    fn toned(t: &[(String, Color32)], text: &str, want: Option<Color32>, who: &str) {
+        let l = Look::new(true);
+        let mut of: Vec<_> = t.iter().filter(|t| t.0.trim().starts_with(text)).collect();
+        if want.is_none() && of.is_empty() {
+            // a line in one colour is one piece
+            of = t.iter().filter(|t| t.0.contains(text)).collect();
+        }
+        assert!(!of.is_empty(), "{who}: no {text} on the page: {t:?}");
+        // the big pictures have a red and an orange of their own
+        let same = |c: Color32| match want {
+            Some(w) => c == w || w == l.hot && c == scene::INKS[3] || w == l.warm && c == scene::INKS[2],
+            None => ![l.hot, l.warm, scene::INKS[2], scene::INKS[3]].contains(&c),
+        };
+        assert!(of.iter().all(|t| same(t.1)), "{who}: {text} should be {want:?}: {of:?}");
+    }
+    /// fans of a board: (name, percent, rpm, mode, percent of the curve), all on the CPU
+    fn board(p: &mut Page, now: f64, smooth: f64, fans: &[(&str, f64, f64, &str, f64)]) {
+        let hs: Vec<String> = fans.iter().map(|f| format!(r#"{{"name":"{}","role":"case","pct":{},"rpm":{},"mode":"{}","curvePct":{},"source":["cpu"],"sourceTemp":{now},"smoothTemp":{smooth},"curve":[[40,26],[88,100]]}}"#, f.0, f.1, f.2, f.3, f.4)).collect();
+        let s = format!(r#"{{"version":1,"at":"{}","headers":[{}],"temps":[{{"key":"cpu","name":"CPU","value":{now}}}],"health":[]}}"#, win::now().iso(), hs.join(","));
+        std::fs::write(p.app.cfg.with_file_name("fan-status.json"), s).unwrap();
+        p.app.live = Live::read(&p.app.cfg);
+        p.app.remember();
+    }
+    #[test]
+    fn two_values_of_one_sensor_or_of_one_name_keep_their_own_colours() {
+        let l = Look::new(true);
+        let (red, orange) = (Some(l.hot), Some(l.warm));
+        for (now, smooth, a, b) in [(82.0, 82.0, red, red), (82.0, 76.0, red, orange), (76.0, 82.0, orange, red), (72.0, 66.0, orange, None), (66.0, 72.0, None, orange)] {
+            let mut p = Page::new("two-temps", CFG, &[]);
+            board(&mut p, now, smooth, &[("Fan A", 50.0, 900.0, "software", 50.0)]);
+            let t = later(&mut p, 20);
+            toned(&t, &format!("{now:.1}"), a, "now");
+            toned(&t, &format!("{smooth:.1}"), b, "smoothed");
+        }
+        // two fans of one name
+        let mut p = Page::new("two-fans", CFG, &[]);
+        board(&mut p, 50.0, 50.0, &[("Fan A", 95.0, 1900.0, "software", 94.0), ("Fan A", 40.0, 800.0, "software", 91.0)]);
+        for main in [Main::Details, Main::Overview] {
+            p.app.show.main = main;
+            let t = later(&mut p, 20);
+            toned(&t, "95%", orange, "the first fan");
+            toned(&t, "40%", None, "the second fan");
+            if main == Main::Details {
+                toned(&t, "1900", orange, "the first fan");
+                toned(&t, "800", None, "the second fan");
+                toned(&t, "curve ", None, "a label");
+                toned(&t, "91%", orange, "what the second curve asks for");
+            }
+        }
+        // a laptop: the reading and the average
+        for (now, avg, a, b) in [(82.0, 72.0, red, orange), (72.0, 82.0, orange, red), (67.0, 61.0, orange, None), (61.0, 67.0, None, orange)] {
+            let mut p = lap("two-lap", "Balanced", r#","rpm":2800,"setRpm":2800"#, r#","rpm":2790,"curve":2800,"why":"""#);
+            let f = p.app.cfg.with_file_name("fan-auto.json");
+            std::fs::write(&f, std::fs::read_to_string(&f).unwrap().replace(r#""cpu":65,"avg":65"#, &format!(r#""cpu":{now},"avg":{avg}"#))).unwrap();
+            p.app.live = Live::read(&p.app.cfg);
+            p.app.remember();
+            let t = later(&mut p, 20);
+            toned(&t, &format!("{now:.1}"), a, "the reading");
+            // the chart and the sentence under it
+            assert!(t.iter().filter(|t| t.0.contains(&format!("{avg:.1}"))).count() >= 2);
+            toned(&t, &format!("{avg:.1}"), b, "the average");
+        }
+    }
+    #[test]
+    fn only_a_fan_this_app_drives_is_red_for_standing() {
+        let l = Look::new(true);
+        for (mode, pct, red) in [("software", 35.0, true), ("software", 0.0, false), ("dry-run", 35.0, false), ("monitor", 35.0, false), ("default", 35.0, false), ("off", 35.0, false), ("read-only", 35.0, false)] {
+            let mut p = Page::new("stands", HDR, &[]);
+            board(&mut p, 45.0, 45.0, &[("System Fan #1", pct, 0.0, mode, if pct > 0.0 { 60.0 } else { 0.0 })]);
+            let all = |p: &mut Page, n: usize, want: Option<Color32>| {
+                for (main, drawer, open) in [(Main::Details, None, false), (Main::Overview, None, false), (Main::Overview, Some(scene::Hit::Fan(0)), false), (Main::Details, None, true)] {
+                    (p.app.show.main, p.app.show.drawer, p.app.open, p.app.tab) = (main, drawer, open, Tab::Fans);
+                    let t = later(p, n);
+                    // All details has no chart of a fan the board keeps
+                    let chart = open || main == Main::Overview || !["off", "read-only"].contains(&mode);
+                    toned(&t, if chart { "0 rpm" } else { "0" }, want, &format!("{mode} {pct} {main:?} {drawer:?} {open}"));
+                    toned(&t, &format!("{pct}%"), want, &format!("{mode} {pct} {main:?} {drawer:?} {open}"));
+                }
+            };
+            // it may still be starting
+            all(&mut p, 2, None);
+            all(&mut p, 12, red.then_some(l.hot));
+            // it turns
+            board(&mut p, 45.0, 45.0, &[("System Fan #1", pct, 600.0, mode, pct)]);
+            (p.app.show.main, p.app.show.drawer, p.app.open) = (Main::Details, None, false);
+            toned(&later(&mut p, 3), "600", None, mode);
+            // and a new start has its time again
+            board(&mut p, 45.0, 45.0, &[("System Fan #1", pct, 0.0, mode, if pct > 0.0 { 60.0 } else { 0.0 })]);
+            toned(&later(&mut p, 3), &format!("{pct}%"), None, mode);
+        }
+        let auto = |mode: &str, more: &str| format!(r#"{{"at":"{}","fans":[{{"name":"fan","mode":"{mode}"{more}}}],"now":{{"cpu":60,"avg":60,"rpm":0,"curve":3000,"measured":true}}}}"#, win::now().iso());
+        for (mode, more, red) in [("razer", r#","setRpm":3000"#, true), ("thinkpad", r#","level":3"#, true), ("thinkpad", r#","level":0"#, false), ("none", "", false), ("sim", "", false)] {
+            let mut p = Page::new("stands-lap", CFG, &[("fan-auto.json", &auto(mode, more))]);
+            assert!(!p.has("Stands"), "{mode}: it may still be starting");
+            let t = later(&mut p, 75);
+            // the temperature scale of the chart is red by itself
+            let red_read = |t: &&(String, Color32)| t.1 == l.hot && !["80", "90", "100"].contains(&t.0.as_str());
+            let of: Vec<_> = t.iter().filter(red_read).collect();
+            assert_eq!(of.iter().any(|t| t.0 == "0"), red, "{mode}{more}: {of:?}");
+            assert_eq!(of.iter().any(|t| t.0 == "Stands"), red, "{mode}{more}: {of:?}");
+            assert_eq!(!of.is_empty(), red, "{mode}{more}: {of:?}");
+            // fan control is off: what stood last is no fault
+            std::fs::write(p.app.cfg.with_file_name("fan-curve.log"), "2026-01-05 08:00:03 exit: fan back to auto\n").unwrap();
+            p.app.live = Live::read(&p.app.cfg);
+            p.app.glance.set(Some(Reading { cpu: Some(45.0), rpm: Some(0.0), level: None, note: String::new() }));
+            p.app.remember();
+            let t = later(&mut p, 75);
+            let of: Vec<_> = t.iter().filter(red_read).collect();
+            assert!(of.is_empty(), "{mode}{more}, control off: {of:?}");
+        }
+    }
+    #[test]
+    fn near_full_is_the_same_on_every_number_of_a_laptop() {
+        let l = Look::new(true);
+        // 4480 of 5000 is 89.6%, shown as 90%; then down to 88%, where the colour holds, and 87%
+        let mut p = lap("full-lap", "Balanced", r#","rpm":4480,"setRpm":4480"#, r#","rpm":4480,"curve":4470,"why":"""#);
+        for (main, drawer) in [(Main::Details, None), (Main::Overview, Some(scene::Hit::Fan(0)))] {
+            for (rpm, curve, want) in [(4480, 4478, Some(l.warm)), (4400, 4390, Some(l.warm)), (4340, 4330, None), (4400, 4390, None)] {
+                let f = |fans: String, now: String| format!(r#"{{"at":"{}","profile":"Balanced","fans":[{{"name":"fan","mode":"razer"{fans}}}],"now":{{"cpu":55,"avg":55,"measured":true{now}}}}}"#, win::now().iso());
+                std::fs::write(p.app.cfg.with_file_name("fan-auto.json"), f(format!(r#","rpm":{rpm},"setRpm":{rpm}"#), format!(r#","rpm":{rpm},"curve":{curve},"why":"""#))).unwrap();
+                p.app.live = Live::read(&p.app.cfg);
+                p.app.remember();
+                (p.app.show.main, p.app.show.drawer) = (main, drawer);
+                let t = later(&mut p, 3);
+                toned(&t, &rpm.to_string(), want, &format!("{main:?} {rpm}"));
+                if drawer.is_some() {
+                    toned(&t, &curve.to_string(), want, &format!("{main:?} curve {curve}"));
+                }
+            }
+        }
+    }
+    #[test]
+    fn too_hot_and_the_number_beside_it_are_red_together() {
+        let mut p = Page::new("word", CFG, &[]);
+        p.app.show.main = Main::Overview;
+        (p.w, p.h) = (1180.0, 820.0);
+        let mut seen = [0; 2];
+        for t in (130..=180).chain((130..180).rev()).map(|t| t as f64 / 2.0) {
+            board(&mut p, t, t, &[("Fan A", 50.0, 900.0, "software", 50.0)]);
+            // the reading goes up by less than a word of its own would need
+            p.app.show.hist = Default::default();
+            let w = later(&mut p, 2);
+            let hot = w.iter().any(|t| t.0 == "Too hot");
+            let red = w.iter().filter(|x| x.0 == format!("{}°", net::rint(t))).any(|t| t.1 == scene::INKS[3]);
+            assert_eq!(hot, red, "{t}: {w:?}");
+            seen[hot as usize] += 1;
+        }
+        assert!(seen[0] > 10 && seen[1] > 10, "{seen:?}");
+    }
+    #[test]
+    fn every_colour_of_a_reading_can_be_read_on_its_ground() {
+        let light = |c: Color32| {
+            let f = |v: u8| {
+                let v = v as f64 / 255.0;
+                if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+            };
+            0.2126 * f(c.r()) + 0.7152 * f(c.g()) + 0.0722 * f(c.b())
+        };
+        let ratio = |a, b| (light(a).max(light(b)) + 0.05) / (light(a).min(light(b)) + 0.05);
+        for l in [Look::new(true), Look::new(false), Look::night()] {
+            for c in l.inks() {
+                for g in [l.page, l.panel, l.card] {
+                    assert!(ratio(c, g) >= 4.5, "{c:?} on {g:?}");
+                }
+            }
+        }
+        let row = crate::app::looks::ROW_FULL.map(|v| v as u8);
+        // grey is a reading nobody has: its row is unlit, so it never stands on the blue
+        for (i, c) in scene::INKS.into_iter().enumerate() {
+            for g in [scene::PAGE, hex(0x3A270B), Color32::from_rgb(row[0], row[1], row[2])].into_iter().take(if i == 0 { 2 } else { 3 }) {
+                assert!(ratio(c, g) >= 4.5, "{c:?} on {g:?}");
+            }
+        }
     }
     #[test]
     fn colour_limits_are_yours_and_the_fan_task_goes_on() {
@@ -4588,7 +5148,7 @@ mod tests {
         drop(p);
         // one nobody tried: its speed, and one plain line about what to do
         let p = page("none (this Razer laptop (USB id 0270) is new to this app: its fan speed is shown, no fan is set. To let it)", "none", r#","measured":true"#);
-        assert!(p.has("Fan 2900 rpm, Low") && p.has("This Razer laptop (USB id 0270) is new") && !p.has("not on the curve"), "{:?}", p.nodes.iter().map(|n| &n.0).collect::<Vec<_>>());
+        assert!(p.has("Fan 2900 rpm, Low, 58% of max") && p.has("This Razer laptop (USB id 0270) is new") && !p.has("not on the curve"), "{:?}", p.nodes.iter().map(|n| &n.0).collect::<Vec<_>>());
     }
     #[test]
     fn a_line_too_long_for_its_card_says_less() {
@@ -5049,7 +5609,8 @@ mod tests {
                 p.app.live = Live::read(&p.app.cfg);
                 p.app.show.clock = Some(5000.0);
                 p.frame(vec![]);
-                p.app.show.clock = Some(5000.1);
+                // past the fade of the percent, which is near full now
+                p.app.show.clock = Some(5001.0);
                 p.frame(vec![]);
                 assert!(p.has("Fan, 90%, 4500 rpm set, not read") && !p.app.moves());
             }

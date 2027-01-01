@@ -9,7 +9,7 @@ The code reads every token below from one place: `MainWindow.Tokens` in `app/Mai
 |---|---|---|
 | color.accent | Windows accent (Fluent `AccentFillColorDefaultBrush`), on the primary action only | C-1, C-2, C-6 |
 | color.neutral | Fluent theme brushes (`SubtleFillColorSecondaryBrush`, `SubtleFillColorTertiaryBrush`, `TextFillColorSecondaryBrush`) | C-4, C-7, P-1 |
-| color.band.cool dark / light | blue #60CDFF / text #005A9E, graphic #0078D4 (owner: Cool blue) | C-8, C-10 |
+| color.band.cool dark / light | blue #60CDFF / text #005A9E, graphic #0078D4 (owner: Cool blue; the Rust app writes a normal reading in the text colour, see Fans) | C-8, C-10 |
 | color.band.warm dark / light | orange #FFA44F / text #A04000, graphic #CA5D00 (owner: Warm orange) | C-8, C-10 |
 | color.band.hot dark / light | red #FF7B72 / text #A82317, graphic #C42B1C (owner: Hot red) | C-8, C-10, C-20 |
 | color.band.tint dark / light | the band colour (light: its graphic tone) at alpha 31 / 20 (of 255) as the stat card fill, plus a 1px band edge; every text on it stays 4.5:1 or more, the dial arc and edge 3:1 or more | C-8, C-10 |
@@ -30,7 +30,7 @@ The code reads every token below from one place: `MainWindow.Tokens` in `app/Mai
 | dash.min | 560px (the dashboard width kept beside a pushed panel; less = the panel overlays) | Z-22, G-3 |
 | color.panel dark / light | #2B2B2B / #FBFBFB (the panel fill, one layer above color.page) | C-4, A-8 |
 | dial.stat / dial.stroke | 72px / 6px (CP-31 arc gauges, one size for all five stat cards, Room included; room dial 10 to 40 °C; CPU power dial 0 to 150 W) | CP-31 |
-| power.band | CPU power card bands: Light (cool) under 45 W, Busy (warm) 45 to 100 W, Heavy (hot) 100 W or more, colour plus the word (`Tokens.PowerWarmW`, `PowerHotW`, `DialPowerMaxW`) | C-10 |
+| power.band | CPU power card bands: Light (cool) under 45 W, Busy (warm) 45 to 100 W, Heavy (hot) 100 W or more, colour plus the word (`Tokens.PowerWarmW`, `PowerHotW`, `DialPowerMaxW`); the Rust app keeps the word and the number white | C-10 |
 | card.min | 140px (the narrowest stat card; the even grid below picks the column count from it) | G-1 |
 | glyph.add / glyph.remove / glyph.delete | Segoe Fluent Icons U+E710 / U+E738 / U+E74D at text.icon (curve table steppers + and -, and the trash button), one family, size and baseline | G-4, I-1 |
 | glyph.settings / glyph.back | Segoe Fluent Icons U+E713 / U+E72B at text.icon (the Settings button, the Back button) | G-4 |
@@ -72,7 +72,7 @@ This replaces, for the Rust app (rust/src/app/gui.rs) only, every rule below on 
   each other below 400 px. A number box is minus, value with its unit, plus. A choice of on or off is a switch.
 - One bar at the bottom holds the only Save and Revert, for every page at once; it says what is wrong or "Not saved yet",
   and is gone when nothing waits. Save is the one accent button (C-2).
-- Temperature colours: cool, warm from 60, hot from 75 °C, moved in General (`tempWarmC`, `tempHotC` in fan-curve.json);
+- Temperature colours: white, orange from 60, red from 75 °C (for what has no limit of its own, and the curve chart), moved in General (`tempWarmC`, `tempHotC` in fan-curve.json);
   the fan task never reads them, so saving them restarts nothing. Power parts, GPU memory and hot spot keep their own limits.
 
 ## The Rust window: the Overview and its themes (owner 2026-12-31: "Build all and let me select tbeme on app")
@@ -82,7 +82,8 @@ The first page of the Rust app. The dashboard of the sections below is its page 
   what it reaches scrolls into sight.
 - Tokens, dark (the Overview is dark in every Windows theme): page #030508, panel and card #0D1217, control #1A222D, edge
   #5F6B75, text #EEF0F2, second text #A7B0B9 (#C3CCD4 on the other pages), blue #6DB8F2 on the switch only, amber #F5BB55 only
-  for what lies over a limit, the CPU's or the GPU's own. The picked profile is light (#DFE4E8) with dark words. This replaces the greys #202020 to
+  for the shapes of what lies over a limit, the CPU's or the GPU's own; numbers and words take the colour of a reading (see
+  Fans). The picked profile is light (#DFE4E8) with dark words. This replaces the greys #202020 to
   #373737 of the Rust app; the 1.x app keeps them.
 - Themes, in this order: Push (default), Streams, Slabs, Heat against air (its own warm colours), Orbit, Threads. One layer of
   readings and motion (`scene.rs`), one painter each (`looks.rs`). A fan is one row of a list with the name the app has, 1 to
@@ -152,10 +153,8 @@ table: in the column header), never beside the box, so every row stays 40px and 
   installed, with the toggle disabled). No pill and no state sentence (owner steer 2026-12-10; SLEEK-PLAYBOOK SL-1, SL-5).
   Every other control is in the panel.
 - Rust app (owner 2026-12-25): a stat card 272px wide or more has its words at the right of the dial and is 92px high;
-  a narrower one keeps them below. A speed (axis label, rpm of the chart, laptop fan gauge) has the band of the lowest
-  temperature at which the curve asks for it; words Low, Mid, High, Max fan.
-  The curve is the one the chart draws (the file's own, without a profile's shift or a learned trim), so gauge and chart
-  always agree; a curve that asks for the max speed while cool shows "Max fan" in the cool colour.
+  a narrower one keeps them below. A speed (laptop fan gauge, rpm of the chart) is coloured as a reading (see Fans): words
+  High, Max fan, Stands.
 - Rust app, widths (`WIDE`, `PAIR` in `rust/src/app/gui.rs`): a stat card of 212 or more has its words beside the dial, a
   narrower one below it and without "Keep under" (the Profile card has that number); a line that does not fit uses fewer
   words (`shorter`); a shorter last row of cards fills the width. No text of the dashboard is cut (unit test): a column of the Temperatures card is as wide as the longest sensor name, the line
@@ -202,17 +201,25 @@ Owner 2026-12-11: see every fan and pump speed, set each header. Two dashboard c
   script set (text.dense, tabular) over fans.bar; a header the script does not drive says "Board control" in secondary
   text with no bar (status = text, never colour alone, C-20). The Rust app draws each row's speed as an arc gauge
   instead (owner 2026-12-25; dial.stat, CP-31): the arc is the percent set, the rpm is inside it, the percent sits in
-  the gap under it ("Board" when the script does not drive the header); arc, rpm and percent take the band colour of the temperature the fan follows (owner 2026-12-25; the word
-  "cool", "warm" or "hot" stands in the row, C-20), a pump and a fan without a known band stay neutral. Empty headers are one secondary line under the rows. A
+  the gap under it ("Board" when the script does not drive the header); arc, rpm and percent take the fan's colour, the
+  temperature the fan follows its own with the word "cool", "warm" or "hot" (C-20). Empty headers are one secondary line under the rows. A
   status older than 30 s adds one line above the rows: "Last status at HH:mm:ss: the fan task is not running, these
   numbers are old." (announced politely, L-8). No accent anywhere on the card (C-2: Save keeps the one accent).
-- Every temperature in the Rust app has its band colour (owner 2026-12-25: "every number related to temperature to have
-  colors, everywhere"): numbers in texts, tooltips and boxes, the x ticks, the "now" label, the points and the line of a
-  curve chart (cut at the band limits; it was the accent). A difference (hysteresis, shift, rise, "+ 4.0 °C") has none.
-  The value stands beside each colour, so colour is never alone (C-20). Bands (owner 2026-12-25): cool under 60 °C,
-  warm 60 to 75, hot from 75, for every sensor and in Paceline too; room: normal to 30 °C, warm over it; parts made to run
-  hotter: VRM and VSoC MOS 70 / 90, GPU memory junction and hot spot 80 / 95. A fan of two sources takes the limits of the one that
-  is hotter now, so one reading never has two colours.
+- One colour rule for every reading of the Rust app, page and all themes (owner 2027-01-01: "same. color coding all
+  temperatures and readings, i thought we agreed on that", and "just the numbers though? dont color code texts unless
+  it's value such as calm busy full hot etc?"; `rust/src/app/tone.rs`). Only a number with its unit and a word that is
+  itself the value (Calm, Too hot, warm, hot) take the colour; names, labels, commas and "cool" under a number stay plain. White = normal, orange = high, red =
+  too much, grey = no reading or an old one. CPU, and a GPU or board with a target of its own: orange from 5 under it, red
+  from 3 over it, where the state word says "Too hot" (the word goes by the colour of the number), or at the safety temperature (`hardCeilingC`, `hardGpuCeilingC`). Other sensors: the Temperature
+  colours (60 / 75), VRM and VSoC MOS 70 / 90, GPU memory and hot spot 80 / 95. Room: 30 / 35. Fan: orange from 90% of
+  full, red when this app drives it now (no dry run, no "only watched", not off), asks for more than 0 and it stands
+  longer than a start takes (10 s, a laptop 60 s): `should_turn` in gui.rs, asked by every place. Each place and value has
+  its own colour memory, the same value the same colour everywhere. Pump: red when it stands or the cooling check finds it slower than it was. CPU
+  power and clock: white, as no limit of either is read. State word: white when calm, orange a little over, red "Too hot",
+  grey when not known; the sentence under it stays plain. The number as shown decides; a colour holds until 1 °C (2%,
+  0.5 °C room) under its border and fades in 0.3 s (at once with "Animation effects" off). Words stay beside the colours
+  (C-20), 4.5:1 on their ground (unit test). The tray draws no reading. The curve chart's temperature scale, line and
+  points and the settings boxes keep the colour of the Temperature colours, with no blue.
 - Temperatures card: every temp the script reads (temps.cell): CPU and GPU first (labelled "fan source"), then board,
   then every board, CPU and GPU sensor by its usual name (TempNames: VRM MOS, VSoC MOS, PCH, PCIe x16, ...; never a
   raw key); the tooltip names the source key a header can use.

@@ -11,6 +11,7 @@ pub mod scene;
 pub mod state;
 pub mod store;
 pub mod sys;
+pub mod tone;
 pub mod tray;
 pub mod visible;
 

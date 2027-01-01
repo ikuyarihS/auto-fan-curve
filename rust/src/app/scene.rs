@@ -101,6 +101,11 @@ struct Word {
     mesh: Arc<Mesh>,
     /// for a place between two pixels: each letter with the clear edge around it
     edged: OnceCell<Arc<Mesh>>,
+    /// for each letter the first of its corners in `mesh`
+    starts: Vec<usize>,
+    /// the same with parts in colours of their own, by (first corner, corner after the last, colour) and between two pixels.
+    /// It stays one text
+    coloured: RefCell<HashMap<(Vec<(usize, usize, Color32)>, bool), Arc<Mesh>>>,
 }
 #[derive(Default)]
 struct Words {
@@ -119,6 +124,8 @@ pub fn new_letters() -> bool {
 thread_local! {
     /// the texts that were cut
     pub static CUT: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(vec![]) };
+    /// the texts the pictures wrote, with their colours
+    pub static SAID: std::cell::RefCell<Vec<(String, Color32)>> = const { std::cell::RefCell::new(vec![]) };
 }
 /// the name a fan's past is kept under: `n` others of this name come before it
 pub fn fan_key(name: &str, n: usize) -> String {
@@ -160,11 +167,36 @@ pub struct Shot {
     pub hot: f64,
     /// the highest temperature of the last 8 minutes, for the scale of the pictures of the past
     pub top: f64,
+    pub ink: Inks,
 }
-impl Shot {
-    pub fn band(&self, t: f64) -> &'static str {
-        if t >= self.hot { "hot" } else if t < self.warm { "cool" } else { "warm" }
+/// the colours of the readings as they are now (`tone.rs`), and the word that says the same as a temperature's
+#[derive(Clone, Debug)]
+pub struct Inks {
+    pub cpu: Color32,
+    pub gpu: Color32,
+    pub watt: Color32,
+    /// the highest of the last 8 minutes
+    pub peak: Color32,
+    pub cpu_word: &'static str,
+    pub gpu_word: &'static str,
+    /// where the CPU's colour turns orange and red
+    pub cpu_at: (f64, f64),
+    /// for each fan: its large number, and its rpm
+    pub fans: Vec<[Color32; 2]>,
+}
+impl Default for Inks {
+    fn default() -> Inks {
+        Inks { cpu: Color32::WHITE, gpu: Color32::WHITE, watt: Color32::WHITE, peak: Color32::WHITE, cpu_word: "cool", gpu_word: "cool", cpu_at: (60.0, 75.0), fans: vec![] }
     }
+}
+impl Inks {
+    pub fn fan(&self, i: usize) -> [Color32; 2] {
+        self.fans.get(i).copied().unwrap_or([Color32::WHITE; 2])
+    }
+}
+/// [not known, normal, high, too much] on the dark pictures
+pub const INKS: [Color32; 4] = [DIM, Color32::WHITE, hex(0xFFA44F), hex(0xFF7B72)];
+impl Shot {
     pub fn cpu_over(&self) -> bool {
         self.cpu.is_some_and(|t| net::rint(t) > self.limit)
     }
@@ -523,6 +555,8 @@ pub struct Canvas<'a> {
     /// width kept free in the lower right corner (Place::Corner), and how much more height than usual it needs
     pub side: Vec2,
     pub hits: Vec<(Hit, Rect)>,
+    /// the values of the words written now, see `lit`
+    lit: Vec<(String, Color32)>,
 }
 #[derive(Clone, Copy, PartialEq)]
 pub enum Al {
@@ -542,7 +576,7 @@ impl<'a> Canvas<'a> {
                 w.of = Some(of);
             }
         });
-        Canvas { list, ctx, at: r.min, k, ppp, clip, tex, w, h: r.height() / k, mini, side: Vec2::ZERO, hits: vec![] }
+        Canvas { list, ctx, at: r.min, k, ppp, clip, tex, w, h: r.height() / k, mini, side: Vec2::ZERO, hits: vec![], lit: vec![] }
     }
     fn px(&self, p: P) -> [f32; 2] {
         [(self.at.x + p.0 * self.k) * self.ppp, (self.at.y + p.1 * self.k) * self.ppp]
@@ -704,6 +738,7 @@ impl<'a> Canvas<'a> {
         let (g, zero) = self.ctx.fonts_mut(|v| (v.layout_no_wrap(t.to_string(), f.clone(), Color32::WHITE), v.glyph_width(&f, '0')));
         let mut m = Mesh::with_texture(TextureId::default());
         let mut wide = 0.0f32;
+        let mut starts = vec![];
         for r in &g.rows {
             let (n, by): (u32, Vec2) = (m.vertices.len() as u32, r.pos.to_vec2());
             m.indices.extend(r.visuals.mesh.indices.iter().map(|i| i + n));
@@ -712,6 +747,7 @@ impl<'a> Canvas<'a> {
             // width with its value
             let mut to = 0.0;
             for (i, q) in r.glyphs.iter().enumerate() {
+                starts.push((n + q.first_vertex) as usize);
                 let own = r.glyphs.get(i + 1).map_or(r.size.x, |n| n.pos.x) - q.pos.x;
                 let (step, x) = if q.chr.is_ascii_digit() || q.chr == '\u{2007}' { (zero, to + (zero - q.advance_width) / 2.0) } else { (own, to) };
                 if !q.uv_rect.is_nothing() {
@@ -724,7 +760,7 @@ impl<'a> Canvas<'a> {
             wide = wide.max(to);
         }
         let foot = g.rows.first().and_then(|r| Some(r.pos.y + r.glyphs.first()?.pos.y));
-        let w = Rc::new(Word { t: t.into(), size: size as u32, bold, w: wide, foot, mesh: Arc::new(m), edged: OnceCell::new() });
+        let w = Rc::new(Word { t: t.into(), size: size as u32, bold, w: wide, foot, mesh: Arc::new(m), edged: OnceCell::new(), starts, coloured: Default::default() });
         WORDS.with(|q| q.borrow_mut().all.insert(id, w.clone()));
         w
     }
@@ -743,6 +779,10 @@ impl<'a> Canvas<'a> {
         if self.mini || t.is_empty() {
             return 0.0;
         }
+        let values: Vec<(&str, Color32)> = self.lit.iter().map(|(s, c)| (s.as_str(), *c)).collect();
+        let parts = if values.is_empty() { vec![(0..t.len(), c)] } else { crate::app::tone::parts(t, c, &values) };
+        #[cfg(test)]
+        SAID.with(|s| s.borrow_mut().extend(parts.iter().map(|p| (t[p.0.clone()].to_string(), p.1))));
         let q = self.word(t, size, bold);
         let Some(foot) = q.foot.filter(|_| c.a() > 0) else { return q.w };
         let x = match al {
@@ -771,8 +811,30 @@ impl<'a> Canvas<'a> {
                 Arc::new(m)
             })
         };
-        self.list.mesh(m.clone(), self.ppp, by, c, self.clip);
+        if parts.len() == 1 {
+            self.list.mesh(m.clone(), self.ppp, by, parts[0].1, self.clip);
+            return q.w;
+        }
+        let corner = |byte: usize| q.starts.get(t[..byte].chars().count()).copied().unwrap_or(m.vertices.len());
+        let key: Vec<_> = parts.into_iter().map(|(r, c)| (corner(r.start), corner(r.end), c)).collect();
+        let one = q.coloured.borrow_mut().entry((key, !Arc::ptr_eq(m, &q.mesh))).or_insert_with_key(|k| {
+            let mut x = Mesh::clone(m);
+            // the letters are white: their corners take the colour, and the whole is drawn as it is
+            for (a, b, c) in &k.0 {
+                x.vertices[*a..*b].iter_mut().for_each(|v| v.color = *c);
+            }
+            Arc::new(x)
+        }).clone();
+        self.list.mesh(one, self.ppp, by, Color32::WHITE, self.clip);
         q.w
+    }
+    /// what is written inside has these values in their colours, see `tone::parts`; a value that says nothing (white, grey)
+    /// is as plain as the words around it
+    pub fn lit<R>(&mut self, values: &[(&str, Color32)], f: impl FnOnce(&mut Canvas) -> R) -> R {
+        self.lit = values.iter().filter(|v| v.1 != Color32::WHITE && v.1 != DIM).map(|v| (v.0.to_string(), v.1)).collect();
+        let r = f(self);
+        self.lit.clear();
+        r
     }
     /// a small text that rides on something: its middle is at (x, y), between the pixels
     pub fn text_free(&mut self, t: &str, x: f32, y: f32, size: f32, c: Color32) {
@@ -922,7 +984,7 @@ pub fn now() -> T {
 mod tests {
     use super::*;
     fn shot(cpu: f64, rpm: Option<f64>) -> Shot {
-        Shot { cpu: Some(cpu), gpu: Some(40.0), limit: 70.0, gpu_limit: Some(80.0), watt: Some(50.0), live: true, warm: 60.0, hot: 75.0, top: cpu, fans: vec![Fan { name: "Fan".into(), pct: Some(40.0), rpm, ..Default::default() }] }
+        Shot { cpu: Some(cpu), gpu: Some(40.0), limit: 70.0, gpu_limit: Some(80.0), watt: Some(50.0), live: true, warm: 60.0, hot: 75.0, top: cpu, ink: Default::default(), fans: vec![Fan { name: "Fan".into(), pct: Some(40.0), rpm, ..Default::default() }] }
     }
     #[test]
     fn pictures_are_asked_for_only_while_something_moves() {

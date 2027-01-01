@@ -3,6 +3,8 @@
 - Two programs of 2.1 and 7.7 MB; no .NET, no browser engine, no graphics driver. About 10 MB of private memory for all three processes with the window closed.
 - If the control loop crashes or hangs, a watcher hands the fans back to the board and starts it again. Helper programs end with it.
 
+**New in 2.5.3: readings are coloured by how they stand.** Only a number with its unit and a word that is the value (such as "Calm", "Too hot" or "warm") take a colour; names and labels stay plain. White is fine, orange is high (a temperature near or over your limit, a warm room, a fan at 90% or more), red is too much (3 °C or more over your limit or at the safety temperature, a fan that this app drives and that does not start, a pump that stands or is slower than it was), grey is not known. CPU power and clock stay white: high is not bad in itself.
+
 **Fixed in 2.5.2: a window opened from the tray no longer says "Fan control off" while the fan task runs.** It asked Windows only 3 seconds after opening and showed "off" until then, and the switch could not be pressed. Now it asks as it opens, and "not known yet" is never shown as off.
 
 **Fixed in 2.5.1: a PC with the same name as its user can update itself.** "Update now" ended there with "nothing was changed: Windows did not take the task that looks after an update", because Windows took the name of the user for the PC. 2.4.0 and 2.5.0 on such a PC cannot fetch this version: put it in by hand once. Exit the app, turn the fan task off, unpack the zip over the old files and start the app. Any other PC with 2.4.0 or newer updates itself as before.

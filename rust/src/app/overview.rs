@@ -3,6 +3,7 @@
 
 use crate::app::scene::{self, Hit, Place, Shot, View, AMBER, THEMES};
 use super::*;
+use crate::app::tone::{high_word, speed};
 use crate::app::picture::{clip_px, List};
 
 /// what stands in the window below the row of tabs
@@ -141,7 +142,9 @@ impl App {
         let (warm, hot) = self.form.limits();
         // only a limit somebody has set: nothing is over one that nobody knows of
         let gpu_limit = self.live.profiles.find(&self.live.active()).and_then(|e| e.body.get("gpuTargetC").num()).filter(|t| (40.0..=95.0).contains(t));
-        Shot { cpu, gpu, limit: self.target.as_ref().map_or(prof.cpu, |t| t.1), gpu_limit, watt: j.get("cpuPowerW").num().filter(|_| live), fans, live, warm, hot, top: self.show.hist.top().unwrap_or(0.0).max(cpu.unwrap_or(0.0)).max(gpu.unwrap_or(0.0)) }
+        let mut shot = Shot { cpu, gpu, limit: self.target.as_ref().map_or(prof.cpu, |t| t.1), gpu_limit, watt: j.get("cpuPowerW").num().filter(|_| live), fans, live, warm, hot, top: self.show.hist.top().unwrap_or(0.0).max(cpu.unwrap_or(0.0)).max(gpu.unwrap_or(0.0)), ink: Default::default() };
+        shot.ink = self.inks(&shot);
+        shot
     }
     /// the readings are new: the past takes them in
     pub fn remember(&mut self) {
@@ -177,6 +180,8 @@ impl App {
     /// everything that moves is on to this moment
     pub fn move_on(&mut self) {
         let now = self.clock();
+        self.tones.at(now, self.show.still);
+        self.show.shot.ink = self.inks(&self.show.shot);
         let s = &mut self.show;
         s.motion.step(&s.shot, now, s.still);
         s.hist.glide(&s.shot, &s.motion, now);
@@ -184,7 +189,7 @@ impl App {
     /// do the pictures move?
     pub fn moves(&self) -> bool {
         let s = &self.show;
-        !s.pics.is_empty() && s.motion.moves(&s.shot, s.still)
+        !s.pics.is_empty() && (s.motion.moves(&s.shot, s.still) || self.tones.fading())
     }
     pub fn compose(&self, ctx: &Context, i: usize) -> (List, Vec<(Hit, Rect)>) {
         self.compose_in(ctx, i, List::default())
@@ -207,22 +212,28 @@ impl App {
 
     // ---- words ----
     /// how it stands, in a word or two and one short line
-    fn say(&self) -> (String, String) {
+    fn say(&self) -> (String, String, Tone) {
         let s = &self.show.shot;
         if let Some(w) = self.live.auto.ceiling() {
-            return ("Full speed for safety".into(), format!("{w}."));
+            // a lost sensor alone is no heat
+            let tone = if self.live.auto.lost().is_empty() { Tone::Red } else { Tone::Orange };
+            return ("Full speed for safety".into(), format!("{w}."), tone);
         }
         if !s.live {
             let at = self.live.status.as_ref().map(|s| s.j.get("at").text()).or(Some(self.live.log.time.clone())).and_then(|t| t.get(11..16).map(String::from));
             let last = at.map_or("No readings yet.".into(), |t| format!("Last readings from {t}."));
-            return (match self.fans_on() { Some(true) => "No new readings", Some(false) => "Fan control is off", None => "Looking at the fans" }.into(), last);
+            return (match self.fans_on() { Some(true) => "No new readings", Some(false) => "Fan control is off", None => "Looking at the fans" }.into(), last, Tone::Grey);
         }
         // it speaks for the part that is furthest over its own limit; with none over for the CPU, as always
         let over = |t: Option<f64>, l: Option<f64>| t.zip(l).map(|(t, l)| (net::rint(t) - l) as i64);
         let (cpu, gpu) = (over(s.cpu, Some(s.limit)), over(s.gpu, s.gpu_limit));
-        let on_gpu = gpu.is_some_and(|g| g > 0 && g > cpu.unwrap_or(0));
-        let (Some(t), Some(o)) = (if on_gpu { (s.gpu, gpu) } else { (s.cpu, cpu) }) else { return ("No CPU reading".into(), "The fans follow what else is read.".into()) };
+        // "Too hot" and the number beside it are one and the same: the word goes by the number's own colour
+        let red = [s.ink.cpu_word, s.ink.gpu_word].map(|w| w == Tone::Red.word());
+        let on_gpu = gpu.is_some_and(|g| if red[1] != red[0] { red[1] } else { g > 0 && g > cpu.unwrap_or(0) });
+        let (Some(t), Some(o)) = (if on_gpu { (s.gpu, gpu) } else { (s.cpu, cpu) }) else { return ("No CPU reading".into(), "The fans follow what else is read.".into(), Tone::Grey) };
+        let too_hot = red[on_gpu as usize];
         let d = match o {
+            ..=0 if too_hot => format!("{} at its safety temperature.", if on_gpu { "GPU" } else { "CPU" }),
             1.. if on_gpu => format!("GPU {o} °C over its limit."),
             1.. => format!("{o} °C over your limit."),
             0 => "Right at your limit.".into(),
@@ -230,18 +241,20 @@ impl App {
         };
         let was = if on_gpu { self.show.hist.gpu(0.75) } else { self.show.hist.cpu(0.75) };
         let trend = was.map_or(0.0, |w| t - w);
-        if o >= 3 {
+        let over = self.tones.tone("state", Some(o as f64), crate::app::tone::OVER);
+        if too_hot {
             let full = s.fans.iter().all(|f| f.pct.is_some_and(|p| p >= 98.5));
             let more = s.fans.iter().any(|f| self.show.hist.fan(&f.key, 0.75).zip(f.pct).is_some_and(|(a, b)| b >= a + 2.0));
             if trend <= -3.0 {
-                return ("Cooling down".into(), d);
+                return ("Cooling down".into(), d, Tone::Orange);
             }
-            return ("Too hot".into(), format!("{d}{}", if full { " Fans are at full." } else if more { " Fans speed up." } else { "" }));
+            return ("Too hot".into(), format!("{d}{}", if full { " Fans are at full." } else if more { " Fans speed up." } else { "" }), Tone::Red);
         }
         // calm is only what is over no limit and hot nowhere
         let calm = o <= 0 && t < s.warm && s.gpu.is_none_or(|g| g < s.hot);
         let w = if trend >= 3.0 { "Getting warmer" } else if trend <= -3.0 { "Cooling down" } else if calm { "Calm" } else { "Holding steady" };
-        (w.into(), d)
+        let tone = if calm { Tone::White } else { over.min(Tone::Orange) };
+        (w.into(), d, tone)
     }
     /// does learning run, and for which fan (its place in the list, as two can have one name) it changed the most, by how many
     /// percent. Everything on the page that speaks of learning asks here
@@ -265,30 +278,32 @@ impl App {
         let n = self.live.status.as_ref().map_or(&self.live.auto.j, |s| &s.j).get("health").arr().len();
         (n, match n { 0 => "No warnings".into(), 1 => "1 warning".into(), n => format!("{n} warnings") })
     }
-    /// (value, what it is, more words) of what stands beside the picture
-    fn numbers(&self) -> Vec<(String, String, String)> {
+    /// (value, what it is, more words, colour) of what stands beside the picture
+    fn numbers(&self) -> Vec<(String, String, String, Color32)> {
         let s = &self.show.shot;
         let mut v = vec![];
         if s.gpu.is_none() && (0..16).any(|i| self.show.hist.gpu(i as f64 * 0.5).is_some()) {
-            v.push(("-".into(), "GPU, no reading".into(), String::new()));
+            v.push(("-".into(), "GPU, no reading".into(), String::new(), self.look.faint));
         }
         let (st, auto) = (self.live.status.as_ref(), &self.live.auto);
         let j = st.map_or(&auto.j, |s| &s.j);
         if let Some(w) = s.watt {
-            v.push((format!("{} W", net::rint(w)), "CPU power".into(), String::new()));
+            v.push((format!("{} W", net::rint(w)), "CPU power".into(), String::new(), s.ink.watt));
         }
         let fresh = st.map_or(auto.fresh, |s| s.fresh());
+        // a clock is never too high, and nothing says the CPU is held back
+        let plain = self.look.text;
         match (j.get("cpuMaxMHz").num().filter(|_| fresh), j.get("cpuMHz").num().filter(|_| fresh)) {
-            (Some(b), a) => v.push((format!("{} MHz", net::rint(b)), "Top core".into(), a.map(|a| format!("All cores on average: {} MHz. A sleeping core counts as almost 0.", net::rint(a))).unwrap_or_default())),
-            (None, Some(a)) => v.push((format!("{} MHz", net::rint(a)), "All cores".into(), String::new())),
+            (Some(b), a) => v.push((format!("{} MHz", net::rint(b)), "Top core".into(), a.map(|a| format!("All cores on average: {} MHz. A sleeping core counts as almost 0.", net::rint(a))).unwrap_or_default(), plain)),
+            (None, Some(a)) => v.push((format!("{} MHz", net::rint(a)), "All cores".into(), String::new(), plain)),
             _ => {}
         }
         if let Some((r, cap)) = &self.live.room {
-            v.push((t1(*r), "Room (est.)".into(), cap.clone()));
+            v.push((t1(*r), "Room (est.)".into(), cap.clone(), self.temp_ink("numbers room", "room", Some(*r), 1, self.look.inks()).1));
         }
-        for h in st.iter().flat_map(|s| s.j.get("headers").items()).filter(|h| h.get("role").text() == "pump").take(1) {
+        if let Some((row, h)) = self.pump() {
             let what = if h.get("mode").text() == "fixed" { "Pump, held" } else { "Pump, only read" };
-            v.push((h.get("rpm").num().map_or("-".into(), |r| format!("{} rpm", net::rint(r))), what.into(), h.get("name").text()));
+            v.push((h.get("rpm").num().map_or("-".into(), |r| format!("{} rpm", net::rint(r))), what.into(), h.get("name").text(), self.pump_ink("numbers", row, &h, self.look.inks())));
         }
         v
     }
@@ -466,6 +481,8 @@ impl App {
             p.rect_filled(*r, 8.0, if resp.hovered() { l.control } else { l.card });
             let q = Rect::from_min_max(r.min + vec2(12.0, 8.0), pos2(r.right() - 12.0, r.bottom() - 44.0));
             let mut warns = false;
+            // the value these words hold, and its colour
+            let (mut value, mut ink) = (String::new(), Color32::WHITE);
             let say = match i {
                 0 => {
                     let y = |t: f64| q.bottom() - ((t - 38.0) / 50.0).clamp(0.0, 1.0) as f32 * q.height();
@@ -479,8 +496,12 @@ impl App {
                         }
                     }
                     p.extend(Shape::dashed_line(&[pos2(q.left(), yl), pos2(q.right(), yl)], Stroke::new(1.0, l.text), 4.0, 4.0));
+                    ink = s.ink.peak;
                     match self.show.hist.peak() {
-                        Some((t, _)) => format!("highest {}°", net::rint(t)),
+                        Some((t, _)) => {
+                            value = format!("{}°", net::rint(t));
+                            format!("highest {value}")
+                        }
                         None => "no readings yet".into(),
                     }
                 }
@@ -496,7 +517,9 @@ impl App {
                         p.line_segment([pos2(x(t), q.bottom()), pos2(x(t), y(v))], Stroke::new(1.0, hex(0x5F6B75)));
                         p.circle_filled(pos2(x(t), y(v)), 4.5, Color32::WHITE);
                     }
-                    named(ui, &f.name, &format!(" {}", f.words().0), 12.0, r.width() - 24.0)
+                    ink = s.ink.fan(0)[0];
+                    value = f.words().0;
+                    named(ui, &f.name, &format!(" {value}"), 12.0, r.width() - 24.0)
                 }
                 2 => {
                     // one dot is one percent
@@ -525,19 +548,26 @@ impl App {
                         let Some(v) = v else { continue };
                         p.rect_filled(Rect::from_min_max(pos2(q.left() + k as f32 * w, q.bottom() - (v / 150.0).clamp(0.0, 1.0) as f32 * q.height()), pos2(q.left() + (k + 1) as f32 * w - 2.0, q.bottom())), 1.0, if k == 23 { l.text } else { hex(0x66727D) });
                     }
-                    s.watt.map_or("no reading".into(), |w| format!("{} W now", net::rint(w)))
+                    ink = s.ink.watt;
+                    value = s.watt.map_or(String::new(), |w| format!("{} W", net::rint(w)));
+                    if value.is_empty() { "no reading".into() } else { format!("{value} now") }
                 }
                 _ => {
                     let c = q.center();
                     p.circle_stroke(c, 12.0, Stroke::new(2.0, hex(0x66727D)));
                     p.line_segment([c - vec2(0.0, 7.0), c + vec2(0.0, 7.0)], Stroke::new(3.0, hex(0xC4CED7)));
-                    let pump = self.live.status.as_ref().and_then(|s| s.j.get("headers").items().into_iter().find(|h| h.get("role").text() == "pump").cloned());
-                    pump.map_or("none found".into(), |h| h.get("rpm").num().map_or("no reading".into(), |r| format!("{} rpm", net::rint(r))))
+                    let pump = self.pump();
+                    ink = pump.as_ref().map_or(Color32::WHITE, |(row, h)| self.pump_ink("dock", *row, h, self.look.inks()));
+                    let say: String = pump.map_or("none found".into(), |(_, h)| h.get("rpm").num().map_or("no reading".into(), |r| format!("{} rpm", net::rint(r))));
+                    value = speed(&say).to_string();
+                    say
                 }
             };
             let cut = |t: &str, f: FontId, c: Color32| words(ui, t, f, c, r.width() - 24.0, 1);
             p.galley(pos2(r.left() + 12.0, r.bottom() - 40.0), cut(NAMES[i], semi(14.0), l.text), l.text);
-            p.galley(pos2(r.left() + 12.0, r.bottom() - 22.0), cut(&say, FontId::proportional(12.0), if warns { AMBER } else { l.dim }), l.dim);
+            let mut j = LayoutJob::simple(say.clone(), FontId::proportional(12.0), if warns { AMBER } else { l.dim }, r.width() - 24.0);
+            j.wrap.max_rows = 1;
+            p.galley(pos2(r.left() + 12.0, r.bottom() - 22.0), ui.painter().layout_job(light(&l, j, &[(&value, ink)])), l.dim);
             focus_ring(ui, &resp, &l, *r, 8.0);
             resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, format!("{}: {say}", NAMES[i])));
             if resp.clicked() {
@@ -569,10 +599,11 @@ impl App {
         }
     }
     fn head(&self, ui: &mut Ui, r: Rect, size: f32) {
-        let (h, s) = self.say();
-        let a = words(ui, &h, semi(size), self.look.text, r.width(), 1);
+        let (h, s, tone) = self.say();
+        let ink = self.tones.set("head", tone, self.look.inks());
+        let a = words(ui, &h, semi(size), ink, r.width(), 1);
         let y = r.top() + a.size().y;
-        ui.painter().galley(r.min, a, self.look.text);
+        ui.painter().galley(r.min, a, ink);
         let b = words(ui, &s, FontId::proportional(if size > 26.0 { 16.0 } else { 14.0 }), hex(0xE4E8EB), r.width(), 2);
         ui.painter().galley(pos2(r.left(), y + 2.0), b, self.look.dim);
         ui.interact(r, ui.scope_id().with("head"), Sense::hover()).widget_info(|| WidgetInfo::labeled(Role::Label, true, format!("{h}. {s}")));
@@ -590,7 +621,7 @@ impl App {
                 Some(k) => pos2(r.left() + (i % k) as f32 * r.width() / k as f32, r.top() + (i / k) as f32 * 46.0),
             };
             x += widths[i] + 28.0;
-            ui.painter().text(p, Align2::LEFT_TOP, &n.0, semi(size), l.text);
+            ui.painter().text(p, Align2::LEFT_TOP, &n.0, semi(size), n.3);
             ui.painter().text(p + vec2(0.0, size + 5.0), Align2::LEFT_TOP, &n.1, FontId::proportional(13.0), hex(0xC3CCD4));
             let resp = ui.interact(Rect::from_min_size(p, vec2(widths[i], 42.0)), ui.scope_id().with(("number", i)), Sense::hover());
             resp.widget_info(|| WidgetInfo::labeled(Role::Label, true, format!("{} {}", n.1, n.0)));
@@ -648,8 +679,8 @@ impl App {
                 Hit::Temps => {
                     if once {
                         let s = &self.show.shot;
-                        let t = |n: &str, v: Option<f64>| v.map_or(format!("{n} no reading"), |v| format!("{n} {}, {}", t1(v), s.band(v)));
-                        let say = format!("{}{}, limit {} °C", t("CPU", s.cpu), s.gpu.map_or(String::new(), |g| format!(", {}", t("GPU", Some(g)))), net::rint(s.limit));
+                        let t = |n: &str, v: Option<f64>, word: &str| v.map_or(format!("{n} no reading"), |v| format!("{n} {}, {word}", t1(v)));
+                        let say = format!("{}{}, limit {} °C", t("CPU", s.cpu, s.ink.cpu_word), s.gpu.map_or(String::new(), |g| format!(", {}", t("GPU", Some(g), s.ink.gpu_word))), net::rint(s.limit));
                         resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, format!("Temperatures: {say}. Press for all of them")));
                         focus_ring(ui, &resp, &l, at, 6.0);
                     }
@@ -812,8 +843,14 @@ impl App {
 
     // ---- details of one thing ----
     fn fact(&self, ui: &mut Ui, name: &str, value: &str, c: Color32) {
+        self.fact_lit(ui, name, value, c, &[]);
+    }
+    /// a fact whose words are plain but for the values in them
+    fn fact_lit(&self, ui: &mut Ui, name: &str, value: &str, c: Color32, values: &[(&str, Color32)]) {
         let w = ui.available_width();
-        let v = words(ui, value, semi(14.0), c, w * 0.62, 3);
+        let mut j = LayoutJob::simple(value.into(), semi(14.0), c, w * 0.62);
+        j.wrap.max_rows = 3;
+        let v = ui.painter().layout_job(light(&self.look, j, values));
         let n = words(ui, name, FontId::proportional(14.0), self.look.dim, w - v.size().x - 12.0, 2);
         let (r, resp) = ui.allocate_exact_size(vec2(w, v.size().y.max(n.size().y) + 4.0), Sense::hover());
         ui.painter().galley(r.min, n, self.look.dim);
@@ -858,10 +895,14 @@ impl App {
             });
         });
     }
-    fn big_words(&self, ui: &mut Ui, a: &str, b: &str, c: Color32) {
+    fn big_words(&self, ui: &mut Ui, a: &str, b: &str, c: Color32, second: Color32) {
         ui.horizontal(|ui| {
             ui.label(RichText::new(a).font(semi(44.0)).color(c));
-            ui.add(Label::new(RichText::new(b).size(14.0).color(self.look.dim)).wrap());
+            // of the line beside it only a speed takes the second colour
+            let plain = if second == self.look.faint { second } else { self.look.dim };
+            let mut j = LayoutJob::default();
+            j.append(b, 0.0, TextFormat { font_id: FontId::proportional(14.0), color: plain, valign: Align::Center, ..Default::default() });
+            ui.add(Label::new(light(&self.look, j, &[(speed(b), second)])).wrap());
         });
     }
     fn sub_head(&self, ui: &mut Ui, t: &str) {
@@ -872,20 +913,22 @@ impl App {
         let l = self.look;
         let f = self.show.shot.fans[i].clone();
         let (a, b) = f.words();
-        self.big_words(ui, &a, &b, l.text);
+        let [ink, rpm_ink] = self.show.shot.ink.fan(i);
+        self.big_words(ui, &a, &b, ink, rpm_ink);
         let head = self.live.status.as_ref().and_then(|s| s.j.get("headers").items().get(f.row).copied().cloned());
         let yes = |t: f64, u: &str| format!("{}{u}", net::signed(net::rint(t)));
         match head {
             Some(h) => {
-                self.header_plot(ui, &h, None, None, false);
+                self.header_plot(ui, f.row, &h, None, None, false);
                 self.sub_head(ui, "Why this speed");
                 let src = Self::follows(&h);
                 let temp = h.get("sourceTemp").num();
-                let c = temp.map_or(l.text, |t| match self.hottest(&src, t) { Band::None => l.text, b => l.band(b) });
-                self.fact(ui, "Follows", &format!("{}{}", self.source_word(&h.get("source").items().iter().map(|s| s.text()).collect::<Vec<_>>()), temp.map_or(", no reading".into(), |t| format!(", {}", t1(t)))), c);
-                self.fact(ui, "Its curve asks for", &h.get("curvePct").num().map_or("not known".into(), |p| format!("{}%", net::rint(p))), l.text);
+                let c = self.temp_ink(&format!("facts {} follows", f.row), &self.hot_key(&src), temp, 1, l.inks()).1;
+                let say = format!("{}{}", self.source_word(&h.get("source").items().iter().map(|s| s.text()).collect::<Vec<_>>()), temp.map_or(", no reading".into(), |t| format!(", {}", t1(t))));
+                self.fact_lit(ui, "Follows", &say, if c == l.faint { c } else { l.text }, &[(&temp.map_or(String::new(), t1), c)]);
+                self.fact(ui, "Its curve asks for", &h.get("curvePct").num().map_or("not known".into(), |p| format!("{}%", net::rint(p))), self.ask_ink("facts", f.row, h.get("curvePct").num()));
                 self.fact(ui, "Learned on top", &if self.live.ctl.learning && self.live.profiles.learning { yes(f.learned, "%") } else { "off".into() }, l.text);
-                self.fact(ui, "Turns at", &f.rpm.map_or("no reading".into(), |r| format!("{} rpm", net::rint(r))), l.text);
+                self.fact(ui, "Turns at", &f.rpm.map_or("no reading".into(), |r| format!("{} rpm", net::rint(r))), rpm_ink);
                 self.fact(ui, "What it cools", &role_word(&h.get("role").text()), l.text);
                 let held = self.live.ctl.pins.iter().find(|p| p.0.eq_ignore_ascii_case(&f.name)).map(|p| format!("{}%", p.1));
                 self.fact(ui, "Held at one speed", held.as_deref().unwrap_or("no"), l.text);
@@ -900,8 +943,11 @@ impl App {
                 self.curve_card(ui);
                 self.sub_head(ui, "Why this speed");
                 let now = self.now()[2];
-                self.fact(ui, "Follows", &format!("hotter of CPU and GPU{}", now.map_or(", no reading".into(), |t| format!(", {}", t1(t)))), l.text);
-                self.fact(ui, "Its curve asks for", &self.lap_curve(now).map_or("not known".into(), |r| format!("{} rpm", net::rint(r))), l.text);
+                let follows = self.temp_ink("facts follows", &self.hot_key(&["cpu".into(), "gpu".into()]), now, 1, l.inks()).1;
+                let say = format!("hotter of CPU and GPU{}", now.map_or(", no reading".into(), |t| format!(", {}", t1(t))));
+                self.fact_lit(ui, "Follows", &say, if follows == l.faint { follows } else { l.text }, &[(&now.map_or(String::new(), t1), follows)]);
+                let max = self.was.num("maxRpm").max(1.0);
+                self.fact(ui, "Its curve asks for", &self.lap_curve(now).map_or("not known".into(), |r| format!("{} rpm", net::rint(r))), self.ask_ink("facts", 0, self.lap_curve(now).map(|r| r * 100.0 / max)));
                 self.fact(ui, "Learned on top", &if self.live.ctl.learning && self.live.profiles.learning { yes(self.lap_row().get("trimRpm").num().unwrap_or(0.0), " rpm") } else { "off".into() }, l.text);
                 self.fact(ui, "Held at one speed", &self.live.ctl.pin_rpm.map_or("no".into(), |r| format!("{r} rpm")), l.text);
                 if let Some(s) = self.step() {
@@ -913,25 +959,27 @@ impl App {
     fn temp_facts(&mut self, ui: &mut Ui) {
         let l = self.look;
         let s = self.show.shot.clone();
-        self.big_words(ui, &s.cpu.map_or("-".into(), |t| format!("{}°", net::rint(t))), &format!("CPU, your limit is {} °C", net::rint(s.limit)), if s.cpu_over() { AMBER } else { l.text });
+        self.big_words(ui, &s.cpu.map_or("-".into(), |t| format!("{}°", net::rint(t))), &format!("CPU, your limit is {} °C", net::rint(s.limit)), s.ink.cpu, l.dim);
         self.past_plot(ui);
         self.sub_head(ui, "All readings");
-        let one = |k: &str, t: f64| match self.reading_band(k, t) { Band::None => (t1(t), l.text), b => (format!("{}, {}", t1(t), format!("{b:?}").to_lowercase()), l.band(b)) };
+        let one = |ui: &mut Ui, i: usize, name: &str, k: &str, t: Option<f64>| {
+            let (tone, c) = self.temp_ink(&format!("facts temps {i}"), k, t, 1, l.inks());
+            let say = t.map_or("no reading".into(), |t| if tone == Tone::Grey { t1(t) } else { format!("{}, {}", t1(t), tone.word()) });
+            self.fact_lit(ui, name, &say, if tone == Tone::Grey { c } else { l.text }, &[(&t.map_or(String::new(), t1), c), (high_word(tone.word()), c)]);
+        };
         let ts: Vec<J> = self.live.status.as_ref().map(|s| s.j.get("temps").items().into_iter().cloned().collect()).unwrap_or_default();
         if ts.is_empty() {
-            for (n, k, t) in [("CPU", "cpu", s.cpu), ("GPU", "gpu", s.gpu)] {
-                let (v, c) = t.map_or(("no reading".into(), l.dim), |t| one(k, t));
-                self.fact(ui, n, &v, c);
+            for (i, (n, k, t)) in [("CPU", "cpu", s.cpu), ("GPU", "gpu", s.gpu)].into_iter().enumerate() {
+                one(ui, i, n, k, t);
             }
         }
-        for t in &ts {
+        for (i, t) in ts.iter().enumerate() {
             let k = t.get("key").text();
-            let (v, c) = t.get("value").num().map_or(("no reading".into(), l.dim), |v| one(&k, v));
-            self.fact(ui, &temp_name(&k, &t.get("name").text()), &v, c);
+            one(ui, i, &temp_name(&k, &t.get("name").text()), &k, t.get("value").num());
         }
         self.sub_head(ui, "PC");
-        for (v, n, _) in self.numbers() {
-            self.fact(ui, &n, &v, l.text);
+        for (v, n, _, c) in self.numbers() {
+            self.fact(ui, &n, &v, c);
         }
     }
     /// the CPU's last 8 minutes against the limit
@@ -961,7 +1009,16 @@ impl App {
         p.text(pos2(a.right(), r.bottom()), Align2::RIGHT_BOTTOM, "now", FontId::proportional(12.0), l.text);
         let say = h.peak().map_or("Last 8 minutes: no readings yet".into(), |p| format!("Last 8 minutes: highest {}, {}", t1(p.0), scene::ago_text(p.1)));
         resp.widget_info(|| WidgetInfo::labeled(Role::Label, true, &say));
-        ui.add(Label::new(self.dim(format!("{say}. Amber is over your limit."))).wrap());
+        // the peak has the colour of a CPU reading
+        let all = format!("{say}. Amber is over your limit.");
+        let c = self.peak_ink("facts peak", 1, l.inks());
+        let c = if c == l.text || c == l.faint { l.dim } else { c };
+        let f = FontId::proportional(13.0);
+        let j = match h.peak().map(|p| t1(p.0)).and_then(|v| all.split_once(&v).map(|(a, b)| (a.to_string(), v.clone(), b.to_string()))) {
+            Some((a, v, b)) => job(&[(&a, f.clone(), l.dim), (&v, f.clone(), c), (&b, f, l.dim)]),
+            None => self.dim(all),
+        };
+        ui.add(Label::new(j).wrap());
     }
 
     // ---- the themes ----

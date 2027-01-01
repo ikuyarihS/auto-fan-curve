@@ -2,12 +2,15 @@
 //! the readings, amber is only what lies over the limit, a fan is one row of a list and never a place in the PC.
 
 use super::scene::{ago_text, hex, mix, mix3, rgb, soft, Al, Canvas, Fan, Hit, Rgb, View, AMB, AMBER, DIM, MINUTES, P, PAGE, TEXT};
+use super::tone::{high_word, speed};
 use crate::net;
 use egui::Color32;
 use std::cell::Cell;
 use std::f32::consts::{PI, TAU};
 
 const SOFT: Color32 = hex(0xE4E8EB);
+/// the ground of a Push row at full speed: dark enough for orange and red words on it (4.5)
+pub const ROW_FULL: Rgb = [20.0, 58.0, 90.0];
 /// a fan whose speed nothing reads: grey in every theme, and it stands
 const GREY: Rgb = [84.0, 95.0, 106.0];
 fn degrees(t: f64) -> String {
@@ -16,16 +19,18 @@ fn degrees(t: f64) -> String {
 /// a temperature in large digits, its foot at y, and what it is of in the line below
 #[allow(clippy::too_many_arguments)]
 fn large(c: &mut Canvas, v: &View, gpu: bool, x: f32, y: f32, size: f32, sub: f32) {
-    let (t, name, over) = if gpu { (v.s.gpu, "GPU", v.s.gpu_over()) } else { (v.s.cpu, "CPU", v.s.cpu_over()) };
-    let say = t.map_or(format!("{name}, no reading"), |t| format!("{name}, {}", v.s.band(t)));
-    c.text(&t.map_or("-".into(), degrees), x, y, size, if over { AMBER } else { Color32::WHITE }, Al::Left, true);
-    c.text(&say, x + 4.0, y + size * 0.14 + sub, sub, SOFT, Al::Left, false);
+    let (t, name, ink, word) = if gpu { (v.s.gpu, "GPU", v.s.ink.gpu, v.s.ink.gpu_word) } else { (v.s.cpu, "CPU", v.s.ink.cpu, v.s.ink.cpu_word) };
+    let say = format!("{name}, {}", if t.is_some() { word } else { "no reading" });
+    c.text(&t.map_or("-".into(), degrees), x, y, size, ink, Al::Left, true);
+    c.lit(&[(high_word(word), ink)], |c| c.text(&say, x + 4.0, y + size * 0.14 + sub, sub, SOFT, Al::Left, false));
 }
 /// how wide the column of the large temperatures at the left is. The scale starts right of it, so no edge, line or shape of
 /// the heat ever runs through them
 fn column(c: &Canvas, v: &View, x: f32, sub: f32) -> f32 {
-    let say = |n: &str, t: Option<f64>| c.wide(&format!("{n}, {}", if t.is_some() { "warm" } else { "no reading" }), sub, false);
-    say("CPU", v.s.cpu).max(v.s.gpu.map_or(0.0, |t| say("GPU", Some(t)))) + x + 14.0
+    // "no reading" also stands for a reading that is old, so a number that is there may have it too
+    let say = |n: &str, word: &str| c.wide(&format!("{n}, {}", if word == "no reading" { word } else { "warm" }), sub, false);
+    let cpu = say("CPU", if v.s.cpu.is_some() { v.s.ink.cpu_word } else { "no reading" });
+    cpu.max(v.s.gpu.map_or(0.0, |_| say("GPU", v.s.ink.gpu_word))) + x + 14.0
 }
 /// the size at which a temperature fits into this much width
 fn fit(c: &Canvas, t: Option<f64>, size: f32, room: f32) -> f32 {
@@ -43,25 +48,25 @@ fn steady(t: &str) -> String {
 }
 /// a fan's percent and name, right-aligned at x around the height y, in a row `lh` high
 #[allow(clippy::too_many_arguments)]
-fn fan_words(c: &mut Canvas, f: &Fan, x: f32, y: f32, room: f32, big: f32, lh: f32, dim: Color32) {
+fn fan_words(c: &mut Canvas, f: &Fan, [ink, rpm]: [Color32; 2], x: f32, y: f32, room: f32, big: f32, lh: f32, quiet: Color32) {
     let (a, b) = f.words();
     let b = steady(&b);
     let one = format!("{}, {b}", f.name);
     if lh < 46.0 {
         let big = 17.0f32.min(big).min(lh * 0.95);
-        c.text(&a, x, y + big * 0.35, big, Color32::WHITE, Al::Right, true);
+        c.text(&a, x, y + big * 0.35, big, ink, Al::Right, true);
         let w = c.wide(if f.pct.is_some() { "100%" } else { "8888" }, big, true);
         // so many fans that a row is lower than its letters: no name, else each one stands on the next. A press tells it
         if lh >= 13.0 {
-            c.text_in(&one, room - w - 10.0, x - w - 10.0, y + 5.0, 12.0, dim, Al::Right, false);
+            c.lit(&[(speed(&b), rpm)], |c| c.text_in(&one, room - w - 10.0, x - w - 10.0, y + 5.0, 12.0, quiet, Al::Right, false));
         }
     } else if c.wide(&one, 13.0, false) <= room || lh < 66.0 {
-        c.text(&a, x, y + big * 0.16, big, Color32::WHITE, Al::Right, true);
-        c.text_in(&one, room, x, y + big * 0.16 + 20.0, 13.0, dim, Al::Right, false);
+        c.text(&a, x, y + big * 0.16, big, ink, Al::Right, true);
+        c.lit(&[(speed(&b), rpm)], |c| c.text_in(&one, room, x, y + big * 0.16 + 20.0, 13.0, quiet, Al::Right, false));
     } else {
-        c.text(&a, x, y + big * 0.16 - 8.0, big, Color32::WHITE, Al::Right, true);
-        c.text_in(&f.name, room, x, y + big * 0.16 + 11.0, 13.0, dim, Al::Right, false);
-        c.text_lines(&b, room, x, y + big * 0.16 + 27.0, 15.0, 12.0, dim, Al::Right);
+        c.text(&a, x, y + big * 0.16 - 8.0, big, ink, Al::Right, true);
+        c.text_in(&f.name, room, x, y + big * 0.16 + 11.0, 13.0, quiet, Al::Right, false);
+        c.lit(&[(speed(&b), rpm)], |c| c.text_lines(&b, room, x, y + big * 0.16 + 27.0, 15.0, 12.0, quiet, Al::Right));
     }
 }
 fn blue(p: f32, a: f32) -> Color32 {
@@ -119,7 +124,7 @@ pub fn push(c: &mut Canvas, v: &View) {
     for (i, t) in m.fans.iter().enumerate() {
         let (y, p) = (i as f32 * lh, t.p);
         let low = lh - if i + 1 < n { 4.0 } else { 0.0 };
-        c.rect((0.0, y), (w, y + low), if t.lit() { rgb(mix3([12.0, 22.0, 31.0], [36.0, 92.0, 138.0], p), 1.0) } else { hex(0x0A0E13) });
+        c.rect((0.0, y), (w, y + low), if t.lit() { rgb(mix3([12.0, 22.0, 31.0], ROW_FULL, p), 1.0) } else { hex(0x0A0E13) });
         if v.s.turns(i) {
             let (rows, from) = (((lh / 18.0) as i32).max(3), w - right);
             let cols = ((from / 210.0) as i32 + 1).max(2);
@@ -142,7 +147,7 @@ pub fn push(c: &mut Canvas, v: &View) {
         }
         let (fx, cy) = (w - edge - r, y + low / 2.0);
         c.leaves(fx, cy, r, -t.ang, if t.lit() { mix3([74.0, 104.0, 130.0], [140.0, 205.0, 252.0], 0.3 + 0.7 * p) } else { GREY }, if t.lit() { p } else { 0.0 });
-        fan_words(c, &v.s.fans[i], fx - r - 14.0, cy, room, big, lh, hex(0xDBE8F3));
+        fan_words(c, &v.s.fans[i], v.s.ink.fan(i), fx - r - 14.0, cy, room, big, lh, hex(0xDBE8F3));
         c.hit(Hit::Fan(i), (w - right, y), (w, y + low));
     }
     // the heat, and where it ends is the temperature
@@ -315,7 +320,10 @@ fn past_words(c: &mut Canvas, v: &View, g: &Geo, low: f32) {
     let (rx, h, slim) = (c.w - 24.0f32.min(c.w * 0.03), c.h, c.w < 560.0);
     c.text("Last 8 minutes", rx, g.h + if slim { 22.0 } else { 34.0 }, 14.0, TEXT, Al::Right, true);
     match v.h.peak() {
-        Some((t, ago)) => c.text(&Some(format!("Peak {}°, {}", net::rint(t), ago_text(ago))).filter(|t| c.wide(t, 13.0, false) < rx - g.right - 10.0).unwrap_or(format!("Peak {}°", net::rint(t))), rx, g.h + if slim { 39.0 } else { 53.0 }, 13.0, if net::rint(t) > v.s.limit { AMBER } else { DIM }, Al::Right, false),
+        Some((t, ago)) => {
+            let say = Some(format!("Peak {}°, {}", net::rint(t), ago_text(ago))).filter(|t| c.wide(t, 13.0, false) < rx - g.right - 10.0).unwrap_or(format!("Peak {}°", net::rint(t)));
+            c.lit(&[(&degrees(t), v.s.ink.peak)], |c| c.text(&say, rx, g.h + if slim { 39.0 } else { 53.0 }, 13.0, DIM, Al::Right, false))
+        }
         None => c.text("No readings yet", rx, g.h + if slim { 39.0 } else { 53.0 }, 13.0, DIM, Al::Right, false),
     };
     if low > 90.0 {
@@ -483,7 +491,7 @@ pub fn streams(c: &mut Canvas, v: &View) {
             let (up, down) = if g.lh < 46.0 { (12.0, 10.0) } else { (big * 0.62 + if g.lh < 66.0 { 3.0 } else { 11.0 }, big * 0.16 + if g.lh < 66.0 { 26.0 } else { 32.0 }) };
             c.rect((g.words - 6.0, cy - up), (g.cx - g.r - 9.0, cy + down), PAGE);
         }
-        fan_words(c, &v.s.fans[i], g.cx - g.r - 14.0, cy, room, big, g.lh, hex(0xC3D2DF));
+        fan_words(c, &v.s.fans[i], v.s.ink.fan(i), g.cx - g.r - 14.0, cy, room, big, g.lh, hex(0xC3D2DF));
         c.hit(Hit::Fan(i), (g.cx - g.r - room - 14.0, i as f32 * g.lh), (w, (i + 1) as f32 * g.lh));
     }
     // the edge itself
@@ -672,7 +680,7 @@ pub fn slabs(c: &mut Canvas, v: &View) {
         }
     }
     for (i, f) in v.s.fans.iter().enumerate() {
-        fan_words(c, f, g.cx - g.r - 18.0, (i as f32 + 0.5) * g.lh, room, big, g.lh, hex(0xE6EFF7));
+        fan_words(c, f, v.s.ink.fan(i), g.cx - g.r - 18.0, (i as f32 + 0.5) * g.lh, room, big, g.lh, hex(0xE6EFF7));
     }
     // below: the same edge, the last 8 minutes
     let limit = v.s.limit as f32;
@@ -701,9 +709,6 @@ fn heat_col(v: &View, t: f32) -> Rgb {
     let i = RAMP.iter().position(|r| r.0 >= t).unwrap_or(RAMP.len() - 1).max(1);
     let (a, b) = (RAMP[i - 1], RAMP[i]);
     mix3(a.1, b.1, (t - a.0) / (b.0 - a.0))
-}
-fn band_col(v: &View, t: f64) -> Color32 {
-    hex(match v.s.band(t) { "cool" => 0x60CDFF, "warm" => 0xFFA44F, _ => 0xFF7B72 })
 }
 pub fn air(c: &mut Canvas, v: &View) {
     let (w, m, nar) = (c.w, v.m, c.w < 560.0);
@@ -767,11 +772,11 @@ pub fn air(c: &mut Canvas, v: &View) {
     let turn = &m.fans[0];
     let fy = |p: f32| mix(6.0, cap, p);
     let pe = c.snap_x(nx + w * if nar { 0.02 } else { 0.035 });
-    let speed: Vec<(f32, Option<f32>)> = (0..=N).map(|i| (x(i), if i == N { fan.push().map(|_| turn.p) } else { v.h.fan(&fan.key, (1.0 - i as f64 / N as f64) * MINUTES).map(|p| p as f32 / 100.0) })).collect();
+    let worked: Vec<(f32, Option<f32>)> = (0..=N).map(|i| (x(i), if i == N { fan.push().map(|_| turn.p) } else { v.h.fan(&fan.key, (1.0 - i as f64 / N as f64) * MINUTES).map(|p| p as f32 / 100.0) })).collect();
     let lit = turn.lit();
     let shade = |yy: f32| rgb(if lit { mix3([34.0, 50.0, 61.0], [71.0, 122.0, 150.0], yy / cap) } else { mix3([28.0, 33.0, 38.0], [56.0, 64.0, 72.0], yy / cap) }, 1.0);
     let bright = if lit { hex(0xA9DCF5) } else { rgb(GREY, 1.0) };
-    for p in whole(&speed) {
+    for p in whole(&worked) {
         let mut l: Vec<P> = p.iter().map(|(px, p)| (*px, fy(*p))).collect();
         if l[l.len() - 1].0 >= nx - 1.0 {
             l.push((pe, l[l.len() - 1].1));
@@ -878,8 +883,18 @@ pub fn air(c: &mut Canvas, v: &View) {
     let edge = if nar { 10.0 } else { 18.0 };
     let big = if nar { 32.0 } else { 56.0 };
     let (say, col, sub) = match v.s.cpu {
-        Some(t) => (format!("{} °C", net::rint(t)), band_col(v, t), format!("CPU, {}{}", v.s.band(t), if nar { String::new() } else { match v.s.band(t) { "cool" => format!(", under {} °C", net::g(v.s.warm)), "warm" => format!(", {} to {} °C", net::g(v.s.warm), net::g(v.s.hot)), _ => format!(", {} °C or more", net::g(v.s.hot)) } })),
-        None => ("-".into(), TEXT, "CPU, no reading".into()),
+        Some(t) => {
+            let (word, (warm, hot)) = (v.s.ink.cpu_word, v.s.ink.cpu_at);
+            let range = match word {
+                _ if nar => String::new(),
+                "cool" => format!(", under {} °C", net::g(warm)),
+                "warm" => format!(", {} to {} °C", net::g(warm), net::g(hot)),
+                "hot" => format!(", {} °C or more", net::g(hot)),
+                _ => String::new(),
+            };
+            (format!("{} °C", net::rint(t)), v.s.ink.cpu, format!("CPU, {word}{range}"))
+        }
+        None => ("-".into(), v.s.ink.cpu, "CPU, no reading".into()),
     };
     // the words keep to the right of the air, so nothing runs through them
     let room = w - edge - pe - 6.0;
@@ -887,21 +902,22 @@ pub fn air(c: &mut Canvas, v: &View) {
     let l = c.wide(&say, big, true);
     c.text(&say, w - edge, by, if l > room { (big * room / l - 2.0).floor() } else { big }, col, Al::Right, true);
     if c.wide(&sub, 14.0, false) <= room {
-        c.text(&sub, w - edge, by + 22.0, 14.0, TEXT, Al::Right, false);
+        c.lit(&[(high_word(v.s.ink.cpu_word), v.s.ink.cpu)], |c| c.text(&sub, w - edge, by + 22.0, 14.0, TEXT, Al::Right, false));
     } else {
         let mut p = sub.splitn(3, ", ");
-        let head = format!("{}, {}", p.next().unwrap_or(""), p.next().unwrap_or(""));
-        c.text(&head, w - edge, by + 22.0, 13.0, TEXT, Al::Right, false);
+        let head = p.by_ref().take(2).collect::<Vec<_>>().join(", ");
+        c.lit(&[(high_word(v.s.ink.cpu_word), v.s.ink.cpu)], |c| c.text(&head, w - edge, by + 22.0, 13.0, TEXT, Al::Right, false));
         c.text(p.next().unwrap_or(""), w - edge, by + 39.0, 13.0, DIM, Al::Right, false);
     }
     if !c.mini {
-        let (n, p) = (c.cut_to(&fan.name, w * 0.4, 14.0, true), fan.words().0);
+        let (n, value) = (c.cut_to(&fan.name, w * 0.4, 14.0, true), fan.words().0);
+        let p = value.clone();
         // as wide for 5% as for 100%
         let p = "\u{2007}".repeat(4usize.saturating_sub(p.chars().count())) + &p;
         let say = format!("{n} {p}");
         let l = c.wide(&say, 14.0, true);
         c.round((pe - 22.0 - l, 7.0), (pe - 6.0, 29.0), 11.0, hex(0x0D141A));
-        c.text(&say, pe - 14.0, 23.0, 14.0, TEXT, Al::Right, true);
+        c.lit(&[(&value, v.s.ink.fan(0)[0])], |c| c.text(&say, pe - 14.0, 23.0, 14.0, TEXT, Al::Right, true));
     }
     let say = format!("Limit {} °C", net::rint(v.s.limit));
     if !c.mini {
@@ -911,12 +927,14 @@ pub fn air(c: &mut Canvas, v: &View) {
     if let Some(g) = v.s.gpu {
         // below the words of the limit, wherever the line ends: a number that rides on it would jump at every reading
         let (gy, to) = ((ty + 46.0).min(bot - 14.0), (rest + 46.0).min(bot - 14.0));
-        let say = if nar { format!("GPU {}°", net::rint(g)) } else { format!("GPU {} °C, {}", net::rint(g), v.s.band(g)) };
+        let say = if nar { format!("GPU {}°", net::rint(g)) } else { format!("GPU {} °C, {}", net::rint(g), v.s.ink.gpu_word) };
         let l = c.wide(&say, 13.0, true);
         if !c.mini {
             c.round((nx + 14.0, gy - 11.0), (nx + 28.0 + l, gy + 11.0), 4.0, hex(0x15181B));
         }
-        c.text_off(&say, (nx + 21.0, to + 4.5), (0.0, gy - to), 13.0, if v.s.gpu_over() { AMBER } else { Color32::WHITE }, Al::Left, true);
+        let t = if nar { degrees(g) } else { format!("{} °C", net::rint(g)) };
+        let word = if nar { "" } else { high_word(v.s.ink.gpu_word) };
+        c.lit(&[(&t, v.s.ink.gpu), (word, v.s.ink.gpu)], |c| c.text_off(&say, (nx + 21.0, to + 4.5), (0.0, gy - to), 13.0, Color32::WHITE, Al::Left, true));
     }
     c.text("8 min ago", if nar { 10.0 } else { 16.0 }, h - 8.0, 12.0, DIM, Al::Left, false);
     c.text("now", nx, h - 8.0, 12.0, DIM, Al::Mid, false);
@@ -952,18 +970,19 @@ pub fn air(c: &mut Canvas, v: &View) {
         c.fill(if f.lit() { hex(0xA9DCF5) } else { rgb(GREY, 1.0) });
         let (a, b) = v.s.fans[i].words();
         let b = steady(&b);
+        let [ink, rpm] = v.s.ink.fan(i);
         let (tx, room) = (cx + r + 12.0, cw - 2.0 * r - 20.0);
         if (56.0..90.0).contains(&ch) {
-            c.text(&a, tx, cy - 10.0, 18.0, TEXT, Al::Left, true);
+            c.text(&a, tx, cy - 10.0, 18.0, ink, Al::Left, true);
             c.text_in(&v.s.fans[i].name, room, tx, cy + 7.0, 12.0, TEXT, Al::Left, false);
-            c.text_lines(&b, room, tx, cy + 23.0, 15.0, 12.0, hex(0xB4BAC1), Al::Left);
+            c.lit(&[(speed(&b), rpm)], |c| c.text_lines(&b, room, tx, cy + 23.0, 15.0, 12.0, hex(0xB4BAC1), Al::Left));
         } else if ch < 56.0 {
-            c.text(&a, tx, cy - 1.0, 18.0, TEXT, Al::Left, true);
-            c.text_in(&format!("{}, {b}", v.s.fans[i].name), room, tx, cy + 16.0, 12.0, DIM, Al::Left, false);
+            c.text(&a, tx, cy - 1.0, 18.0, ink, Al::Left, true);
+            c.lit(&[(speed(&b), rpm)], |c| c.text_in(&format!("{}, {b}", v.s.fans[i].name), room, tx, cy + 16.0, 12.0, DIM, Al::Left, false));
         } else {
-            c.text(&a, tx, cy - 6.0, 26.0, TEXT, Al::Left, true);
+            c.text(&a, tx, cy - 6.0, 26.0, ink, Al::Left, true);
             c.text_in(&v.s.fans[i].name, room, tx, cy + 15.0, 14.0, TEXT, Al::Left, false);
-            c.text_lines(&b, room, tx, cy + 34.0, 16.0, 13.0, hex(0xB4BAC1), Al::Left);
+            c.lit(&[(speed(&b), rpm)], |c| c.text_lines(&b, room, tx, cy + 34.0, 16.0, 13.0, hex(0xB4BAC1), Al::Left));
         }
         c.hit(Hit::Fan(i), (x0, y0), (x0 + cw - 8.0, y0 + ch));
     }
@@ -1141,7 +1160,7 @@ pub fn orbit(c: &mut Canvas, v: &View) {
     let sub = match (v.s.cpu, v.s.gpu) {
         (None, None) => "no reading".into(),
         (_, Some(t)) => format!("GPU {}", degrees(t)),
-        (Some(t), None) => v.s.band(t).to_string(),
+        (Some(_), None) => v.s.ink.cpu_word.to_string(),
     };
     let say = v.s.cpu.map_or("-".into(), degrees);
     let room = |t: f32| if hot { grown(t) - line } else { 0.965 * u } - 1.5;
@@ -1151,9 +1170,14 @@ pub fn orbit(c: &mut Canvas, v: &View) {
         lines = middle(c, &say, &sub, u, room(v.s.cpu.unwrap_or(0.0) as f32));
     }
     c.text("CPU", cx, cy + lines.cpu.1, lines.cpu.0, TEXT, Al::Mid, true);
-    c.text(&say, cx + 4.0 * k, cy + lines.now.1, lines.now.0, if hot { AMBER } else { Color32::WHITE }, Al::Mid, true);
+    c.text(&say, cx + 4.0 * k, cy + lines.now.1, lines.now.0, v.s.ink.cpu, Al::Mid, true);
     if let Some((size, y)) = lines.sub {
-        c.text(&sub, cx, cy + y, size, if v.s.gpu_over() { AMBER } else { hex(0xC4CED7) }, Al::Mid, false);
+        let ink = if v.s.gpu.is_some() { v.s.ink.gpu } else { v.s.ink.cpu };
+        let value = match (v.s.cpu, v.s.gpu) {
+            (_, Some(t)) => degrees(t),
+            _ => high_word(v.s.ink.cpu_word).to_string(),
+        };
+        c.lit(&[(&value, ink)], |c| c.text(&sub, cx, cy + y, size, hex(0xC4CED7), Al::Mid, false));
     }
     c.hit(Hit::Temps, (cx - u, cy - u), (cx + u, cy + u));
     let turns = |i: usize| v.s.turns(i);
@@ -1220,11 +1244,12 @@ pub fn orbit(c: &mut Canvas, v: &View) {
         if n > 1 {
             c.text(&(i + 1).to_string(), x + 16.0, y + 16.0, 12.0, TEXT, Al::Right, true);
         }
-        c.text(say, end, y + 16.0, 13.0, Color32::WHITE, Al::Right, true);
+        let [ink, rpm] = v.s.ink.fan(i);
+        c.text(say, end, y + 16.0, 13.0, ink, Al::Right, true);
         let l = c.wide(if f.pct.is_some() { "100%" } else { say }, 13.0, true);
         c.text_in(&f.name, lw - 48.0 - l, x + 26.0, y + 16.0, 13.0, hex(0xC4CED7), Al::Left, false);
         if let Some(s) = sub {
-            c.text_in(s, lw - 40.0, x + 26.0, y + 32.0, 12.0, DIM, Al::Left, false);
+            c.lit(&[(speed(s), rpm)], |c| c.text_in(s, lw - 40.0, x + 26.0, y + 32.0, 12.0, DIM, Al::Left, false));
         }
         c.hit(Hit::Fan(i), (x, y), (x + lw - 6.0, y + row));
     }
@@ -1339,26 +1364,27 @@ pub fn threads(c: &mut Canvas, v: &View) {
         }
         let (a, b) = fan.words();
         let (b, most) = (steady(&b), if fan.pct.is_some() { "100%" } else { "8888" });
+        let [ink, rpm] = v.s.ink.fan(i);
         let z = 34.0f32.min(row * 0.5).min((w - r) * 0.2).max(14.0);
         if nar || row < 40.0 {
-            c.text(&a, r + gap, cy + if row < 40.0 { 5.0 } else { 0.0 }, z, Color32::WHITE, Al::Left, true);
+            c.text(&a, r + gap, cy + if row < 40.0 { 5.0 } else { 0.0 }, z, ink, Al::Left, true);
             let l = c.wide(most, z, true);
             if row < 40.0 {
                 c.text_in(&fan.name, w - r - gap - l - 14.0, r + gap + l + 8.0, cy + 5.0, 12.0, DIM, Al::Left, false);
             } else {
                 c.text_in(&fan.name, w - r - gap - 6.0, r + gap, cy + 16.0, 12.0, DIM, Al::Left, false);
                 if row >= 84.0 {
-                    c.text_lines(&b, w - r - gap - 6.0, r + gap, cy + 31.0, 15.0, 12.0, DIM, Al::Left);
+                    c.lit(&[(speed(&b), rpm)], |c| c.text_lines(&b, w - r - gap - 6.0, r + gap, cy + 31.0, 15.0, 12.0, DIM, Al::Left));
                 }
             }
         } else {
-            c.text(&a, r + gap, cy + z * 0.3, z, Color32::WHITE, Al::Left, true);
+            c.text(&a, r + gap, cy + z * 0.3, z, ink, Al::Left, true);
             let l = c.wide(most, z, true).max(80.0);
             c.text_in(&fan.name, w - r - gap - l - 20.0, r + gap + l + 12.0, cy - 3.0, 14.0, TEXT, Al::Left, true);
             if row < 70.0 {
-                c.text_in(&b, w - r - gap - l - 20.0, r + gap + l + 12.0, cy + 15.0, 13.0, DIM, Al::Left, false);
+                c.lit(&[(speed(&b), rpm)], |c| c.text_in(&b, w - r - gap - l - 20.0, r + gap + l + 12.0, cy + 15.0, 13.0, DIM, Al::Left, false));
             } else {
-                c.text_lines(&b, w - r - gap - l - 20.0, r + gap + l + 12.0, cy + 15.0, 16.0, 13.0, DIM, Al::Left);
+                c.lit(&[(speed(&b), rpm)], |c| c.text_lines(&b, w - r - gap - l - 20.0, r + gap + l + 12.0, cy + 15.0, 16.0, 13.0, DIM, Al::Left));
             }
         }
         c.hit(Hit::Fan(i), (0.0, cy - row / 2.0), (w, cy + row / 2.0));
