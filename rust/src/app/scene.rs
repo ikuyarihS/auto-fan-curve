@@ -7,6 +7,7 @@
 use super::looks;
 use super::picture::{Ink, List, STEP};
 use super::state;
+use super::tone::{Colours, Tone};
 use super::visible::{cut, Px};
 use crate::net::{self, T};
 use crate::{files, win};
@@ -177,16 +178,18 @@ pub struct Inks {
     pub watt: Color32,
     /// the highest of the last 8 minutes
     pub peak: Color32,
+    /// how the CPU and the GPU stand
+    pub tones: [Tone; 2],
     pub cpu_word: &'static str,
     pub gpu_word: &'static str,
-    /// where the CPU's colour turns orange and red
-    pub cpu_at: (f64, f64),
+    /// the last blue temperature of the CPU, and where it turns orange and red
+    pub cpu_at: (f64, f64, f64),
     /// for each fan: its large number, and its rpm
     pub fans: Vec<[Color32; 2]>,
 }
 impl Default for Inks {
     fn default() -> Inks {
-        Inks { cpu: Color32::WHITE, gpu: Color32::WHITE, watt: Color32::WHITE, peak: Color32::WHITE, cpu_word: "cool", gpu_word: "cool", cpu_at: (60.0, 75.0), fans: vec![] }
+        Inks { cpu: Color32::WHITE, gpu: Color32::WHITE, watt: Color32::WHITE, peak: Color32::WHITE, tones: [Tone::Grey; 2], cpu_word: "no reading", gpu_word: "no reading", cpu_at: (55.0, 60.0, 75.0), fans: vec![] }
     }
 }
 impl Inks {
@@ -194,8 +197,8 @@ impl Inks {
         self.fans.get(i).copied().unwrap_or([Color32::WHITE; 2])
     }
 }
-/// [not known, normal, high, too much] on the dark pictures
-pub const INKS: [Color32; 4] = [DIM, Color32::WHITE, hex(0xFFA44F), hex(0xFF7B72)];
+/// the tones on the dark pictures. The blue leans to violet: the air, a switch and a link are of another blue
+pub const INKS: Colours = [DIM, hex(0x8AB4FF), Color32::WHITE, hex(0xFFA44F), hex(0xFF7B72)];
 impl Shot {
     pub fn cpu_over(&self) -> bool {
         self.cpu.is_some_and(|t| net::rint(t) > self.limit)
@@ -828,10 +831,9 @@ impl<'a> Canvas<'a> {
         self.list.mesh(one, self.ppp, by, Color32::WHITE, self.clip);
         q.w
     }
-    /// what is written inside has these values in their colours, see `tone::parts`; a value that says nothing (white, grey)
-    /// is as plain as the words around it
+    /// what is written inside has these values in their colours, see `tone::parts`
     pub fn lit<R>(&mut self, values: &[(&str, Color32)], f: impl FnOnce(&mut Canvas) -> R) -> R {
-        self.lit = values.iter().filter(|v| v.1 != Color32::WHITE && v.1 != DIM).map(|v| (v.0.to_string(), v.1)).collect();
+        self.lit = values.iter().map(|v| (v.0.to_string(), v.1)).collect();
         let r = f(self);
         self.lit.clear();
         r

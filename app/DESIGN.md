@@ -30,7 +30,7 @@ The code reads every token below from one place: `MainWindow.Tokens` in `app/Mai
 | dash.min | 560px (the dashboard width kept beside a pushed panel; less = the panel overlays) | Z-22, G-3 |
 | color.panel dark / light | #2B2B2B / #FBFBFB (the panel fill, one layer above color.page) | C-4, A-8 |
 | dial.stat / dial.stroke | 72px / 6px (CP-31 arc gauges, one size for all five stat cards, Room included; room dial 10 to 40 °C; CPU power dial 0 to 150 W) | CP-31 |
-| power.band | CPU power card bands: Light (cool) under 45 W, Busy (warm) 45 to 100 W, Heavy (hot) 100 W or more, colour plus the word (`Tokens.PowerWarmW`, `PowerHotW`, `DialPowerMaxW`); the Rust app keeps the word and the number white | C-10 |
+| power.band | CPU power card bands: Light (cool) under 45 W, Busy (warm) 45 to 100 W, Heavy (hot) 100 W or more, colour plus the word (`Tokens.PowerWarmW`, `PowerHotW`, `DialPowerMaxW`); the Rust app measures against the highest power the CPU is known to reach, see "One colour rule" | C-10 |
 | card.min | 140px (the narrowest stat card; the even grid below picks the column count from it) | G-1 |
 | glyph.add / glyph.remove / glyph.delete | Segoe Fluent Icons U+E710 / U+E738 / U+E74D at text.icon (curve table steppers + and -, and the trash button), one family, size and baseline | G-4, I-1 |
 | glyph.settings / glyph.back | Segoe Fluent Icons U+E713 / U+E72B at text.icon (the Settings button, the Back button) | G-4 |
@@ -72,7 +72,7 @@ This replaces, for the Rust app (rust/src/app/gui.rs) only, every rule below on 
   each other below 400 px. A number box is minus, value with its unit, plus. A choice of on or off is a switch.
 - One bar at the bottom holds the only Save and Revert, for every page at once; it says what is wrong or "Not saved yet",
   and is gone when nothing waits. Save is the one accent button (C-2).
-- Temperature colours: white, orange from 60, red from 75 °C (for what has no limit of its own, and the curve chart), moved in General (`tempWarmC`, `tempHotC` in fan-curve.json);
+- Temperature colours: blue to 55, white, orange from 60, red from 75 °C (for what has no limit of its own, and the curve chart), moved in General (`tempWarmC`, `tempHotC` in fan-curve.json);
   the fan task never reads them, so saving them restarts nothing. Power parts, GPU memory and hot spot keep their own limits.
 
 ## The Rust window: the Overview and its themes (owner 2026-12-31: "Build all and let me select tbeme on app")
@@ -206,20 +206,36 @@ Owner 2026-12-11: see every fan and pump speed, set each header. Two dashboard c
   status older than 30 s adds one line above the rows: "Last status at HH:mm:ss: the fan task is not running, these
   numbers are old." (announced politely, L-8). No accent anywhere on the card (C-2: Save keeps the one accent).
 - One colour rule for every reading of the Rust app, page and all themes (owner 2027-01-01: "same. color coding all
-  temperatures and readings, i thought we agreed on that", and "just the numbers though? dont color code texts unless
-  it's value such as calm busy full hot etc?"; `rust/src/app/tone.rs`). Only a number with its unit and a word that is
-  itself the value (Calm, Too hot, warm, hot) take the colour; names, labels, commas and "cool" under a number stay plain. White = normal, orange = high, red =
-  too much, grey = no reading or an old one. CPU, and a GPU or board with a target of its own: orange from 5 under it, red
-  from 3 over it, where the state word says "Too hot" (the word goes by the colour of the number), or at the safety temperature (`hardCeilingC`, `hardGpuCeilingC`). Other sensors: the Temperature
-  colours (60 / 75), VRM and VSoC MOS 70 / 90, GPU memory and hot spot 80 / 95. Room: 30 / 35. Fan: orange from 90% of
-  full, red when this app drives it now (no dry run, no "only watched", not off), asks for more than 0 and it stands
-  longer than a start takes (10 s, a laptop 60 s): `should_turn` in gui.rs, asked by every place. Each place and value has
-  its own colour memory, the same value the same colour everywhere. Pump: red when it stands or the cooling check finds it slower than it was. CPU
-  power and clock: white, as no limit of either is read. State word: white when calm, orange a little over, red "Too hot",
-  grey when not known; the sentence under it stays plain. The number as shown decides; a colour holds until 1 °C (2%,
-  0.5 °C room) under its border and fades in 0.3 s (at once with "Animation effects" off). Words stay beside the colours
-  (C-20), 4.5:1 on their ground (unit test). The tray draws no reading. The curve chart's temperature scale, line and
-  points and the settings boxes keep the colour of the Temperature colours, with no blue.
+  temperatures and readings, i thought we agreed on that", "just the numbers though? dont color code texts unless it's
+  value such as calm busy full hot etc?", and of 2.5.3, where what is fine was white: "14 celcius under limit, that should
+  be cool, blue color no? / cpu power, no color? / top core, no color? / room est no color? / did you check
+  everywhere?"). Four steps and grey, one table, `rust/src/app/tone.rs`:
+
+  | reading | blue: cool, easy | white: the normal middle | orange: high | red: too much |
+  |---|---|---|---|---|
+  | CPU; GPU or board with a target | 10 under it and lower | to 5 under | from 5 under | from 3 over, or the safety temperature |
+  | other sensors | 5 under warm and lower | to warm | from warm | from hot |
+  | room | under 25 °C | to 30 | from 30 | from 35 |
+  | fan, percent of full | under 50 | to 90, or it stands on purpose | from 90 | it should turn and stands |
+  | pump | holds its speed | stands, nobody asks it to turn | the cooling check finds it slower | it stands |
+  | CPU power, of the highest known | under 60% | to 80% | from 80% | - |
+  | top core clock, of the highest known | within 10%, or power under 45% and the CPU number not orange or red | lower | 15% lower, at the limit; never without a power sensor | - |
+  | cooling check | no warnings | - | a warning | - |
+
+  Grey = no reading or an old one. Warm / hot are the Temperature colours (60 / 75), VRM and VSoC MOS 70 / 90, GPU memory
+  and hot spot 80 / 95. The state word goes by the colour of the number it speaks of. The highest power and clock: no
+  hardware this app reads tells a limit, so they are the third highest reading of `thermal-log.csv`, kept in
+  `fan-peak.json` (`peak.rs`), known after an hour of readings with work in it (the highest power at least twice the
+  lowest). Until then power is measured against 150 W (a laptop 60 W) and a clock under load is white.
+  Only a number with its unit and a word that is itself the value take a colour; names, labels, commas, the sentence under
+  the state word, limits, settings and the marks of a scale stay plain. The number as shown decides; a colour holds until 1 °C
+  (2%, 0.5 °C room, 3% power or clock) under its border and fades in 0.3 s (at once with "Animation effects" off). Each
+  place has its own fade, each value one tone everywhere. "Should turn" = this app drives it now (no dry run, not only
+  watched, not off) and asks for more than 0, for longer than a start takes (10 s, a laptop 60 s). Words stay beside the
+  colours (C-20), 4.5:1 on their ground (unit test); the blue (#8AB4FF dark, #2F55C8 light) is not the accent of a switch,
+  and no reading is underlined or in a box. The tray draws no reading. The line of the curve chart keeps the Temperature
+  colours without blue. A test draws every page, drawer, tip and theme with marked colours: a reading that does not ask
+  tone.rs fails it, unless it is named in its list `PLAIN`.
 - Temperatures card: every temp the script reads (temps.cell): CPU and GPU first (labelled "fan source"), then board,
   then every board, CPU and GPU sensor by its usual name (TempNames: VRM MOS, VSoC MOS, PCH, PCIe x16, ...; never a
   raw key); the tooltip names the source key a header can use.

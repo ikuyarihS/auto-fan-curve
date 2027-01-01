@@ -3,6 +3,14 @@
 - Two programs of 2.1 and 7.7 MB; no .NET, no browser engine, no graphics driver. About 10 MB of private memory for all three processes with the window closed.
 - If the control loop crashes or hangs, a watcher hands the fans back to the board and starts it again. Helper programs end with it.
 
+**New in 2.5.4: every reading says how it stands, also when it is fine.** In 2.5.3 what is fine was plain white. Now there are four steps: blue is cool or easy, white is the normal middle, orange is high, red is too much; grey is not known.
+
+- Temperatures: blue from 10 °C under your limit, white to 5 under, orange from there, red from 3 over. "Calm" or "Cooling down" has the colour of the number it speaks of.
+- CPU power: measured against the highest your CPU was seen to reach. Blue under 60% of it, orange from 80%. Until an hour with some work in it was seen, 150 W counts as the highest (60 W on a laptop). It is kept in `fan-peak.json` beside the settings.
+- Top core: blue near its highest clock or with hardly any load, orange when it is clearly slower while the CPU is at your limit: heat holds it back. Without a power sensor the clock takes no orange.
+- Room: blue under 25 °C, orange from 30, red from 35. Fans: blue under 50%, orange from 90%, red when one should turn and stands. Pump: blue while it holds its speed, orange when it became slower, red when it stands.
+- Names, labels, sentences, limits and settings stay plain.
+
 **New in 2.5.3: readings are coloured by how they stand.** Only a number with its unit and a word that is the value (such as "Calm", "Too hot" or "warm") take a colour; names and labels stay plain. White is fine, orange is high (a temperature near or over your limit, a warm room, a fan at 90% or more), red is too much (3 °C or more over your limit or at the safety temperature, a fan that this app drives and that does not start, a pump that stands or is slower than it was), grey is not known. CPU power and clock stay white: high is not bad in itself.
 
 **Fixed in 2.5.2: a window opened from the tray no longer says "Fan control off" while the fan task runs.** It asked Windows only 3 seconds after opening and showed "off" until then, and the switch could not be pressed. Now it asks as it opens, and "not known yet" is never shown as off.

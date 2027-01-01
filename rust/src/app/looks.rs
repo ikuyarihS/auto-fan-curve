@@ -2,7 +2,7 @@
 //! the readings, amber is only what lies over the limit, a fan is one row of a list and never a place in the PC.
 
 use super::scene::{ago_text, hex, mix, mix3, rgb, soft, Al, Canvas, Fan, Hit, Rgb, View, AMB, AMBER, DIM, MINUTES, P, PAGE, TEXT};
-use super::tone::{high_word, speed};
+use super::tone::{state_word, speed};
 use crate::net;
 use egui::Color32;
 use std::cell::Cell;
@@ -22,13 +22,13 @@ fn large(c: &mut Canvas, v: &View, gpu: bool, x: f32, y: f32, size: f32, sub: f3
     let (t, name, ink, word) = if gpu { (v.s.gpu, "GPU", v.s.ink.gpu, v.s.ink.gpu_word) } else { (v.s.cpu, "CPU", v.s.ink.cpu, v.s.ink.cpu_word) };
     let say = format!("{name}, {}", if t.is_some() { word } else { "no reading" });
     c.text(&t.map_or("-".into(), degrees), x, y, size, ink, Al::Left, true);
-    c.lit(&[(high_word(word), ink)], |c| c.text(&say, x + 4.0, y + size * 0.14 + sub, sub, SOFT, Al::Left, false));
+    c.lit(&[(state_word(word), ink)], |c| c.text(&say, x + 4.0, y + size * 0.14 + sub, sub, SOFT, Al::Left, false));
 }
 /// how wide the column of the large temperatures at the left is. The scale starts right of it, so no edge, line or shape of
 /// the heat ever runs through them
 fn column(c: &Canvas, v: &View, x: f32, sub: f32) -> f32 {
     // "no reading" also stands for a reading that is old, so a number that is there may have it too
-    let say = |n: &str, word: &str| c.wide(&format!("{n}, {}", if word == "no reading" { word } else { "warm" }), sub, false);
+    let say = |n: &str, word: &str| c.wide(&format!("{n}, {}", if word == "no reading" { word } else { "normal" }), sub, false);
     let cpu = say("CPU", if v.s.cpu.is_some() { v.s.ink.cpu_word } else { "no reading" });
     cpu.max(v.s.gpu.map_or(0.0, |_| say("GPU", v.s.ink.gpu_word))) + x + 14.0
 }
@@ -884,10 +884,11 @@ pub fn air(c: &mut Canvas, v: &View) {
     let big = if nar { 32.0 } else { 56.0 };
     let (say, col, sub) = match v.s.cpu {
         Some(t) => {
-            let (word, (warm, hot)) = (v.s.ink.cpu_word, v.s.ink.cpu_at);
+            let (word, (cool, warm, hot)) = (v.s.ink.cpu_word, v.s.ink.cpu_at);
             let range = match word {
                 _ if nar => String::new(),
-                "cool" => format!(", under {} °C", net::g(warm)),
+                "cool" => format!(", {} °C or less", net::g(cool)),
+                "normal" => format!(", {} to {} °C", net::g(cool), net::g(warm)),
                 "warm" => format!(", {} to {} °C", net::g(warm), net::g(hot)),
                 "hot" => format!(", {} °C or more", net::g(hot)),
                 _ => String::new(),
@@ -902,11 +903,11 @@ pub fn air(c: &mut Canvas, v: &View) {
     let l = c.wide(&say, big, true);
     c.text(&say, w - edge, by, if l > room { (big * room / l - 2.0).floor() } else { big }, col, Al::Right, true);
     if c.wide(&sub, 14.0, false) <= room {
-        c.lit(&[(high_word(v.s.ink.cpu_word), v.s.ink.cpu)], |c| c.text(&sub, w - edge, by + 22.0, 14.0, TEXT, Al::Right, false));
+        c.lit(&[(state_word(v.s.ink.cpu_word), v.s.ink.cpu)], |c| c.text(&sub, w - edge, by + 22.0, 14.0, TEXT, Al::Right, false));
     } else {
         let mut p = sub.splitn(3, ", ");
         let head = p.by_ref().take(2).collect::<Vec<_>>().join(", ");
-        c.lit(&[(high_word(v.s.ink.cpu_word), v.s.ink.cpu)], |c| c.text(&head, w - edge, by + 22.0, 13.0, TEXT, Al::Right, false));
+        c.lit(&[(state_word(v.s.ink.cpu_word), v.s.ink.cpu)], |c| c.text(&head, w - edge, by + 22.0, 13.0, TEXT, Al::Right, false));
         c.text(p.next().unwrap_or(""), w - edge, by + 39.0, 13.0, DIM, Al::Right, false);
     }
     if !c.mini {
@@ -933,7 +934,7 @@ pub fn air(c: &mut Canvas, v: &View) {
             c.round((nx + 14.0, gy - 11.0), (nx + 28.0 + l, gy + 11.0), 4.0, hex(0x15181B));
         }
         let t = if nar { degrees(g) } else { format!("{} °C", net::rint(g)) };
-        let word = if nar { "" } else { high_word(v.s.ink.gpu_word) };
+        let word = if nar { "" } else { state_word(v.s.ink.gpu_word) };
         c.lit(&[(&t, v.s.ink.gpu), (word, v.s.ink.gpu)], |c| c.text_off(&say, (nx + 21.0, to + 4.5), (0.0, gy - to), 13.0, Color32::WHITE, Al::Left, true));
     }
     c.text("8 min ago", if nar { 10.0 } else { 16.0 }, h - 8.0, 12.0, DIM, Al::Left, false);
@@ -1175,7 +1176,7 @@ pub fn orbit(c: &mut Canvas, v: &View) {
         let ink = if v.s.gpu.is_some() { v.s.ink.gpu } else { v.s.ink.cpu };
         let value = match (v.s.cpu, v.s.gpu) {
             (_, Some(t)) => degrees(t),
-            _ => high_word(v.s.ink.cpu_word).to_string(),
+            _ => state_word(v.s.ink.cpu_word).to_string(),
         };
         c.lit(&[(&value, ink)], |c| c.text(&sub, cx, cy + y, size, hex(0xC4CED7), Al::Mid, false));
     }

@@ -7,6 +7,7 @@ mod looks;
 pub mod picture;
 pub mod plugin;
 pub mod raster;
+pub mod peak;
 pub mod scene;
 pub mod state;
 pub mod store;

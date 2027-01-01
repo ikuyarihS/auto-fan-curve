@@ -9,7 +9,7 @@ by), `rpm` and `why` (what the fan does and why while it is not on the curve, or
 Razer laptop `measured` stands beside it: false = through `razer-cli`, where `rpm` is the speed set and nobody read it.
 
 **A preview.** The normal releases still hold `fan-curve.ps1` and the WPF app; this one is a pre-release of its own
-(tag `rust-v2.5.3`), and 1.x does not offer it as an update; 2.x looks for the newest of all releases, pre-releases too. The part that talks to real hardware (`src/board.rs`) has
+(tag `rust-v2.5.4`), and 1.x does not offer it as an update; 2.x looks for the newest of all releases, pre-releases too. The part that talks to real hardware (`src/board.rs`) has
 driven the fans of one real PC only (Gigabyte, ITE IT8689E, Ryzen 7 7800X3D, RTX 5070): start with the shadow mode below.
 
 | Program | Replaces | What runs |
@@ -271,6 +271,9 @@ in the picture for its own details.
 - Everything that moves is a reading: fans turn and air runs by their rpm (slowed down), heat moves with the CPU's watts. No
   reading, no movement, and it says so; a speed that was only set, not read, is no reading: that fan stands still in grey.
   Amber is only what lies over a limit (Heat against air has its own warm colours).
+- Every reading has the colour of how it stands: blue is cool or easy, white normal, orange high, red too much, grey not read.
+  CPU power and the clock of the top core are measured against the highest this CPU was seen to reach, kept in `fan-peak.json`
+  beside the settings. The table is in `rust/src/app/tone.rs`.
 - The headline speaks for the part that is furthest over its own limit, the CPU or the GPU. The GPU has a limit when the
   profile sets one (`gpuTargetC`); without one it is never called too hot.
 - The last 8 minutes come from `thermal-log.csv` and from what the window read itself; a time nobody read stays empty.
